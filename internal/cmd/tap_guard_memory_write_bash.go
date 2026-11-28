@@ -715,13 +715,12 @@ func (s *shellScope) run(words []string, stdin *string, piped bool) (string, boo
 	case name == "cd" || name == "pushd":
 		s.chdir(args)
 	case isShell(name):
-		for i := 0; i+1 < len(args); i++ {
-			if f := args[i]; strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "--") && strings.HasSuffix(f, "c") {
-				return scanShellWrites(args[i+1], s.clone())
-			}
+		in := s.shellInput(args)
+		if in.hasC {
+			s.scan.unclear = s.scan.unclear || in.unknown
+			return scanShellWrites(in.command, s.clone())
 		}
-		script, fromStdin := s.shellInput(args)
-		return s.runScript(script, fromStdin, stdin, piped)
+		return s.runScript(in.script, in.fromStdin, stdin, piped)
 	case isSource(name):
 		if len(args) == 0 {
 			return "", false
@@ -770,22 +769,63 @@ func (s shellScope) isStdin(word string) bool {
 	return slices.Contains(stdinPaths, s.resolve(word))
 }
 
-// shellInput reports what a shell given args, which hold no -c, runs: the
-// script file named, or its standard input.
-func (s shellScope) shellInput(args []string) (script string, fromStdin bool) {
-	for i := 0; i < len(args); i++ {
-		switch a := args[i]; {
-		case a == "-o" || a == "+o" || a == "-O" || a == "+O" || a == "--rcfile" || a == "--init-file":
+// shellRun is what a shell's arguments say it runs.
+type shellRun struct {
+	hasC      bool
+	command   string // the string -c runs
+	unknown   bool   // an option not recognized, which could move that string
+	script    string // else the script file named
+	fromStdin bool   // or the standard input
+}
+
+// shellFlagLetters are the single-letter options bash, zsh, dash and ksh share
+// or document; "o" and "O" take the next word.
+const shellFlagLetters = "abcefhiklmnprstuvxBCDEHPToO"
+
+var shellLongFlags = map[string]bool{
+	"--debugger": true, "--login": true, "--noediting": true, "--noprofile": true, "--norc": true,
+	"--posix": true, "--restricted": true, "--verbose": true, "--version": true, "--help": true,
+}
+
+// shellInput reads a shell's options, which may follow -c as well as precede
+// it, up to the first operand.
+func (s shellScope) shellInput(args []string) shellRun {
+	var in shellRun
+	i := 0
+	for ; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || a == "-" {
 			i++
-		case a == "-" || strings.HasPrefix(a, "--") && a != "--":
-		case strings.HasPrefix(a, "-") && strings.Contains(a, "s"):
-			return "", true
-		case strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+"):
+			break
+		}
+		if len(a) < 2 || a[0] != '-' && a[0] != '+' {
+			break
+		}
+		switch {
+		case a == "--rcfile" || a == "--init-file":
+			i++
+		case strings.HasPrefix(a, "--"):
+			in.unknown = in.unknown || !shellLongFlags[a]
 		default:
-			return a, s.isStdin(a)
+			in.hasC = in.hasC || a[0] == '-' && strings.Contains(a, "c")
+			in.fromStdin = in.fromStdin || a[0] == '-' && strings.Contains(a, "s")
+			in.unknown = in.unknown || strings.Trim(a[1:], shellFlagLetters) != ""
+			i += strings.Count(a, "o") + strings.Count(a, "O")
 		}
 	}
-	return "", true
+	operand := ""
+	if i < len(args) {
+		operand = args[i]
+	}
+	switch {
+	case in.hasC:
+		in.command, in.fromStdin = operand, false
+	case in.fromStdin || i >= len(args):
+		in.fromStdin = true
+	default:
+		in.script, in.fromStdin = operand, s.isStdin(operand)
+	}
+	return in
 }
 
 func (s *shellScope) assign(words []string) {

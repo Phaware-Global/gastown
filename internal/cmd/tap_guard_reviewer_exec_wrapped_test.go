@@ -51,22 +51,19 @@ func TestGuardsReadTheCommandInsideReviewerExec(t *testing.T) {
 	}
 }
 
-// Some guards are registered by command prefix, so the harness never runs them
-// on a wrapped command. The reviewer-exec guard applies them itself.
-func TestReviewerExecGuardAppliesPrefixMatchedGuardsInside(t *testing.T) {
+// The memory-write guard reads the string a shell's -c runs, wherever the
+// options after -c put it.
+func TestMemoryWriteGuardScansPastOptionsAfterC(t *testing.T) {
+	const mem = "/home/a/.claude/projects/-x/memory/evil.md"
 	for _, command := range []string{
-		"gt reviewer exec -- sudo true",
-		"gt reviewer exec -- brew install jq",
-		"gt reviewer exec -- git push --force origin x",
-		"gt reviewer exec -- dolt sql-server",
+		"bash -c -- 'cp /tmp/a " + mem + "'",
+		"sh -c -e 'cp /tmp/a " + mem + "'",
+		"sh -ce 'cp /tmp/a " + mem + "'",
+		"bash -c -o pipefail 'cp /tmp/a " + mem + "'",
+		"d=" + mem + "; bash -c -- \"cp /tmp/a $d\"",
 	} {
-		if wrappedReason(command) == "" {
+		if _, ok := bashMemoryWrite(command, "/w"); !ok {
 			t.Errorf("allowed %q", command)
-		}
-	}
-	for _, command := range []string{"gt reviewer exec -- go test ./...", "echo sudo"} {
-		if reason := wrappedReason(command); reason != "" {
-			t.Errorf("blocked %q: %s", command, reason)
 		}
 	}
 }

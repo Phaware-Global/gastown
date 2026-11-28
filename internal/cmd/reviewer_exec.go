@@ -15,7 +15,7 @@ tests or build scripts, away from the town's services.
 
 The Reviewer does not run PR code: that stays forbidden to it until its GitHub
 credentials and home directory are kept out of the code's reach, which this
-command does not do.
+command does not do, and its guard blocks this command.
 
 The command starts in a private temporary directory, not in the checkout, so
 name the checkout: it is in GT_PR_CHECKOUT, and "$PWD" in your own shell.
