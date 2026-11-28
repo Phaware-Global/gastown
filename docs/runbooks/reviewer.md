@@ -317,8 +317,8 @@ are the PR author's. The session is launched so that none of them configure it:
 - `--strict-mcp-config` with `--mcp-config` naming the codegraph server:
   `.mcp.json` is ignored, and so are MCP servers from user settings and plugins.
   To give the reviewer others, set `--mcp-config /absolute/path.json` in its
-  agent's `args`; they are added to codegraph. A server named `codegraph` in
-  that file would compete with the built-in one, so do not use that name. Give
+  agent's `args`; they are added to codegraph. The reviewer refuses to start if
+  that file cannot be read as JSON or defines a server named `codegraph`. Give
   each server an absolute `command`: a bare or relative one is looked up from
   the checkout.
 
@@ -327,9 +327,11 @@ So that the checkout cannot choose which programs run:
 - The codegraph server is started as `gt reviewer codegraph-mcp`, which runs
   codegraph and its Node by absolute path (never a version-manager shim) with
   secret variables removed.
-- The agent binary is resolved to an absolute path before launch.
+- The agent binary, and the program of any `exec_wrapper`, are resolved to
+  absolute paths before launch. Later words of a wrapper are not.
 - `MISE_IGNORED_CONFIG_PATHS` includes the reviewer checkout, so mise shims for
-  `go`, `node` and the like ignore its `mise.toml` and version files. Other
+  `go`, `node` and the like ignore its `mise.toml` and version files. The
+  checkout is listed with symlinks resolved too, as mise matches physical paths. Other
   version managers, and relative `PATH` entries, are not covered.
 
 The reviewer refuses to start, naming the reason, if its agent is not Claude
