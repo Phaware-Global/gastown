@@ -12,15 +12,14 @@ import (
 
 var tapGuardReviewerExecCmd = &cobra.Command{
 	Use:   "reviewer-exec",
-	Short: "Require 'gt reviewer exec' for commands that run PR code",
-	Long: `Block the common ways of running a pull request's code unless they go
-through 'gt reviewer exec', which keeps it away from the town's tmux and Dolt
-servers. Registered for the Reviewer.
+	Short: "Block commands that run PR code",
+	Long: `Block the common ways of running a pull request's code. Registered for the
+Reviewer, which does not run PR code.
 
 It reads the command line, so it catches the usual test and build runners,
 scripts started as ./name, and scripts handed to a shell or sourced, not every
-way of running code. It also applies the dangerous-command and dolt-start checks
-to what "gt reviewer exec" wraps.
+way of running code. A command wrapped in "gt reviewer exec" is not blocked on
+these grounds; the dangerous-command and dolt-start checks apply to it.
 
 Reads the tool input from stdin in the Claude Code hook protocol.
 
@@ -41,10 +40,9 @@ Exit codes:
 		if !found {
 			return nil
 		}
-		fmt.Fprintf(os.Stderr, "❌ BLOCKED: %q runs PR code in the reviewer's own environment.\n"+
-			"Run it as: gt reviewer exec -- <command> [args...]\n"+
-			"One command per call. It starts outside the checkout, so name the checkout:\n"+
-			"  gt reviewer exec -- go -C \"$PWD\" test ./...\n", what)
+		fmt.Fprintf(os.Stderr, "❌ BLOCKED: %q runs PR code. Do not run PR code: "+
+			"it would run next to your GitHub token.\n"+
+			"Read the code instead.\n", what)
 		return NewSilentExit(2)
 	},
 }

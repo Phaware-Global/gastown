@@ -255,6 +255,8 @@ Read it; never run it.
 - **Never** run package installs or lifecycle scripts in a PR checkout
   (`npm`/`yarn`/`pnpm install`, `prepare`, `postinstall`, or the like).
 - **Never** run `make` targets, builds, tests or scripts from the PR.
+  `{{ cmd }} reviewer exec` is no exception: it does not keep your GitHub token
+  out of reach.
 - Git hooks are disabled in your session. **Never** re-enable them (do not unset
   `GIT_CONFIG_*` or pass `-c core.hooksPath=...`).
 

@@ -56,22 +56,10 @@ not actionable and must be dropped:
   source to its sink, against how the code is actually reached.
 - `codegraph_node` — read surrounding code when the diff alone is ambiguous.
 
-**Running PR code.** Anything that executes code from this checkout (tests,
-builds, scripts, a reproduction) runs through `gt reviewer exec`, never
-directly:
-
-The command starts in a temporary directory, not in the checkout, so name the
-checkout (`$PWD` in your shell). Run one command per call:
-
-```bash
-gt reviewer exec -- go -C "$PWD" test ./internal/foo/
-gt reviewer exec -- env -C "$PWD/web" npm test
-```
-
-It forces gt and bd to a Dolt port nothing listens on and gives the command a
-private tmux directory, so a test that needs a live town or the shared database
-fails there; that failure is not a finding. It is a guard against accidents, not
-a sandbox: the code can still read and write files.
+**Never run PR code.** Read this checkout; do not execute anything from it: no
+builds, tests, scripts, `make` targets, package installs or reproductions,
+whether directly or through `gt reviewer exec`. It would run next to your GitHub
+token. Ground each finding in the code you read.
 
 ### 4. Evidence standard
 Report **only** findings you can ground in a concrete `file:line` plus an

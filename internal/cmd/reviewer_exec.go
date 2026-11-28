@@ -10,8 +10,12 @@ import (
 var reviewerExecCmd = &cobra.Command{
 	Use:   "exec -- <command> [args...]",
 	Short: "Run PR code away from the town's tmux and Dolt servers",
-	Long: `Run a command that executes code from the pull request under review, such
-as its tests or build scripts.
+	Long: `Run a command that executes code from a pull request checkout, such as its
+tests or build scripts, away from the town's services.
+
+The Reviewer does not run PR code: that stays forbidden to it until its GitHub
+credentials and home directory are kept out of the code's reach, which this
+command does not do.
 
 The command starts in a private temporary directory, not in the checkout, so
 name the checkout: it is in GT_PR_CHECKOUT, and "$PWD" in your own shell.
