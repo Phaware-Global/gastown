@@ -28,12 +28,13 @@ func TestPrintWispPurge(t *testing.T) {
 		Database: "town",
 		Purged:   map[string]int{"patrol": 3, "error": 1},
 		Kept:     map[string]int{reaper.KeptReferenced: 2},
+		Missing:  []string{"dependencies"},
 	}}
 	for _, tt := range []struct {
 		applied bool
 		want    []string
 	}{
-		{false, []string{"town: would purge 4 wisps (kept: 2 referenced by an open bead)", "error            1\n  patrol", "Use --apply"}},
+		{false, []string{"town: would purge 4 wisps (kept: 2 referenced by an open bead)", "error            1\n  patrol", "no table dependencies", "Use --apply"}},
 		{true, []string{"town: purged 4 wisps", "Total: purged 4 wisps in 1 databases"}},
 	} {
 		var b strings.Builder

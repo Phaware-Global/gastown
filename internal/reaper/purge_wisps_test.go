@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -45,7 +46,7 @@ func purgeTestDB(t *testing.T, port, name string) *sql.DB {
 	}
 	defer root.Close()
 	purgeExec(t, root, "CREATE DATABASE "+name)
-	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:"+port+")/"+name+"?parseTime=true")
+	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:"+port+")/"+strings.Trim(name, "`")+"?parseTime=true")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,5 +307,85 @@ func TestPurgeWispsOnServer(t *testing.T) {
 	}
 	if left := purgeIDs(t, db, "SELECT id FROM wisps"); !reflect.DeepEqual(left, map[string]bool{"tracked": true}) {
 		t.Errorf("remaining = %v, want tracked", left)
+	}
+}
+
+// A database lacking an optional table has nothing to clean there; it is
+// reported and purged, and does not stop the databases after it.
+func TestPurgeWispsMissingTables(t *testing.T) {
+	port := testutil.StartIsolatedDoltContainer(t)
+	bare := purgeTestDB(t, port, "aaa_bare")
+	full := purgeTestDB(t, port, "zzz_full")
+	missing := []string{"dependencies", "wisp_comments", "wisp_events", "wisp_child_counters"}
+	for _, table := range missing {
+		purgeExec(t, bare, "DROP TABLE "+table)
+	}
+	for _, db := range []*sql.DB{bare, full} {
+		purgeExec(t, db, "INSERT INTO wisps (id, status, closed_at) VALUES ('w', 'closed', NOW() - INTERVAL 30 DAY)")
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, apply := range []bool{false, true} {
+		res, err := PurgeWispsOnServer(context.Background(), "127.0.0.1", p, nil, WispPurgeOptions{Age: 48 * time.Hour, Apply: apply})
+		if err != nil {
+			t.Fatalf("apply %v: %v", apply, err)
+		}
+		got := map[string]int{}
+		for _, r := range res {
+			got[r.Database] = r.Total()
+			want := []string(nil)
+			if r.Database == "aaa_bare" {
+				want = missing
+			}
+			if !reflect.DeepEqual(r.Missing, want) {
+				t.Errorf("%s: missing = %q, want %q", r.Database, r.Missing, want)
+			}
+		}
+		if got["aaa_bare"] != 1 || got["zzz_full"] != 1 {
+			t.Errorf("apply %v: purged %v, want 1 in each", apply, got)
+		}
+	}
+}
+
+// A wisp someone else removes after the candidates are listed is not counted.
+func TestPurgeClosedWispsCountsDeletedRows(t *testing.T) {
+	port := testutil.StartIsolatedDoltContainer(t)
+	db := purgeTestDB(t, port, "town")
+	for _, id := range []string{"a", "b", "c"} {
+		purgeExec(t, db, fmt.Sprintf("INSERT INTO wisps (id, status, wisp_type, closed_at) VALUES ('%s', 'closed', 'patrol', NOW() - INTERVAL 30 DAY)", id))
+	}
+	checks := 0
+	res, err := PurgeClosedWisps(context.Background(), db, "town", WispPurgeOptions{
+		Age: time.Hour, Apply: true,
+		Health: func(context.Context, *sql.DB) error {
+			if checks++; checks == 2 { // listed, not yet purged
+				purgeExec(t, db, "DELETE FROM wisps WHERE id = 'b'")
+			}
+			return nil
+		},
+	})
+	if err != nil || !reflect.DeepEqual(res.Purged, map[string]int{"patrol": 2}) {
+		t.Errorf("purged = %v, err %v; want 2 patrol", res.Purged, err)
+	}
+}
+
+func TestPurgeWispsReportsSkippedDatabases(t *testing.T) {
+	port := testutil.StartIsolatedDoltContainer(t)
+	purgeTestDB(t, port, "town")
+	purgeTestDB(t, port, "testdb_left")
+	purgeTestDB(t, port, "`odd$name`")
+	p, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var skipped []string
+	_, err = PurgeWispsOnServer(context.Background(), "127.0.0.1", p, nil, WispPurgeOptions{
+		Age: 48 * time.Hour, Skipped: func(name string) { skipped = append(skipped, name) },
+	})
+	sort.Strings(skipped)
+	if want := []string{"odd$name", "testdb_left"}; err != nil || !reflect.DeepEqual(skipped, want) {
+		t.Errorf("skipped = %q, err %v; want %q", skipped, err, want)
 	}
 }

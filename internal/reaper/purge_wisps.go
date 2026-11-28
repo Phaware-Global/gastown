@@ -48,7 +48,12 @@ type WispPurgeOptions struct {
 	Health func(context.Context, *sql.DB) error
 	// Progress, if set, is called after each delete batch with the running total.
 	Progress func(purged, candidates int)
+	// Skipped, if set, is told each database left out by its name.
+	Skipped func(name string)
 }
+
+// optionalWispTables may be absent from a database with a wisp schema.
+var optionalWispTables = []string{"dependencies", "wisp_comments", "wisp_events", "wisp_child_counters"}
 
 // WispPurgeResult counts what a purge deleted, or would delete.
 type WispPurgeResult struct {
@@ -56,6 +61,9 @@ type WispPurgeResult struct {
 	Purged   map[string]int `json:"purged"` // by wisp type
 	Kept     map[string]int `json:"kept"`   // by reason
 	DryRun   bool           `json:"dry_run"`
+	// Missing lists the tables the database lacks; there is nothing to clean
+	// in them.
+	Missing []string `json:"missing,omitempty"`
 }
 
 // Total is the number of wisps purged, or that would be.
@@ -156,6 +164,15 @@ func PurgeClosedWisps(ctx context.Context, db *sql.DB, dbName string, opts WispP
 	if err := healthy(); err != nil {
 		return res, err
 	}
+	for _, table := range optionalWispTables {
+		exists, err := tableExists(ctx, db, table)
+		if err != nil {
+			return res, fmt.Errorf("check %s: %w", table, err)
+		}
+		if !exists {
+			res.Missing = append(res.Missing, table)
+		}
+	}
 	candidates, err := wispPurgeCandidates(ctx, db, time.Now().UTC().Add(-opts.Age))
 	if err != nil {
 		return res, fmt.Errorf("list candidates: %w", err)
@@ -216,16 +233,16 @@ func wispPurgeCandidates(ctx context.Context, db *sql.DB, cutoff time.Time) ([]w
 
 // keptWispQueries select, from the ids bound to each "(?)", those that must not
 // be purged.
-var keptWispQueries = []struct{ reason, query string }{
-	{KeptProtected, "SELECT id FROM wisps WHERE id IN (?) AND (status <> 'closed' OR issue_type IN ('agent', 'merge-request') OR pinned = 1)"},
-	{KeptProtected, "SELECT issue_id FROM wisp_labels WHERE issue_id IN (?) AND label IN ('gt:agent', 'gt:merge-request')"},
-	{KeptProtected, "SELECT issue_id FROM labels WHERE issue_id IN (?) AND label IN ('gt:agent', 'gt:merge-request')"},
+var keptWispQueries = []struct{ reason, table, query string }{
+	{KeptProtected, "", "SELECT id FROM wisps WHERE id IN (?) AND (status <> 'closed' OR issue_type IN ('agent', 'merge-request') OR pinned = 1)"},
+	{KeptProtected, "", "SELECT issue_id FROM wisp_labels WHERE issue_id IN (?) AND label IN ('gt:agent', 'gt:merge-request')"},
+	{KeptProtected, "", "SELECT issue_id FROM labels WHERE issue_id IN (?) AND label IN ('gt:agent', 'gt:merge-request')"},
 	// An open bead depends on the wisp.
-	{KeptReferenced, "SELECT d.depends_on_wisp_id FROM wisp_dependencies d INNER JOIN wisps s ON s.id = d.issue_id WHERE d.depends_on_wisp_id IN (?) AND s.status NOT IN " + terminalStatusSQL},
-	{KeptReferenced, "SELECT d.depends_on_wisp_id FROM dependencies d INNER JOIN issues s ON s.id = d.issue_id WHERE d.depends_on_wisp_id IN (?) AND s.status NOT IN " + terminalStatusSQL},
+	{KeptReferenced, "", "SELECT d.depends_on_wisp_id FROM wisp_dependencies d INNER JOIN wisps s ON s.id = d.issue_id WHERE d.depends_on_wisp_id IN (?) AND s.status NOT IN " + terminalStatusSQL},
+	{KeptReferenced, "dependencies", "SELECT d.depends_on_wisp_id FROM dependencies d INNER JOIN issues s ON s.id = d.issue_id WHERE d.depends_on_wisp_id IN (?) AND s.status NOT IN " + terminalStatusSQL},
 	// The wisp depends on an open bead, such as a finished step of a molecule
 	// still running. An external parent's status is unknown, so it counts.
-	{KeptReferenced, `SELECT d.issue_id FROM wisp_dependencies d
+	{KeptReferenced, "", `SELECT d.issue_id FROM wisp_dependencies d
 		LEFT JOIN wisps w ON w.id = d.depends_on_wisp_id LEFT JOIN issues i ON i.id = d.depends_on_issue_id
 		WHERE d.issue_id IN (?) AND (w.status NOT IN ` + terminalStatusSQL + ` OR i.status NOT IN ` + terminalStatusSQL + `
 		OR (d.type = 'parent-child' AND d.depends_on_external IS NOT NULL))`},
@@ -261,6 +278,9 @@ func purgeWispBatch(ctx context.Context, db *sql.DB, batch []wispCandidate, opts
 	}
 	kept := map[string]string{}
 	for _, k := range keptWispQueries {
+		if slices.Contains(res.Missing, k.table) {
+			continue
+		}
 		query, args := inIDs(k.query, ids)
 		if err := eachString(ctx, tx, query, args, func(id string) {
 			if kept[id] == "" {
@@ -271,8 +291,10 @@ func purgeWispBatch(ctx context.Context, db *sql.DB, batch []wispCandidate, opts
 		}
 	}
 
-	var purge []string
-	types, reasons := map[string]int{}, map[string]int{}
+	var kinds []string
+	purge := map[string][]string{} // ids by wisp type
+	var all []string
+	reasons := map[string]int{}
 	for _, c := range batch {
 		switch {
 		case kept[c.id] != "":
@@ -280,45 +302,66 @@ func purgeWispBatch(ctx context.Context, db *sql.DB, batch []wispCandidate, opts
 		case opts.Named[c.id]:
 			reasons[KeptReferenced]++
 		default:
-			purge = append(purge, c.id)
-			types[c.kind]++
+			if purge[c.kind] == nil {
+				kinds = append(kinds, c.kind)
+			}
+			purge[c.kind] = append(purge[c.kind], c.id)
+			all = append(all, c.id)
 		}
 	}
 
 	var versioned int64
-	if opts.Apply && len(purge) > 0 {
-		// Rows keyed on the wisps go first, the wisps last.
-		for _, del := range []string{
-			"DELETE FROM wisp_labels WHERE issue_id IN (?)",
-			"DELETE FROM wisp_comments WHERE issue_id IN (?)",
-			"DELETE FROM wisp_events WHERE issue_id IN (?)",
-			"DELETE FROM wisp_child_counters WHERE parent_id IN (?)",
-			"DELETE FROM wisp_dependencies WHERE issue_id IN (?)",
-			"DELETE FROM wisp_dependencies WHERE depends_on_wisp_id IN (?)",
-			"DELETE FROM dependencies WHERE depends_on_wisp_id IN (?)",
-			"DELETE FROM wisps WHERE status = 'closed' AND id IN (?)",
-		} {
-			query, args := inIDs(del, purge)
+	counts := map[string]int{}
+	for kind, ids := range purge {
+		counts[kind] = len(ids) // what a dry run would purge
+	}
+	if opts.Apply && len(all) > 0 {
+		exec := func(del string, ids []string) (int64, error) {
+			query, args := inIDs(del, ids)
 			result, err := tx.ExecContext(ctx, query, args...)
 			if err != nil {
-				if isMissingTableErr(err) && strings.Contains(del, "wisp_child_counters") {
-					continue // older schemas lack it
-				}
 				return 0, fmt.Errorf("%s: %w", strings.SplitN(del, " WHERE", 2)[0], err)
 			}
-			if strings.HasPrefix(del, "DELETE FROM dependencies") {
-				if versioned, err = result.RowsAffected(); err != nil {
-					return 0, err
-				}
+			return result.RowsAffected()
+		}
+		// Rows keyed on the wisps go first, the wisps last.
+		for _, del := range []struct{ table, query string }{
+			{"", "DELETE FROM wisp_labels WHERE issue_id IN (?)"},
+			{"wisp_comments", "DELETE FROM wisp_comments WHERE issue_id IN (?)"},
+			{"wisp_events", "DELETE FROM wisp_events WHERE issue_id IN (?)"},
+			{"wisp_child_counters", "DELETE FROM wisp_child_counters WHERE parent_id IN (?)"},
+			{"", "DELETE FROM wisp_dependencies WHERE issue_id IN (?)"},
+			{"", "DELETE FROM wisp_dependencies WHERE depends_on_wisp_id IN (?)"},
+			{"dependencies", "DELETE FROM dependencies WHERE depends_on_wisp_id IN (?)"},
+		} {
+			if slices.Contains(res.Missing, del.table) {
+				continue
 			}
+			n, err := exec(del.query, all)
+			if err != nil {
+				return 0, err
+			}
+			if del.table == "dependencies" {
+				versioned = n
+			}
+		}
+		// One delete per type, so the counts are of rows this run removed.
+		for _, kind := range kinds {
+			n, err := exec("DELETE FROM wisps WHERE status = 'closed' AND id IN (?)", purge[kind])
+			if err != nil {
+				return 0, err
+			}
+			counts[kind] = int(n)
 		}
 		if err := tx.Commit(); err != nil {
 			return 0, fmt.Errorf("commit batch: %w", err)
 		}
 	}
 
-	for kind, n := range types {
-		res.Purged[kind] += n
+	for kind, n := range counts {
+		if n > 0 {
+			res.Purged[kind] += n
+		}
 	}
 	for reason, n := range reasons {
 		res.Kept[reason] += n
@@ -358,7 +401,7 @@ func PurgeWispsOnServer(ctx context.Context, host string, port int, only []strin
 		return nil, fmt.Errorf("batch size %d is not between 1 and %d", opts.BatchSize, MaxWispPurgeBatch)
 	}
 
-	all, err := listDatabases(ctx, host, port)
+	all, err := listDatabases(ctx, host, port, opts.Skipped)
 	if err != nil {
 		return nil, fmt.Errorf("list databases: %w", err)
 	}
@@ -412,10 +455,11 @@ func PurgeWispsOnServer(ctx context.Context, host string, port int, only []strin
 	return results, nil
 }
 
-// listDatabases returns the server's databases, leaving out system and test
-// databases. Unlike DiscoverDatabases it has no fallback: a purge that missed a
-// database could miss a reference.
-func listDatabases(ctx context.Context, host string, port int) ([]string, error) {
+// listDatabases returns the server's databases, leaving out system ones, and
+// test databases and unusable names, which it passes to skipped. Unlike
+// DiscoverDatabases it has no fallback: a purge that missed a database could
+// miss a reference.
+func listDatabases(ctx context.Context, host string, port int, skipped func(string)) ([]string, error) {
 	db, err := sql.Open("mysql", fmt.Sprintf("root@tcp(%s:%d)/?timeout=5s", host, port))
 	if err != nil {
 		return nil, err
@@ -428,7 +472,13 @@ func listDatabases(ctx context.Context, host string, port int) ([]string, error)
 		lower := strings.ToLower(name)
 		system := lower == "information_schema" || lower == "mysql"
 		test := slices.ContainsFunc(testPollutionPrefixes, func(p string) bool { return strings.HasPrefix(lower, p) })
-		if !system && !test && validDBName.MatchString(name) {
+		switch {
+		case system:
+		case test || !validDBName.MatchString(name):
+			if skipped != nil {
+				skipped(name)
+			}
+		default:
 			names = append(names, name)
 		}
 	})
