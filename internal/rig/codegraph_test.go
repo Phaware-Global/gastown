@@ -460,3 +460,17 @@ func TestCodegraphMCPCommand(t *testing.T) {
 		}
 	}
 }
+
+// With no Node to name, an env-node shebang would pick one through PATH.
+func TestCodegraphMCPCommandRefusesEnvNodeLookup(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "codegraph"), []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("MISE_DATA_DIR", t.TempDir())
+	cmd, err := CodegraphMCPCommand(context.Background())
+	if !errors.Is(err, ErrCodegraphUnavailable) {
+		t.Fatalf("cmd = %v, err = %v, want ErrCodegraphUnavailable", cmd, err)
+	}
+}

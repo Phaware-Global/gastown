@@ -89,13 +89,17 @@ func EnsureCodegraphIndexSync(worktreePath, townRoot, rigPath string) error {
 
 // CodegraphMCPCommand returns the command that serves the code graph over MCP,
 // resolved to absolute paths so that no version-manager shim runs. Its
-// environment holds no secrets.
+// environment holds no secrets. A node script with no Node to name is refused,
+// because its shebang would pick one through PATH.
 func CodegraphMCPCommand(ctx context.Context) (*exec.Cmd, error) {
 	exe := resolveCodegraphExe()
 	if !filepath.IsAbs(exe) {
 		return nil, ErrCodegraphUnavailable
 	}
 	argv, pathDir := codegraphArgv(exe)
+	if len(argv) == 1 && isNodeShebang(exe) {
+		return nil, fmt.Errorf("%w: no Node to run %s without a PATH lookup", ErrCodegraphUnavailable, exe)
+	}
 	argv = append(argv, "serve", "--mcp")
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // G204: resolved codegraph install
 	cmd.Env = codegraphEnv(pathDir)
