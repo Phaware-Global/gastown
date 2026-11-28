@@ -8,16 +8,17 @@ import (
 	"github.com/steveyegge/gastown/internal/doltport"
 )
 
-// Without a usable forced port the directory's own record still applies.
-func TestUnusableForcedDoltPortIsIgnored(t *testing.T) {
+// Unset leaves the directory's own record in force; a value that names no port
+// does not.
+func TestUnusableForcedDoltPortDoesNotFallBack(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "dolt-server.port"), []byte("4000"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, value := range []string{"", "0", "-1", "abc"} {
+	for value, want := range map[string]string{"": "4000", "0": "1", "-1": "1", "abc": "1"} {
 		t.Setenv(doltport.ForceEnv, value)
-		if got := envValue(BuildPinnedBDEnv(nil, dir), "BEADS_DOLT_PORT"); got != "4000" {
-			t.Errorf("%s=%q: BEADS_DOLT_PORT = %q, want 4000", doltport.ForceEnv, value, got)
+		if got := envValue(BuildPinnedBDEnv(nil, dir), "BEADS_DOLT_PORT"); got != want {
+			t.Errorf("%s=%q: BEADS_DOLT_PORT = %q, want %s", doltport.ForceEnv, value, got, want)
 		}
 	}
 }

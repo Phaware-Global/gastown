@@ -39,8 +39,8 @@ func TestForcedDoltPortOutranksTownConfig(t *testing.T) {
 		want         int
 	}{
 		{forced: "", want: 4000},
-		{forced: "abc", want: 4000},
-		{forced: "0", want: 4000},
+		{forced: "abc", want: 1},
+		{forced: "0", want: 1},
 		{forced: "1", want: 1},
 		{forced: "1", ignoreConfig: "1", want: 1},
 	} {

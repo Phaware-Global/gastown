@@ -26,7 +26,7 @@ func TestForcedDoltPortOutranksTownConfig(t *testing.T) {
 		wantAgent  string
 	}{
 		{forced: "", townRoot: town, wantInTown: 4000, wantAgent: "4000"},
-		{forced: "abc", townRoot: town, wantInTown: 4000, wantAgent: "4000"},
+		{forced: "abc", townRoot: town, wantInTown: 1, wantAgent: "1"},
 		{forced: "1", townRoot: town, wantInTown: 1, wantAgent: "1"},
 		// Without a town root the inherited variables are the only other source.
 		{forced: "", wantAgent: "5000"},

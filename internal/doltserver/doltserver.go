@@ -773,12 +773,15 @@ func countDoltDatabases(dataDir string) int {
 
 // Returns (running, pid, error).
 // Checks both PID file AND port to detect externally-started servers.
-// For remote servers, skips PID/port scan and just does TCP reachability.
+// For remote servers, and under a forced port, skips PID/port scan and just
+// does TCP reachability.
 func IsRunning(townRoot string) (bool, int, error) {
 	config := DefaultConfig(townRoot)
 
 	// Remote server: no local PID/process to check — just TCP reachability.
-	if config.IsRemote() {
+	// Forced port: the town's pid and state files describe another server, so
+	// they are neither read nor written.
+	if _, forced := doltport.Forced(); forced || config.IsRemote() {
 		conn, err := net.DialTimeout("tcp", config.HostPort(), 2*time.Second)
 		if err != nil {
 			return false, 0, nil
@@ -1356,6 +1359,9 @@ func VerifyServerDataDir(townRoot string) (bool, error) {
 // case where another tool (e.g., bd) launched its own embedded Dolt server
 // from a different directory, hijacking the port.
 func KillImposters(townRoot string) error {
+	if err := refuseUnderForcedPort("killing imposter Dolt servers"); err != nil {
+		return err
+	}
 	config := DefaultConfig(townRoot)
 	pid := findDoltServerOnPort(config.Port)
 	if pid == 0 {
@@ -1863,12 +1869,22 @@ behavior:
 	return os.WriteFile(configPath, []byte(content), 0600)
 }
 
+// refuseUnderForcedPort rejects server lifecycle actions under a forced port.
+// It is for keeping a process tree's clients away from the town's server, which
+// that tree therefore does not manage.
+func refuseUnderForcedPort(action string) error {
+	if _, ok := doltport.Forced(); ok {
+		return fmt.Errorf("%s is refused while %s is set", action, doltport.ForceEnv)
+	}
+	return nil
+}
+
 // Start starts the Dolt SQL server.
 func Start(townRoot string) error {
-	// A forced port is for keeping clients away from the town's server. A
-	// server started under one would write it into the town's config.yaml.
-	if _, ok := doltport.Forced(); ok {
-		return fmt.Errorf("not starting a Dolt server while %s is set", doltport.ForceEnv)
+	// A server started under a forced port would write it into the town's
+	// config.yaml.
+	if err := refuseUnderForcedPort("starting a Dolt server"); err != nil {
+		return err
 	}
 	config := DefaultConfig(townRoot)
 
@@ -2285,6 +2301,9 @@ func drainConnectionsBeforeStop(config *Config) {
 // Stop stops the Dolt SQL server.
 // Works for both servers started via gt dolt start AND externally-started servers.
 func Stop(townRoot string) error {
+	if err := refuseUnderForcedPort("stopping a Dolt server"); err != nil {
+		return err
+	}
 	config := DefaultConfig(townRoot)
 
 	running, pid, err := IsRunning(townRoot)
@@ -2293,6 +2312,11 @@ func Stop(townRoot string) error {
 	}
 	if !running {
 		return fmt.Errorf("Dolt server is not running")
+	}
+	// A port that answers without a local process (remote, forwarded) leaves
+	// nothing to signal.
+	if pid <= 0 {
+		return fmt.Errorf("a server answers at %s but no process for it was found; not stopping it", config.HostPort())
 	}
 
 	process, err := os.FindProcess(pid)
