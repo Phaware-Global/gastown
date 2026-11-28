@@ -29,7 +29,8 @@ func Dir(townRoot string) string {
 }
 
 // Install writes the guards into the town's trusted hooks directory and returns
-// it. An existing directory that fails Verify's checks is refused, not repaired.
+// it. Files gt did not install are removed; a directory that otherwise fails
+// Verify's checks is refused, not repaired.
 func Install(townRoot string) (string, error) {
 	if !filepath.IsAbs(townRoot) {
 		return "", fmt.Errorf("trusted hooks: town root %q is not an absolute path", townRoot)
@@ -48,6 +49,9 @@ func Install(townRoot string) (string, error) {
 		if err := verifyPath(dir, true); err != nil {
 			return "", err
 		}
+		if err := removeUnexpected(dir); err != nil {
+			return "", err
+		}
 	default:
 		return "", fmt.Errorf("trusted hooks: %w", err)
 	}
@@ -58,6 +62,36 @@ func Install(townRoot string) (string, error) {
 		return "", err
 	}
 	return dir, nil
+}
+
+// unexpected returns the names in dir other than the guards gt installs.
+func unexpected(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("trusted hooks: %w", err)
+	}
+	var names []string
+	for _, e := range entries {
+		if e.Name() != prePushName {
+			names = append(names, e.Name())
+		}
+	}
+	return names, nil
+}
+
+// removeUnexpected deletes what gt did not install. It does not recurse, so a
+// directory with content fails instead of being deleted.
+func removeUnexpected(dir string) error {
+	names, err := unexpected(dir)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return fmt.Errorf("trusted hooks: removing unexpected file: %w", err)
+		}
+	}
+	return nil
 }
 
 // writeHook replaces path atomically, so a concurrent git never runs a partial
@@ -77,10 +111,17 @@ func writeHook(tmpDir, path string, content []byte) error {
 
 // Verify reports whether dir is safe to hand to git as core.hooksPath: the
 // directory and its guard exist, are not symlinks, belong to the current user
-// and are not group or world writable.
+// and are not group or world writable, and the directory holds nothing else.
 func Verify(dir string) error {
 	if err := verifyPath(dir, true); err != nil {
 		return err
+	}
+	names, err := unexpected(dir)
+	if err != nil {
+		return err
+	}
+	if len(names) > 0 {
+		return fmt.Errorf("trusted hooks: %s holds files gt did not install: %q", dir, names)
 	}
 	return verifyPath(filepath.Join(dir, prePushName), false)
 }
@@ -99,9 +140,9 @@ func verifyPath(path string, wantDir bool) error {
 	return nil
 }
 
-// RefineryEnv installs the guards and returns the environment under which git
-// runs them in place of any hooks the repository configures.
-func RefineryEnv(townRoot string) (map[string]string, error) {
+// Env installs the guards and returns the environment under which git runs
+// them in place of any hooks the repository configures.
+func Env(townRoot string) (map[string]string, error) {
 	dir, err := Install(townRoot)
 	if err != nil {
 		return nil, err
@@ -109,13 +150,23 @@ func RefineryEnv(townRoot string) (map[string]string, error) {
 	return constants.GitHooksPathEnv(dir, os.Getenv), nil
 }
 
-// RefinerySessionEnv is RefineryEnv for callers that cannot return an error. If
-// the guards cannot be trusted, the environment makes every git command fail
-// rather than run with the repository's hooks or with none.
-func RefinerySessionEnv(townRoot string) map[string]string {
-	env, err := RefineryEnv(townRoot)
+// CheckedEnv is Env for callers that must not write: it fails unless the guards
+// are already installed and trusted.
+func CheckedEnv(townRoot string) (map[string]string, error) {
+	dir := Dir(townRoot)
+	if err := Verify(dir); err != nil {
+		return nil, err
+	}
+	return constants.GitHooksPathEnv(dir, os.Getenv), nil
+}
+
+// SessionEnv is Env for callers that cannot return an error. If the guards
+// cannot be trusted, the environment makes every git command fail rather than
+// run with the repository's hooks or with none.
+func SessionEnv(townRoot string) map[string]string {
+	env, err := Env(townRoot)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: git is disabled for the refinery: %v\n", err)
+		fmt.Fprintf(os.Stderr, "warning: git is disabled for this session: %v\n", err)
 		return map[string]string{"GIT_CONFIG_COUNT": blockedConfigCount}
 	}
 	return env

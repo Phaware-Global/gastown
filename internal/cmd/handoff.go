@@ -922,7 +922,7 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 		envMap["BD_ACTOR"] = gtRole
 		envMap["GIT_AUTHOR_NAME"] = gtRole
 		if simpleRole == constants.RoleRefinery {
-			hooksEnv, err := githooks.RefineryEnv(townRoot)
+			hooksEnv, err := githooks.Env(townRoot)
 			if err != nil {
 				return "", err
 			}

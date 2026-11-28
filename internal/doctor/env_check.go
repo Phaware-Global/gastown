@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/githooks"
 	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/tmux"
 )
@@ -136,6 +138,7 @@ func (c *EnvVarsCheck) Run(ctx *CheckContext) *CheckResult {
 			Rig:       identity.Rig,
 			AgentName: identity.Name,
 			TownRoot:  ctx.TownRoot,
+			CheckOnly: true,
 		})
 
 		// Get actual tmux env vars
@@ -146,6 +149,12 @@ func (c *EnvVarsCheck) Run(ctx *CheckContext) *CheckResult {
 		}
 
 		checkedCount++
+
+		if role == constants.RoleRefinery {
+			if _, err := githooks.CheckedEnv(ctx.TownRoot); err != nil {
+				mismatches = append(mismatches, fmt.Sprintf("%s: %v", sess, err))
+			}
+		}
 
 		// Compare each expected var
 		for key, expectedVal := range expected {
@@ -243,6 +252,7 @@ func (c *EnvVarsCheck) Fix(ctx *CheckContext) error {
 			Rig:       identity.Rig,
 			AgentName: identity.Name,
 			TownRoot:  ctx.TownRoot,
+			CheckOnly: true,
 		})
 
 		actual, err := accessor.GetAllEnvironment(sess)

@@ -29,6 +29,9 @@ var IdentityEnvVars = []string{
 // AgentEnvConfig specifies the configuration for generating agent environment variables.
 // This is the single source of truth for all agent environment configuration.
 type AgentEnvConfig struct {
+	// CheckOnly computes the environment without writing anything to disk.
+	CheckOnly bool
+
 	// Role is the agent role: mayor, deacon, witness, refinery, reviewer, crew, polecat, dog, boot
 	Role string
 
@@ -155,7 +158,11 @@ func AgentEnv(cfg AgentEnvConfig) map[string]string {
 		// The refinery and reviewer run git over pull request content, including
 		// git typed in the session, so neither runs the checkout's hooks. The
 		// refinery pushes to shared branches and keeps gt's own guard.
-		maps.Copy(env, githooks.RefinerySessionEnv(cfg.TownRoot))
+		if !cfg.CheckOnly {
+			maps.Copy(env, githooks.SessionEnv(cfg.TownRoot))
+		} else if hooksEnv, err := githooks.CheckedEnv(cfg.TownRoot); err == nil {
+			maps.Copy(env, hooksEnv)
+		}
 
 	case constants.RoleReviewer:
 		// Without this case the reviewer session spawned with no GT_ROLE, so

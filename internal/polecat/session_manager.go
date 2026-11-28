@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,6 +106,10 @@ type SessionStartOptions struct {
 	// If set, GT_AGENT is written to the tmux session environment table so that
 	// IsAgentAlive and waitForPolecatReady read the correct process names.
 	Agent string
+
+	// ReviewFix is true when the session is being started for a review-fix
+	// dispatch. A session for a bead that records one is detected without it.
+	ReviewFix bool
 }
 
 // SessionInfo contains information about a running polecat session.
@@ -508,6 +513,8 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 	// AgentEnv already sets GT_ROLE, GT_RIG, GT_POLECAT, BD_ACTOR,
 	// BD_DOLT_AUTO_COMMIT, etc. Layer in polecat-session-specific vars.
 	envVars["GT_POLECAT_PATH"] = workDir
+	maps.Copy(envVars, ReviewFixHooksEnv(beads.New(m.rig.BeadsPath()), townRoot,
+		fmt.Sprintf("%s/polecats/%s", m.rig.Name, polecat), opts.ReviewFix))
 	envVars["GT_TOWN_ROOT"] = townRoot
 	envVars["GT_RUN"] = runID
 	envVars["POLECAT_SLOT"] = fmt.Sprintf("%d", m.polecatSlot(polecat))

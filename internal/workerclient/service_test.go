@@ -896,6 +896,22 @@ func plantedHook(marker string) string {
 	return "#!/bin/sh\ntouch '" + marker + "'\n"
 }
 
+// requireHostHooksRun is the control for the planted-hook assertions: a hook in
+// the host worktree itself must run on the same kind of push, or "never ran"
+// means nothing.
+func requireHostHooksRun(t *testing.T, hostWT string) {
+	t.Helper()
+	marker := filepath.Join(t.TempDir(), "control-ran")
+	hooks := filepath.Join(hostWT, ".githooks")
+	require.NoError(t, os.MkdirAll(hooks, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-push"), []byte(plantedHook(marker)), 0755))
+	upstream := filepath.Join(t.TempDir(), "control.git")
+	git(t, hostWT, "init", "--bare", upstream)
+	git(t, hostWT, "push", upstream, "HEAD:refs/heads/control")
+	require.FileExists(t, marker, "control: a hook in the host worktree must run")
+	require.NoError(t, os.RemoveAll(hooks))
+}
+
 // remoteHost sets up the host side of a remote polecat as polecat.Manager
 // does: the rig repo resolves hooks from the worktree, and the polecat's
 // worktree is checked out on its work branch.
@@ -976,6 +992,7 @@ func TestRemotePolecatPushLandsOnTheWorkRefOnly(t *testing.T) {
 	git(t, townRoot, "init", "--bare", upstream)
 	git(t, hostWT, "push", upstream, constants.RemoteWorkRef(branch)+":refs/heads/"+branch)
 	assert.NoFileExists(t, marker, "host-side git must not run a hook the worker pushed")
+	requireHostHooksRun(t, hostWT)
 }
 
 // TestRelayPushNeverWritesIntoAHostWorktree: a worker that ignores the work
@@ -995,6 +1012,7 @@ func TestRelayPushNeverWritesIntoAHostWorktree(t *testing.T) {
 	assert.Equal(t, before, git(t, hostWT, "rev-parse", "HEAD"), "the host worktree's HEAD must not move")
 	assert.Empty(t, git(t, hostWT, "status", "--porcelain"))
 	assert.NoFileExists(t, filepath.Join(hostWT, ".githooks", "pre-push"), "a pushed hook must never be checked out on the host")
+	requireHostHooksRun(t, hostWT)
 }
 
 // TestRemoteSessionResumesFromItsWorkRef: a session that is provisioned again

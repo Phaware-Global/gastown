@@ -95,9 +95,47 @@ func TestRefineryEnvFailsClosed(t *testing.T) {
 		t.Errorf("Install error = %v, want a writable refusal", err)
 	}
 	for name, root := range map[string]string{"writable dir": town, "no town": ""} {
-		env := RefinerySessionEnv(root)
+		env := SessionEnv(root)
 		if len(env) != 1 || env["GIT_CONFIG_COUNT"] != blockedConfigCount {
 			t.Errorf("%s: env = %v, want git blocked", name, env)
 		}
+	}
+}
+
+func TestUnexpectedFilesInTheTrustedDirectory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		plant      func(dir string) error
+		installErr bool // gt cannot remove it, so the directory stays refused
+	}{
+		"extra hook": {plant: func(dir string) error {
+			return os.WriteFile(filepath.Join(dir, "post-checkout"), []byte("#!/bin/sh\n"), 0o700)
+		}},
+		"extra symlink": {plant: func(dir string) error {
+			return os.Symlink("/bin/true", filepath.Join(dir, "pre-commit"))
+		}},
+		"empty subdirectory": {plant: func(dir string) error { return os.Mkdir(filepath.Join(dir, "d"), 0o700) }},
+		"non-empty subdirectory": {installErr: true, plant: func(dir string) error {
+			return os.MkdirAll(filepath.Join(dir, "d", "e"), 0o700)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			town := t.TempDir()
+			dir, err := Install(town)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.plant(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := Verify(dir); err == nil {
+				t.Error("Verify accepted a directory with a file gt did not install")
+			}
+			if _, err := Install(town); (err != nil) != tc.installErr {
+				t.Fatalf("Install error = %v, want error: %v", err, tc.installErr)
+			}
+			if entries, _ := os.ReadDir(dir); !tc.installErr && len(entries) != 1 {
+				t.Errorf("entries after Install = %v, want only the guard", entries)
+			}
+		})
 	}
 }

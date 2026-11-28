@@ -5,6 +5,7 @@ package gitenv
 import (
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -34,6 +35,10 @@ func ClearInheritedConfig() {
 // override would otherwise redirect into a directory the session trusts.
 func RequirePassUnderHooksOverride(t *testing.T, name string) {
 	t.Helper()
+	// The hook-dependent tests skip on Windows, and a skip is not a pass.
+	if runtime.GOOS == "windows" {
+		t.Skip("hook-dependent tests need a POSIX shell")
+	}
 	hooks := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^"+name+"$", "-test.v")
 	cmd.Env = append(os.Environ(),

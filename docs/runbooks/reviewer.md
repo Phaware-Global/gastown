@@ -198,17 +198,24 @@ A tracked hooks directory (`core.hooksPath` pointing at `.githooks`, `.husky`,
 and so on) lets a PR branch choose the git hooks that run. Reviewer and refinery
 sessions, and the `gt reviewer checkout`, `gt refinery pr sync-branch`,
 `gt refinery pr push-branch` and `gt mq integration land` commands, therefore
-override `core.hooksPath` through `GIT_CONFIG_*` environment variables. The
-shared repo config is not changed, so polecats keep their hooks.
+override `core.hooksPath` through `GIT_CONFIG_*` environment variables.
+Polecats keep their hooks, except a polecat on a review-fix, which checks out
+another worker's PR branch and gets the refinery's setting.
 
-- The reviewer uses `/dev/null`: no hooks.
+- The reviewer uses `/dev/null`: no hooks. Its worktree's own config sets the
+  same, which turns on `extensions.worktreeConfig` for the rig repository.
+- The daemon's workspace sync runs no hooks.
 - The refinery uses `<town>/.runtime/trusted-hooks`, which gt writes itself and
   which holds only the integration-branch landing guard (`pre-push`). The other
   checks in a repository's own hooks do not run.
 - gt refuses that directory if it is not a real directory, is owned by another
   user, or is group or world writable. The refinery then does not start, and git
   fails in any session built without the guard. Fix the ownership or mode, or
-  delete the directory so gt recreates it.
+  delete the directory so gt recreates it. gt removes files there that it did
+  not install.
+- Of any `GIT_CONFIG_*` entries a session inherits, only identity,
+  `safe.directory`, proxy and a few other settings are carried over (see
+  `internal/constants/githooks.go`).
 
 Restart sessions that were already running to pick this up.
 

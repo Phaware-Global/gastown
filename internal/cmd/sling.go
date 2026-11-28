@@ -1095,6 +1095,9 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	// This ensures polecat sees the molecule when gt prime runs on session start.
 	freshlySpawned := newPolecatInfo != nil
 	if freshlySpawned {
+		// The bead's review fields can fail to store; the session must still
+		// know it is working on another worker's PR branch.
+		newPolecatInfo.reviewFix = slingPR > 0 || slingBranchOverride != ""
 		pane, err := startPolecatSessionFn(newPolecatInfo)
 		if err != nil {
 			// Rollback: session failed, clean up zombie artifacts (worktree, hooked bead).

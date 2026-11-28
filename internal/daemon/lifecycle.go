@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -404,6 +405,10 @@ func (d *Daemon) restartSession(sessionName, identity string) error {
 		SessionIDEnv: sessionIDEnv,
 	})
 	config.SanitizeAgentEnv(envVars, map[string]string{})
+	if parsed.RoleType == constants.RolePolecat {
+		maps.Copy(envVars, polecat.ReviewFixHooksEnv(beads.New(rigPath), d.config.TownRoot,
+			fmt.Sprintf("%s/polecats/%s", parsed.RigName, parsed.AgentName), false))
+	}
 
 	// Create session with command as initial process (replaces EnsureSessionFresh + SendKeys).
 	// EnsureSessionFreshWithCommandAndEnv kills zombie sessions and creates a new one atomically,
@@ -632,6 +637,13 @@ func (d *Daemon) applySessionTheme(sessionName string, parsed *ParsedIdentity) {
 // Configurable via operational.daemon.sync_failure_escalation_threshold.
 const syncFailureEscalationThreshold = 3
 
+// syncGitEnv is the environment of the daemon's git commands in an agent's
+// workspace. No repository hook runs under it: the checked-out content chooses
+// the hooks, and the daemon holds credentials the agent may not.
+func syncGitEnv() []string {
+	return append(os.Environ(), gtgit.HooksDisabledEnv()...)
+}
+
 // syncWorkspace syncs a git workspace before starting a new session.
 // This ensures agents with persistent clones (like refinery) start with current code.
 // Handles dirty working trees by auto-stashing before pull and restoring after.
@@ -662,7 +674,7 @@ func (d *Daemon) syncWorkspace(workDir string) {
 	fetchCmd := exec.Command("git", "fetch", "origin")
 	fetchCmd.Dir = workDir
 	fetchCmd.Stderr = &stderr
-	fetchCmd.Env = os.Environ() // Inherit PATH to find git executable
+	fetchCmd.Env = syncGitEnv()
 	util.SetDetachedProcessGroup(fetchCmd)
 	if err := fetchCmd.Run(); err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
@@ -685,7 +697,7 @@ func (d *Daemon) syncWorkspace(workDir string) {
 		stashCmd := exec.Command("git", "stash", "push", "-u", "-m", "daemon-auto-stash: pre-sync")
 		stashCmd.Dir = workDir
 		stashCmd.Stderr = &stderr
-		stashCmd.Env = os.Environ()
+		stashCmd.Env = syncGitEnv()
 		util.SetDetachedProcessGroup(stashCmd)
 		if err := stashCmd.Run(); err != nil {
 			errMsg := strings.TrimSpace(stderr.String())
@@ -704,7 +716,7 @@ func (d *Daemon) syncWorkspace(workDir string) {
 	pullCmd := exec.Command("git", "pull", "--rebase", "origin", defaultBranch)
 	pullCmd.Dir = workDir
 	pullCmd.Stderr = &stderr
-	pullCmd.Env = os.Environ() // Inherit PATH to find git executable
+	pullCmd.Env = syncGitEnv()
 	util.SetDetachedProcessGroup(pullCmd)
 	if err := pullCmd.Run(); err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
@@ -730,7 +742,7 @@ func (d *Daemon) syncWorkspace(workDir string) {
 		popCmd := exec.Command("git", "stash", "pop")
 		popCmd.Dir = workDir
 		popCmd.Stderr = &stderr
-		popCmd.Env = os.Environ()
+		popCmd.Env = syncGitEnv()
 		util.SetDetachedProcessGroup(popCmd)
 		if err := popCmd.Run(); err != nil {
 			errMsg := strings.TrimSpace(stderr.String())
@@ -749,7 +761,7 @@ func (d *Daemon) isWorkingTreeDirty(workDir string) bool {
 	// "git status --porcelain" outputs nothing if clean
 	cmd := exec.Command("git", "status", "--porcelain")
 	cmd.Dir = workDir
-	cmd.Env = os.Environ()
+	cmd.Env = syncGitEnv()
 	util.SetDetachedProcessGroup(cmd)
 	output, err := cmd.Output()
 	if err != nil {
