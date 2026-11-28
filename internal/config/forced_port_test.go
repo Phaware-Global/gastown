@@ -46,3 +46,13 @@ func TestForcedDoltPortOutranksTownConfig(t *testing.T) {
 		}
 	}
 }
+
+// A child must see a malformed value as it is, so that it refuses to run too.
+func TestAgentEnvPassesForcedDoltPortThrough(t *testing.T) {
+	for _, value := range []string{"abc", "99999", " 4000 ", "4000"} {
+		t.Setenv(doltport.ForceEnv, value)
+		if got := AgentEnv(AgentEnvConfig{Role: "polecat"})[doltport.ForceEnv]; got != value {
+			t.Errorf("%s = %q in the child, want %q", doltport.ForceEnv, got, value)
+		}
+	}
+}

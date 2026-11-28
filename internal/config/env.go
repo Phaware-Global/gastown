@@ -394,7 +394,8 @@ func AgentEnv(cfg AgentEnvConfig) map[string]string {
 
 	if port, ok := doltport.Forced(); ok {
 		portStr := strconv.Itoa(port)
-		env[doltport.ForceEnv] = portStr
+		// As given, so that a child refuses a value that names no port too.
+		env[doltport.ForceEnv] = os.Getenv(doltport.ForceEnv)
 		env["GT_DOLT_PORT"] = portStr
 		env["BEADS_DOLT_PORT"] = portStr
 	}
