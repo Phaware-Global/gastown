@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -84,7 +85,7 @@ func TestGateReviewPost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := stubReviewerPasses(t, "security")
 			runStubPass(t, dir, "security", sha, answer)
-			supplied, err := consolidateVerifiedPasses(7, sha, &reviewer.Edits{})
+			supplied, err := consolidateVerifiedPasses(7, sha, "", &reviewer.Edits{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -123,7 +124,7 @@ func TestGateReviewPostBaseOverride(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := stubConsolidateInputs(t, derived, "security")
 			runResultPass(t, dir, reviewer.PerspectiveResult{Perspective: "security", Verdict: "ok"})
-			supplied, err := consolidateVerifiedPasses(7, consolidateTestSHA,
+			supplied, err := consolidateVerifiedPasses(7, consolidateTestSHA, "",
 				&reviewer.Edits{BaseSHA: tc.base, BaseReason: tc.reason})
 			if err != nil {
 				t.Fatal(err)
@@ -258,5 +259,97 @@ func TestReviewerRunRefusesTwoStdinInputs(t *testing.T) {
 	err := runReviewerRun(reviewerRunCmd, nil)
 	if err == nil || !strings.Contains(err.Error(), "cannot both read from stdin") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestGateReviewPostCarried(t *testing.T) {
+	repo := t.TempDir()
+	t.Chdir(repo)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commit := func(file, content string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, file), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", file)
+		git("commit", "-qm", file)
+		return git("rev-parse", "HEAD")
+	}
+	git("init", "-q", "-b", "main")
+	commit("shared.txt", "1\n2\n3\n4\n5\n6\n7\n8\n")
+	git("checkout", "-qb", "pr")
+	reviewed := commit("shared.txt", "1\n2\n3\n4\n5\n6\nPR\n8\n")
+
+	// head returns the PR head after the given change on top of the reviewed one.
+	head := func(name string, change func()) string {
+		git("checkout", "-q", "main")
+		git("checkout", "-qB", name, reviewed)
+		change()
+		return git("rev-parse", "HEAD")
+	}
+	mergeMain := func(file, content string) func() {
+		return func() {
+			git("checkout", "-q", "main")
+			git("reset", "-q", "--hard", git("merge-base", reviewed, "main"))
+			commit(file, content)
+			git("checkout", "-q", "-")
+			git("merge", "-q", "--no-edit", "main")
+		}
+	}
+
+	tests := []struct {
+		name    string
+		change  func()
+		wantErr string
+	}{
+		{name: "merge of base touching another file", change: mergeMain("other.txt", "o\n")},
+		{name: "merge of base editing the same file without moving the PR's lines",
+			change: mergeMain("shared.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\n")},
+		{name: "merge of base that moves the PR's lines",
+			change: mergeMain("shared.txt", "0\n1\n2\n3\n4\n5\n6\n7\n8\n"), wantErr: "diff changed"},
+		{name: "new PR commit", change: func() { commit("extra.txt", "x\n") }, wantErr: "diff changed"},
+		{name: "whitespace-only change", change: func() { commit("shared.txt", "1\n2\n3\n4\n5\n6\nPR \n8\n") }, wantErr: "diff changed"},
+		{name: "changed binary", change: func() { commit("blob.bin", "\x00\x01") }, wantErr: "diff changed"},
+	}
+	prevBase := resolveConsolidateBaseSHA
+	resolveConsolidateBaseSHA = func(_ int, sha string) string { return git("merge-base", "main", sha) }
+	t.Cleanup(func() { resolveConsolidateBaseSHA = prevBase })
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			newHead := head(fmt.Sprintf("case%d", i), tc.change)
+			dir := stubReviewerPasses(t, "security")
+			runStubPass(t, dir, "security", reviewed, `{"perspective":"security","verdict":"clean","findings":[]}`)
+
+			if _, err := consolidateVerifiedPasses(7, newHead, "", &reviewer.Edits{}); err == nil {
+				t.Fatal("a new head was accepted without --carried-from")
+			}
+			fs, err := consolidateVerifiedPasses(7, newHead, reviewed, &reviewer.Edits{})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			posted, err := gateReviewPost(7, "", fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if body := posted.SummaryBody(newHead); !strings.Contains(body, "Carried from:** `"+reviewed+"`") {
+				t.Errorf("body does not name the reviewed head:\n%s", body)
+			}
+		})
 	}
 }
