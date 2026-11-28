@@ -240,7 +240,8 @@ gt reviewer prompt security    --pr <N> --sha <head-sha> --round 1 > prompt-secu
 #     saved to perspective-<name>.json
 gt reviewer consolidate perspective-*.json --sha <head-sha> [--edits edits.json] --out findings.json
 # Findings outside the PR diff are demoted to non-blocking. The diff base is
-# derived automatically; --base-sha <merge-base> overrides it.
+# derived automatically; --base-sha <merge-base> overrides it, and needs
+# --base-reason (shown in the review) when it differs from the derived one.
 gt reviewer post --pr <N> --findings findings.json # the ONLY sanctioned posting path
 gt reviewer done                                    # clear state + self-terminate the session
 ```
@@ -278,7 +279,8 @@ The coordinator never edits raw results. Changes go in `consolidate --edits
 <file>` (`gt reviewer consolidate --help` shows the shape): drop with a reason,
 merge, reword, add a note, re-anchor, shorten a verdict, drop an opportunity.
 A merge stays within one file, and edits that would lower a kept finding's
-severity are refused. Each perspective may supply only one result.
+severity are refused. Each enabled perspective supplies exactly one result. HTML
+in your text posts as literal text.
 Every consolidated finding names its raw ids. The body lists dropped findings
 with reasons, and labels reworded and added text as the reviewer's.
 

@@ -455,7 +455,9 @@ func (fs *Findings) SummaryBody(reviewedSHA string) string {
 	if sha != "" {
 		fmt.Fprintf(&b, " · **Reviewed SHA:** `%s`", sha)
 	}
-	return b.String()
+	// The summary holds no markup of its own, and any in its one-line texts could
+	// hide the disclosures that follow it.
+	return neutralizeMarkup(b.String())
 }
 
 // blockers returns the findings that actually hold the merge: high priority and

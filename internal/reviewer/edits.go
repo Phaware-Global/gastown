@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -17,9 +18,10 @@ type Edits struct {
 	Note            []NoteEdit        `json:"note,omitempty"`
 	Reanchor        []ReanchorEdit    `json:"reanchor,omitempty"`
 	Verdict         map[string]string `json:"verdict,omitempty"`
-	// BaseSHA records a diff base overridden with --base-sha. An edits file may
-	// not set it.
-	BaseSHA string `json:"base_sha,omitempty"`
+	// BaseSHA and BaseReason record a diff base overridden with --base-sha. An
+	// edits file may not set them.
+	BaseSHA    string `json:"base_sha,omitempty"`
+	BaseReason string `json:"base_reason,omitempty"`
 }
 
 // DropEdit removes a finding for a stated reason.
@@ -73,8 +75,8 @@ func ParseEdits(data []byte) (*Edits, error) {
 	if err := decodeStrictJSON(data, &e); err != nil {
 		return nil, fmt.Errorf("parsing edits JSON: %w", err)
 	}
-	if e.BaseSHA != "" {
-		return nil, fmt.Errorf("edits may not set base_sha: pass the diff base with --base-sha")
+	if e.BaseSHA != "" || e.BaseReason != "" {
+		return nil, fmt.Errorf("edits may not set the diff base: use --base-sha and --base-reason")
 	}
 	return &e, nil
 }
@@ -96,7 +98,7 @@ func (e *Edits) describe() string {
 		parts = append(parts, "dropped opportunities "+strings.Join(e.DropOpportunity, ", "))
 	}
 	if e.BaseSHA != "" {
-		parts = append(parts, "set the diff base to "+e.BaseSHA)
+		parts = append(parts, fmt.Sprintf("set the diff base to %s, not the derived one: %s", e.BaseSHA, e.BaseReason))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -181,7 +183,7 @@ func applyEdits(results []PerspectiveResult, e *Edits) ([]PerspectiveResult, []D
 			{"suggestion", r.Suggestion, &f.Suggestion},
 		} {
 			if v := strings.TrimSpace(field.value); v != "" {
-				*field.target = v
+				*field.target = neutralizeMarkup(v)
 				fields = append(fields, field.name)
 			}
 		}
@@ -199,7 +201,7 @@ func applyEdits(results []PerspectiveResult, e *Edits) ([]PerspectiveResult, []D
 		if err != nil {
 			return nil, nil, err
 		}
-		text := strings.TrimSpace(n.Text)
+		text := neutralizeMarkup(strings.TrimSpace(n.Text))
 		if text == "" {
 			return nil, nil, fmt.Errorf("note on %s is empty", n.ID)
 		}
@@ -365,3 +367,43 @@ func prioritiesBySource(fs *Findings) map[string]string {
 	}
 	return out
 }
+
+// markupOpener matches a "<" that could open an HTML comment or tag.
+var markupOpener = regexp.MustCompile(`<([A-Za-z!/?])`)
+
+// neutralizeMarkup makes such a "<" render as text, so that nothing after it can
+// be hidden from the review's reader. The zero-width space it inserts reads the
+// same in prose and in code spans.
+func neutralizeMarkup(s string) string {
+	return markupOpener.ReplaceAllString(s, "<\u200b${1}")
+}
+
+// SetBaseOverride records a --base-sha that differs from derived, the base the
+// PR itself implies ("" when it cannot be derived). A later base puts earlier
+// findings out of scope, so it needs a reason, which the review body shows.
+func (e *Edits) SetBaseOverride(override, derived, reason string) error {
+	override, reason = strings.TrimSpace(override), strings.TrimSpace(reason)
+	if override == "" {
+		if reason != "" {
+			return fmt.Errorf("--base-reason needs --base-sha")
+		}
+		return nil
+	}
+	if !baseObjectName.MatchString(override) {
+		return fmt.Errorf("--base-sha %q: want a commit's hex object name", override)
+	}
+	if SameCommit(override, derived) {
+		return nil
+	}
+	if reason == "" || !oneLine(reason) || len([]rune(reason)) > MaxReasonLen {
+		if derived == "" {
+			derived = "unknown"
+		}
+		return fmt.Errorf("--base-sha %s differs from the derived diff base (%s): "+
+			"--base-reason is required, one line of at most %d characters", override, derived, MaxReasonLen)
+	}
+	e.BaseSHA, e.BaseReason = override, reason
+	return nil
+}
+
+var baseObjectName = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)

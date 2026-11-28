@@ -147,8 +147,10 @@ Read the request bead/mail to extract `<pr>`, the recorded head `<sha>`, and the
    ```
    Findings are classified against the PR's diff: anything anchored outside it,
    or whose fix lives in files this PR never touched, posts as non-blocking.
-   The diff base is derived automatically; pass `--base-sha <merge-base>` only
-   to override it. Do not edit `findings.json` or a result file.
+   Every enabled perspective needs a result. The diff base is derived
+   automatically; override it with `--base-sha <merge-base>` only when it is
+   wrong, and say why with `--base-reason`, which the review shows. Do not edit
+   `findings.json` or a result file.
 
 7. **Post exactly one review:**
    ```bash

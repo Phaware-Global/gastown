@@ -292,3 +292,31 @@ func TestParseEditsRefusesBaseSHA(t *testing.T) {
 		t.Fatalf("err = %v, want a pointer to --base-sha", err)
 	}
 }
+
+// Coordinator text must not be able to hide what the review body discloses.
+func TestCoordinatorTextCannotOpenMarkup(t *testing.T) {
+	const hide = "x <!-- <details> </p> y"
+	fs, err := ConsolidateWithEdits(twoLensResults(t), &Edits{
+		Drop:    []DropEdit{{ID: "security:2", Reason: hide}},
+		Reword:  []RewordEdit{{ID: "security:1", Title: hide, Body: hide, Suggestion: hide}},
+		Note:    []NoteEdit{{ID: "security:1", Text: hide}},
+		Verdict: map[string]string{"security": hide},
+		BaseSHA: "abc1234", BaseReason: hide,
+	}, testSHA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := fs.SummaryBody(testSHA)
+	for _, f := range fs.Findings {
+		rendered += "\n" + f.FormatBody()
+	}
+	for _, opener := range []string{"<!--", "<details", "</p"} {
+		if strings.Contains(rendered, opener) {
+			t.Errorf("%q survived:\n%s", opener, rendered)
+		}
+	}
+	// A comparison is not markup and stays as written.
+	if got := neutralizeMarkup("a < b <= c"); got != "a < b <= c" {
+		t.Errorf("neutralizeMarkup changed plain text: %q", got)
+	}
+}

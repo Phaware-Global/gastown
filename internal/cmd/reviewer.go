@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +57,8 @@ var (
 
 	reviewerPassDir          string
 	reviewerConsolidateEdits string
+
+	reviewerConsolidateBaseReason string
 )
 
 var reviewerCmd = &cobra.Command{
@@ -224,8 +227,10 @@ in --edits, addressing findings by raw id "perspective:N" (1-based):
    "drop_opportunity": ["security:1"]}
 
 A merge stays within one file, and edits that would lower a kept finding's
-severity are refused: only a drop, with its reason, can ease the verdict. The
-diff base is set with --base-sha, not in this file.
+severity are refused: only a drop, with its reason, can ease the verdict. Every
+enabled perspective must supply a result. The diff base is not set in this file:
+--base-sha overrides it, and one differing from the derived base also needs
+--base-reason, which the review body shows.
 
 Every consolidated finding names its raw ids. The review body lists each dropped
 finding with its reason, and labels reworded and added text as the reviewer's.
@@ -238,7 +243,7 @@ The output is the findings JSON that 'gt reviewer post' consumes:
     and perspective tags unioned (one line, one thread — four lenses describing
     one defect are one fix),
   - a file's low-priority findings collapse into a single non-blocking thread,
-  - with --base-sha, findings outside the PR's diff are classified out of scope
+  - findings outside the PR's diff are classified out of scope
     and posted as non-blocking rather than as merge blockers.
 
 Deterministic dedup lives here, in Go, rather than in per-run reviewer judgment.
@@ -310,6 +315,8 @@ func init() {
 		"reviewed head SHA to record in the consolidated payload")
 	reviewerConsolidateCmd.Flags().StringVar(&reviewerConsolidateEdits, "edits", "",
 		`JSON file of your changes to the raw findings (or "-" for stdin)`)
+	reviewerConsolidateCmd.Flags().StringVar(&reviewerConsolidateBaseReason, "base-reason", "",
+		"why --base-sha differs from the derived base (shown in the review)")
 	reviewerConsolidateCmd.Flags().StringVar(&reviewerConsolidateBaseSHA, "base-sha", "",
 		"merge-base the PR is diffed against; enables scope classification "+
 			"(findings outside the diff post as non-blocking)")
@@ -850,8 +857,9 @@ func runReviewerConsolidate(cmd *cobra.Command, args []string) error {
 			return err
 		}
 	}
-	if base := strings.TrimSpace(reviewerConsolidateBaseSHA); base != "" {
-		edits.BaseSHA = base
+	derivedBase := resolveConsolidateBaseSHA()
+	if err := edits.SetBaseOverride(reviewerConsolidateBaseSHA, derivedBase, reviewerConsolidateBaseReason); err != nil {
+		return err
 	}
 
 	var results []reviewer.PerspectiveResult
@@ -897,15 +905,25 @@ func runReviewerConsolidate(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// A lens left out would ease the verdict with nothing in the review to say so.
+	required, err := reviewerEnabledPerspectives()
+	if err != nil {
+		return fmt.Errorf("resolving the enabled perspectives: %w", err)
+	}
+	if missing := missingPerspectives(required, results); len(missing) > 0 {
+		return fmt.Errorf("no result for enabled perspective(s): %s. Pass one per perspective; "+
+			"to leave a finding out, drop it in --edits with a reason", strings.Join(missing, ", "))
+	}
+
 	// Build the diff manifest so findings can be classified against what this
-	// PR actually changed. Best-effort by design: --base-sha is optional, and a
+	// PR actually changed. Best-effort by design: a base may be underivable, and a
 	// git failure yields a nil manifest, which classifies everything as
 	// ScopeUnknown and changes nothing. Scope filtering must never be able to
 	// silently downgrade a review just because git was unavailable — a missing
 	// manifest is missing evidence, not evidence of good scope.
 	base := edits.BaseSHA
 	if base == "" {
-		base = resolveConsolidateBaseSHA()
+		base = derivedBase
 	}
 	manifest := buildDiffManifest(base, reviewerConsolidateSHA)
 
@@ -966,6 +984,19 @@ func runReviewerConsolidate(cmd *cobra.Command, args []string) error {
 	}
 	_, err = os.Stdout.Write(encoded)
 	return err
+}
+
+// missingPerspectives lists the required perspectives that supplied no result.
+func missingPerspectives(required []string, results []reviewer.PerspectiveResult) []string {
+	var missing []string
+	for _, name := range required {
+		if !slices.ContainsFunc(results, func(r reviewer.PerspectiveResult) bool {
+			return strings.EqualFold(r.Perspective, name)
+		}) {
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }
 
 // resolveCrewRequester returns a mail address that an agent actually polls.
@@ -1320,9 +1351,9 @@ func isHexObjectName(s string) bool {
 	return true
 }
 
-// resolveConsolidateBaseSHA returns the merge-base to classify findings
-// against: the explicit --base-sha when given, otherwise derived the same way
-// `gt reviewer prompt` derives it.
+// resolveConsolidateBaseSHA derives the merge-base to classify findings against,
+// the same way `gt reviewer prompt` derives it. A variable so tests can run
+// outside a rig.
 //
 // The derivation is not a convenience. The sanctioned consolidate invocation —
 // the one the role template, `gt prime` and the runbook all print, and which the
@@ -1336,10 +1367,7 @@ func isHexObjectName(s string) bool {
 // The PR number comes from the heartbeat rather than a new --pr flag, because
 // consolidate deliberately takes no --pr (it inherits the heartbeat's identity
 // fields so the record stays complete across the phase change).
-func resolveConsolidateBaseSHA() string {
-	if b := strings.TrimSpace(reviewerConsolidateBaseSHA); b != "" {
-		return b
-	}
+var resolveConsolidateBaseSHA = func() string {
 	rigPath := reviewerRigPathForHeartbeat()
 	if rigPath == "" {
 		return ""
