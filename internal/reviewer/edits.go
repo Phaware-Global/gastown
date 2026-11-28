@@ -12,12 +12,14 @@ import (
 type Edits struct {
 	Drop            []DropEdit        `json:"drop,omitempty"`
 	DropOpportunity []string          `json:"drop_opportunity,omitempty"` // "perspective:N"
-	Merge           [][]string        `json:"merge,omitempty"`            // the first id gives the anchor
+	Merge           [][]string        `json:"merge,omitempty"`            // one file; the first id gives the line
 	Reword          []RewordEdit      `json:"reword,omitempty"`
 	Note            []NoteEdit        `json:"note,omitempty"`
 	Reanchor        []ReanchorEdit    `json:"reanchor,omitempty"`
 	Verdict         map[string]string `json:"verdict,omitempty"`
-	BaseSHA         string            `json:"base_sha,omitempty"` // overridden diff base
+	// BaseSHA records a diff base overridden with --base-sha. An edits file may
+	// not set it.
+	BaseSHA string `json:"base_sha,omitempty"`
 }
 
 // DropEdit removes a finding for a stated reason.
@@ -71,6 +73,9 @@ func ParseEdits(data []byte) (*Edits, error) {
 	if err := decodeStrictJSON(data, &e); err != nil {
 		return nil, fmt.Errorf("parsing edits JSON: %w", err)
 	}
+	if e.BaseSHA != "" {
+		return nil, fmt.Errorf("edits may not set base_sha: pass the diff base with --base-sha")
+	}
 	return &e, nil
 }
 
@@ -113,7 +118,16 @@ func applyEdits(results []PerspectiveResult, e *Edits) ([]PerspectiveResult, []D
 	out := append([]PerspectiveResult(nil), results...)
 	byName := map[string]int{}
 	byID := map[string]findingPos{}
+	seen := map[string]bool{}
 	for ri := range out {
+		// Raw ids are built from the name, so a shared one would let an edit to
+		// one result's finding reach another's.
+		if name := strings.ToLower(out[ri].Perspective); seen[name] {
+			return nil, nil, fmt.Errorf("two results are for perspective %q; pass one per perspective",
+				out[ri].Perspective)
+		} else {
+			seen[name] = true
+		}
 		byName[out[ri].Perspective] = ri
 		out[ri].Findings = append([]Finding(nil), out[ri].Findings...)
 		for fi := range out[ri].Findings {
@@ -195,6 +209,7 @@ func applyEdits(results []PerspectiveResult, e *Edits) ([]PerspectiveResult, []D
 		f.ReviewerNote = mergeText(f.ReviewerNote, text)
 	}
 
+	reanchored := map[string]bool{}
 	for _, r := range e.Reanchor {
 		f, err := find(r.ID)
 		if err != nil {
@@ -203,10 +218,14 @@ func applyEdits(results []PerspectiveResult, e *Edits) ([]PerspectiveResult, []D
 		if r.Line < 1 {
 			return nil, nil, fmt.Errorf("reanchor %s: line must be positive", r.ID)
 		}
+		if reanchored[r.ID] {
+			return nil, nil, fmt.Errorf("finding %s is re-anchored twice", r.ID)
+		}
+		reanchored[r.ID] = true
 		f.Line = r.Line
 	}
 
-	// A merge moves the others onto the first one's anchor, where consolidation
+	// A merge moves the others onto the first one's line, where consolidation
 	// folds findings together.
 	merged := map[string]bool{}
 	for _, group := range e.Merge {
@@ -227,7 +246,13 @@ func applyEdits(results []PerspectiveResult, e *Edits) ([]PerspectiveResult, []D
 				anchor = f
 				continue
 			}
-			f.Path, f.Line = anchor.Path, anchor.Line
+			if f.Path != anchor.Path {
+				return nil, nil, fmt.Errorf("merge %v: %s and %s are in different files", group, group[0], id)
+			}
+			if reanchored[id] {
+				return nil, nil, fmt.Errorf("reanchor %s has no effect: the merge moves it to %s's line", id, group[0])
+			}
+			f.Line = anchor.Line
 		}
 	}
 
@@ -286,6 +311,9 @@ func ConsolidateWithEdits(results []PerspectiveResult, edits *Edits, reviewedSHA
 		return nil, err
 	}
 	fs := Consolidate(edited, reviewedSHA, manifest)
+	if err := refuseDemotions(results, fs, manifest); err != nil {
+		return nil, err
+	}
 	if edits != nil {
 		for i, r := range results {
 			_, fs.Summary.Verdicts[i].Reworded = edits.Verdict[r.Perspective]
@@ -296,4 +324,44 @@ func ConsolidateWithEdits(results []PerspectiveResult, edits *Edits, reviewedSHA
 		fs.Edits = edits
 	}
 	return fs, nil
+}
+
+// refuseDemotions rejects edits that leave a kept finding less severe than it
+// would be without them: moving one can fold it into a finding whose fix lies
+// outside the diff, which makes both non-blocking. Dropping stays possible, as
+// the review body shows its reason.
+func refuseDemotions(results []PerspectiveResult, edited *Findings, manifest DiffManifest) error {
+	raw, _, err := applyEdits(results, nil)
+	if err != nil {
+		return err
+	}
+	before := prioritiesBySource(Consolidate(raw, "", manifest))
+	after := prioritiesBySource(edited)
+	for _, r := range raw {
+		for _, f := range r.Findings {
+			id := f.Sources[0]
+			// A finding is only as severe unedited as it was itself: one folded
+			// into a graver finding loses nothing when that one is dropped.
+			was := f.Priority
+			if priorityRank(before[id]) < priorityRank(was) {
+				was = before[id]
+			}
+			if now, kept := after[id]; kept && priorityRank(now) < priorityRank(was) {
+				return fmt.Errorf("edits would lower %s from %s to %s; remove the merge or re-anchor that does this",
+					id, was, now)
+			}
+		}
+	}
+	return nil
+}
+
+// prioritiesBySource maps each raw id to the priority of the finding holding it.
+func prioritiesBySource(fs *Findings) map[string]string {
+	out := map[string]string{}
+	for _, f := range fs.Findings {
+		for _, id := range f.Sources {
+			out[id] = f.Priority
+		}
+	}
+	return out
 }

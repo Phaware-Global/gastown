@@ -133,9 +133,11 @@ Read the request bead/mail to extract `<pr>`, the recorded head `<sha>`, and the
 
    The review body lists every dropped finding with your reason. Reworded text
    is labelled as yours, and a `note` is posted as your own, not a lens's. You
-   cannot add a finding no pass raised, or change a priority. Remaining nits are
-   not a reason to withhold approval — a PR whose findings are all medium or
-   below is APPROVED, with the nits posted as threads to fix.
+   cannot add a finding no pass raised, or change a priority: a merge stays
+   within one file, and edits that would lower a kept finding's severity are
+   refused. Remaining nits are not a reason to withhold approval — a PR whose
+   findings are all medium or below is APPROVED, with the nits posted as threads
+   to fix.
 
 6. **Consolidate** all per-perspective results into one findings payload. This
    deduplicates overlapping findings (same `file:line` and title) deterministically and

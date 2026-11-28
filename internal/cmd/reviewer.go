@@ -223,6 +223,10 @@ in --edits, addressing findings by raw id "perspective:N" (1-based):
    "verdict": {"security": "shorter verdict"},
    "drop_opportunity": ["security:1"]}
 
+A merge stays within one file, and edits that would lower a kept finding's
+severity are refused: only a drop, with its reason, can ease the verdict. The
+diff base is set with --base-sha, not in this file.
+
 Every consolidated finding names its raw ids. The review body lists each dropped
 finding with its reason, and labels reworded and added text as the reviewer's.
 

@@ -277,6 +277,8 @@ sequence above does not depend on this command, and nothing checks the receipts.
 The coordinator never edits raw results. Changes go in `consolidate --edits
 <file>` (`gt reviewer consolidate --help` shows the shape): drop with a reason,
 merge, reword, add a note, re-anchor, shorten a verdict, drop an opportunity.
+A merge stays within one file, and edits that would lower a kept finding's
+severity are refused. Each perspective may supply only one result.
 Every consolidated finding names its raw ids. The body lists dropped findings
 with reasons, and labels reworded and added text as the reviewer's.
 
