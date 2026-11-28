@@ -29,6 +29,8 @@ type SlingContextFields struct {
 	Convoy           string `json:"convoy,omitempty"`
 	BaseBranch       string `json:"base_branch,omitempty"`
 	ResumeBranch     string `json:"resume_branch,omitempty"`
+	ReviewPR         int    `json:"review_pr,omitempty"`
+	ReviewBranch     string `json:"review_branch,omitempty"`
 	NoMerge          bool   `json:"no_merge,omitempty"`
 	ReviewOnly       bool   `json:"review_only,omitempty"`
 	Account          string `json:"account,omitempty"`
@@ -255,6 +257,8 @@ type DispatchParams struct {
 	Merge        string
 	BaseBranch   string
 	ResumeBranch string
+	ReviewPR     int
+	ReviewBranch string
 	Account      string
 	Agent        string
 	Mode         string
@@ -273,6 +277,8 @@ func ReconstructFromContext(ctx *SlingContextFields) DispatchParams {
 		Merge:        ctx.Merge,
 		BaseBranch:   ctx.BaseBranch,
 		ResumeBranch: ctx.ResumeBranch,
+		ReviewPR:     ctx.ReviewPR,
+		ReviewBranch: ctx.ReviewBranch,
 		Account:      ctx.Account,
 		Agent:        ctx.Agent,
 		Mode:         ctx.Mode,

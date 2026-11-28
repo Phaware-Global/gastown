@@ -31,6 +31,8 @@ func TestReviewFixHooksEnv(t *testing.T) {
 		{name: "ordinary work", assigned: fakeAssigned{byStatus: work("dispatched_by: mayor")}},
 		{name: "review PR", assigned: fakeAssigned{byStatus: work("review_pr: 7")}, trusted: true},
 		{name: "review branch", assigned: fakeAssigned{byStatus: work("review_branch: polecat/a/x")}, trusted: true},
+		{name: "resumed branch", assigned: fakeAssigned{byStatus: work(`attached_vars: ["issue=x","resume_branch=polecat/a/x"]`)}, trusted: true},
+		{name: "other vars", assigned: fakeAssigned{byStatus: work(`attached_vars: ["base_branch=main"]`)}},
 		{name: "in progress", assigned: fakeAssigned{byStatus: map[string][]*beads.Issue{
 			"in_progress": {{Description: "review_pr: 7"}}}}, trusted: true},
 		{name: "dispatch known, fields not stored", assigned: fakeAssigned{}, dispatched: true, trusted: true},

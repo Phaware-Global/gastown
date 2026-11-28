@@ -87,7 +87,8 @@ func removeUnexpected(dir string) error {
 		return err
 	}
 	for _, name := range names {
-		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+		// A concurrent Install may have removed it first.
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("trusted hooks: removing unexpected file: %w", err)
 		}
 	}

@@ -154,6 +154,8 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 			Vars:             slingVars,
 			Merge:            slingMerge,
 			BaseBranch:       slingBaseBranch,
+			ReviewPR:         slingPR,
+			ReviewBranch:     slingBranchOverride,
 			Account:          slingAccount,
 			Agent:            slingAgent,
 			NoConvoy:         slingNoConvoy,

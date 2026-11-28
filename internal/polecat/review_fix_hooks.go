@@ -3,10 +3,16 @@ package polecat
 import (
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/githooks"
 )
+
+// ResumeBranchVar prefixes the formula var that records, on the bead, a
+// dispatch onto an existing branch (gt sling --branch or --pr).
+const ResumeBranchVar = "resume_branch="
 
 type assignedLister interface {
 	List(beads.ListOptions) ([]*beads.Issue, error)
@@ -40,7 +46,12 @@ func holdsReviewFix(l assignedLister, assignee string) (bool, error) {
 			return false, err
 		}
 		for _, issue := range issues {
-			if f := beads.ParseAttachmentFields(issue); f != nil && (f.ReviewPR > 0 || f.ReviewBranch != "") {
+			f := beads.ParseAttachmentFields(issue)
+			if f == nil {
+				continue
+			}
+			resumed := slices.ContainsFunc(f.AttachedVars, func(v string) bool { return strings.HasPrefix(v, ResumeBranchVar) })
+			if f.ReviewPR > 0 || f.ReviewBranch != "" || resumed {
 				return true, nil
 			}
 		}

@@ -599,6 +599,8 @@ func dispatchSingleBead(b capacity.PendingBead, townRoot, _ string) (*SlingResul
 		Merge:            dp.Merge,
 		BaseBranch:       dp.BaseBranch,
 		ResumeBranch:     dp.ResumeBranch,
+		ReviewPR:         dp.ReviewPR,
+		ReviewBranch:     dp.ReviewBranch,
 		NoMerge:          dp.NoMerge,
 		ReviewOnly:       dp.ReviewOnly,
 		Account:          dp.Account,

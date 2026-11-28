@@ -1,11 +1,11 @@
 #!/bin/bash
 # Installed and overwritten by gt. Do not edit.
 #
-# Blocks a push to the default branch that makes an integration branch tip
-# newly reachable, unless GT_INTEGRATION_LAND=1 is set, which only
+# Blocks, in a polecat session, a push of a branch HEAD is not on, unless
+# GT_ALLOW_OFFBRANCH_PUSH=1: it pushes a stale ref or nothing at all, stranding
+# the work. Blocks a push to the default branch that makes an integration branch
+# tip newly reachable, unless GT_INTEGRATION_LAND=1 is set, which only
 # "gt mq integration land" does.
-
-[[ "$GT_INTEGRATION_LAND" == "1" ]] && exit 0
 
 default_branch=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's#refs/remotes/origin/##')
 if [[ -z "$default_branch" ]]; then
@@ -18,8 +18,17 @@ fi
 
 zero=0000000000000000000000000000000000000000
 
-while read -r _ local_sha remote_ref remote_sha; do
-  [[ "$remote_ref" == "refs/heads/$default_branch" ]] || continue
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ -n "$GT_POLECAT" && "$GT_ALLOW_OFFBRANCH_PUSH" != "1" &&
+    "$local_ref" == refs/heads/* && "$local_sha" != "$zero" ]]; then
+    head_branch=$(git symbolic-ref --short -q HEAD)
+    if [[ -n "$head_branch" && "$head_branch" != "${local_ref#refs/heads/}" ]]; then
+      echo "BLOCKED: pushing '${local_ref#refs/heads/}' while HEAD is on '$head_branch'."
+      echo "Switch to that branch, or set GT_ALLOW_OFFBRANCH_PUSH=1 if this is intended."
+      exit 1
+    fi
+  fi
+  [[ "$GT_INTEGRATION_LAND" != "1" && "$remote_ref" == "refs/heads/$default_branch" ]] || continue
   # Deletions and initial pushes have nothing to compare.
   [[ "$remote_sha" == "$zero" || "$local_sha" == "$zero" ]] && continue
 

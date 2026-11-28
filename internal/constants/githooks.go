@@ -16,8 +16,6 @@ var inheritedGitConfig = map[string]bool{
 	"core.autocrlf":      true,
 	"core.longpaths":     true,
 	"gc.auto":            true,
-	"http.proxy":         true,
-	"http.sslcainfo":     true,
 	"init.defaultbranch": true,
 	"maintenance.auto":   true,
 	"safe.directory":     true,

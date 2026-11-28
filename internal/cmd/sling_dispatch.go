@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/events"
 	"github.com/steveyegge/gastown/internal/mail"
+	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/style"
 )
 
@@ -28,6 +30,8 @@ type SlingParams struct {
 	Merge        string   // --merge (convoy strategy)
 	BaseBranch   string   // --base-branch
 	ResumeBranch string   // --branch / --pr (resume existing PR branch, gh#3602)
+	ReviewPR     int      // --review-pr
+	ReviewBranch string   // --review-branch
 	Account      string   // --account
 	Agent        string   // --agent
 	NoConvoy     bool     // --no-convoy
@@ -111,6 +115,9 @@ func executeSling(params SlingParams) (*SlingResult, error) {
 
 	result := &SlingResult{
 		BeadID: params.BeadID,
+	}
+	if params.ResumeBranch != "" {
+		params.Vars = append(slices.Clone(params.Vars), polecat.ResumeBranchVar+params.ResumeBranch)
 	}
 
 	// 0. Check if rig is parked or docked before dispatching (gt-4owfd.1, gt-11y)
@@ -254,6 +261,8 @@ func executeSling(params SlingParams) (*SlingResult, error) {
 		return result, fmt.Errorf("failed to spawn polecat: %w", err)
 	}
 	result.SpawnInfo = spawnInfo
+	reviewFix := isReviewFixSling(params.ReviewPR, params.ReviewBranch, params.ResumeBranch)
+	spawnInfo.reviewFix = reviewFix
 	result.PolecatName = spawnInfo.PolecatName
 
 	targetAgent := spawnInfo.AgentID()
@@ -370,9 +379,17 @@ func executeSling(params SlingParams) (*SlingResult, error) {
 		ReviewOnly:       params.ReviewOnly,
 		Mode:             params.Mode,
 		FormulaVars:      strings.Join(allVars, "\n"),
+		ReviewPR:         params.ReviewPR,
+		ReviewBranch:     params.ReviewBranch,
 	}
 	// Use beadToHook for the update target (may differ from beadID when formula-on-bead)
-	if err := storeFieldsInBead(beadToHook, fieldUpdates); err != nil {
+	if err := storeFieldsInBeadFn(beadToHook, fieldUpdates); err != nil {
+		// As in runSling: an unrecorded review-fix loses its hooks on restart.
+		if reviewFix {
+			rollbackSlingArtifactsFn(spawnInfo, beadToHook, hookWorkDir, convoyID)
+			result.ErrMsg = "recording review-fix failed"
+			return result, fmt.Errorf("recording the review-fix on %s: %w", beadToHook, err)
+		}
 		fmt.Printf("  %s Could not store fields in bead: %v\n", style.Dim.Render("Warning:"), err)
 	}
 

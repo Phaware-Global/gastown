@@ -4,6 +4,7 @@ package githooks
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -137,5 +138,74 @@ func TestUnexpectedFilesInTheTrustedDirectory(t *testing.T) {
 				t.Errorf("entries after Install = %v, want only the guard", entries)
 			}
 		})
+	}
+}
+
+// Sessions start concurrently, and one that fails to install runs no git at all.
+func TestConcurrentInstallWithAStrayFile(t *testing.T) {
+	town := t.TempDir()
+	dir, err := Install(town)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := range 200 {
+		for _, name := range []string{".DS_Store", "a", "b"} {
+			if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start := make(chan struct{})
+		errs := make(chan error, 8)
+		for range cap(errs) {
+			go func() {
+				<-start
+				_, err := Install(town)
+				errs <- err
+			}()
+		}
+		close(start)
+		for range cap(errs) {
+			if err := <-errs; err != nil {
+				t.Errorf("round %d: %v", round, err)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+func TestPrePushRefusesABranchHeadIsNotOn(t *testing.T) {
+	dir, err := Install(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", "-b", "polecat/a/mine", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	sha, zero := strings.Repeat("1", 40), strings.Repeat("0", 40)
+	for name, tc := range map[string]struct {
+		localRef, localSHA string
+		env                []string
+		blocked            bool
+	}{
+		"current branch":   {localRef: "refs/heads/polecat/a/mine", localSHA: sha},
+		"another branch":   {localRef: "refs/heads/polecat/b/theirs", localSHA: sha, blocked: true},
+		"HEAD refspec":     {localRef: "HEAD", localSHA: sha},
+		"deletion":         {localRef: "refs/heads/polecat/b/theirs", localSHA: zero},
+		"override":         {localRef: "refs/heads/polecat/b/theirs", localSHA: sha, env: []string{"GT_ALLOW_OFFBRANCH_PUSH=1"}},
+		"landing override": {localRef: "refs/heads/polecat/b/theirs", localSHA: sha, env: []string{"GT_INTEGRATION_LAND=1"}, blocked: true},
+		"not a polecat":    {localRef: "refs/heads/polecat/b/theirs", localSHA: sha, env: []string{"GT_POLECAT="}},
+	} {
+		cmd := exec.Command("bash", filepath.Join(dir, prePushName), "origin", "url")
+		cmd.Dir = repo
+		cmd.Env = append(append(os.Environ(), "GT_POLECAT=toast", "GT_ALLOW_OFFBRANCH_PUSH=", "GT_INTEGRATION_LAND="), tc.env...)
+		remote := "refs/heads/polecat/b/theirs"
+		cmd.Stdin = strings.NewReader(tc.localRef + " " + tc.localSHA + " " + remote + " " + zero + "\n")
+		out, err := cmd.CombinedOutput()
+		if (err != nil) != tc.blocked {
+			t.Errorf("%s: err = %v, want blocked = %v\n%s", name, err, tc.blocked, out)
+		}
 	}
 }
