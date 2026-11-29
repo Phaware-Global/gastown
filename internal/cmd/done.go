@@ -437,7 +437,23 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 
 	// Where the work being completed lives: this worktree's HEAD for a local
 	// polecat, the pushed work ref for a remote one (see doneWork).
-	work := resolveDoneWork(filepath.Join(townRoot, rigName), branch, isPolecatSession(cwd, townRoot))
+	isPolecatWork := isPolecatSession(cwd, townRoot)
+	work := resolveDoneWork(filepath.Join(townRoot, rigName), branch, isPolecatWork)
+
+	// A remote polecat's host worktree can be detached, and its HEAD then says
+	// nothing about the work: take the branch from the work refs and the bead.
+	// Only a COMPLETED exit needs it, so a failure is reported there.
+	var detachedErr error
+	if work.remote && (branch == "HEAD" || branch == "") {
+		resolved, err := detachedRemoteBranch(g, cwd, rigName, os.Getenv("GT_POLECAT"))
+		if err != nil {
+			detachedErr = err
+		} else {
+			fmt.Printf("→ Host worktree is detached; completing branch %s\n", resolved)
+			branch = resolved
+			work = resolveDoneWork(filepath.Join(townRoot, rigName), branch, isPolecatWork)
+		}
+	}
 
 	// Auto-detect cleanup status if not explicitly provided
 	// This prevents premature polecat cleanup by ensuring witness knows git state
@@ -800,6 +816,11 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		}
 		if workStatus.HasUncommittedChanges && !workStatus.CleanExcludingRuntime() {
 			return fmt.Errorf("cannot complete: uncommitted changes would be lost\nCommit your changes first, or use --status DEFERRED to exit without completing\nUncommitted: %s", workStatus.String())
+		}
+
+		if detachedErr != nil {
+			clearDoneIntentOnHardFail(cwd, townRoot, agentBeadID, issueID)
+			return fmt.Errorf("cannot complete: the host worktree has no branch checked out: %w", detachedErr)
 		}
 
 		// A remote polecat's commits are in its work ref, never in this
@@ -1176,6 +1197,26 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		var pushErr error
 		var pushedCommitSHA string
 
+		// The origin branch the work is published to: the polecat's own, except
+		// for a remote review fix, which goes to the PR's branch. A local
+		// review-fix polecat pushes there itself; a remote one cannot.
+		publishBranch := branch
+		var reviewFix *reviewFixPublish
+		var guardRef string
+		if work.remote && issueID != "" {
+			plan, err := remoteReviewFixPlan(g, work, cwd, rigName, os.Getenv("GT_POLECAT"), issueID, defaultBranch)
+			if err != nil {
+				pushFailed = true
+				errMsg := fmt.Sprintf("cannot publish the review fix: %v", err)
+				doneErrors = append(doneErrors, errMsg)
+				style.PrintWarning("%s", errMsg)
+				goto notifyWitness
+			}
+			if plan != nil {
+				reviewFix, publishBranch = plan, plan.branch
+			}
+		}
+
 		// Resume: skip push if already completed in a previous run (gt-aufru).
 		// Validate checkpoint branch matches current branch (ge-sbo: stale checkpoint
 		// on polecat reassignment causes new work to skip push for old branch).
@@ -1185,7 +1226,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 				// Stale checkpoint from a previous assignment — discard and push normally.
 				fmt.Printf("→ Discarding stale push checkpoint (was for branch %s, now on %s)\n",
 					checkpoints[CheckpointPushed], branch)
-			case !work.pushCheckpointHolds(g, branch):
+			case !work.pushCheckpointHolds(g, publishBranch):
 				// A remote worker pushed more after the checkpointed push.
 				fmt.Printf("→ Discarding push checkpoint: %s has moved since it was published\n", work.srcRef)
 			default:
@@ -1199,13 +1240,19 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		// when the tree was dirty, but an earlier auto-save/checkpoint
 		// cycle can have left an unverified commit on a now-clean branch
 		// (PR #184 review).
-		if reason := refuseUnverifiedPushRef(g, work.srcRef, unverifiedGuardProtectedBranches); reason != "" {
+		// A review fix publishes the commit named in its plan, so that commit is
+		// what the guards read.
+		guardRef = work.srcRef
+		if reviewFix != nil {
+			guardRef = reviewFix.tip
+		}
+		if reason := refuseUnverifiedPushRef(g, guardRef, unverifiedGuardProtectedBranches); reason != "" {
 			pushFailed = true
 			doneErrors = append(doneErrors, reason)
 			style.PrintWarning("%s", reason)
 			goto notifyWitness
 		}
-		if reason := refuseWIPCommitPushRef(g, work.srcRef, unverifiedGuardProtectedBranches); reason != "" {
+		if reason := refuseWIPCommitPushRef(g, guardRef, unverifiedGuardProtectedBranches); reason != "" {
 			pushFailed = true
 			doneErrors = append(doneErrors, reason)
 			style.PrintWarning("%s", reason)
@@ -1232,8 +1279,15 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		fmt.Printf("Pushing branch to remote...\n")
 		refspec = work.refspec(branch, branch)
 		pushedCommitSHA, _ = g.Rev(work.rev)
-		pushErr = work.push(g, refspec)
-		if pushErr != nil {
+		if reviewFix != nil {
+			fmt.Printf("→ Review fix: fast-forwarding PR branch %s\n", publishBranch)
+			pushedCommitSHA = reviewFix.tip
+			pushErr = reviewFix.push(g)
+		} else {
+			pushErr = work.push(g, refspec)
+		}
+		// The fallbacks push without the review fix's fast-forward checks.
+		if pushErr != nil && reviewFix == nil {
 			// Primary push failed — try fallback from the bare repo (GH #1348).
 			// When polecat sessions are reused or worktrees are stale, the worktree's
 			// git context may be broken. But the branch always exists in the bare repo
@@ -1267,7 +1321,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		if pushErr != nil {
 			// All push attempts failed
 			pushFailed = true
-			errMsg := fmt.Sprintf("push failed for branch '%s': %v", branch, pushErr)
+			errMsg := fmt.Sprintf("push failed for branch '%s': %v", publishBranch, pushErr)
 			doneErrors = append(doneErrors, errMsg)
 			style.PrintWarning("%s\nCommits exist locally but failed to push. Witness will be notified.", errMsg)
 			goto notifyWitness
@@ -1280,12 +1334,12 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			pushedCommitSHA, _ = g.Rev(work.rev)
 		}
 		if doneSkipVerify {
-			noteVerifiedPushSkipped(cwd, issueID, branch, pushedCommitSHA, "--skip-verify on branch push")
-		} else if verifyErr := verifyPushedCommitWithBareFallback(g, townRoot, rigName, branch, pushedCommitSHA); verifyErr != nil {
+			noteVerifiedPushSkipped(cwd, issueID, publishBranch, pushedCommitSHA, "--skip-verify on branch push")
+		} else if verifyErr := verifyPushedCommitWithBareFallback(g, townRoot, rigName, publishBranch, pushedCommitSHA); verifyErr != nil {
 			pushFailed = true
 			errMsg := verifyErr.Error()
 			doneErrors = append(doneErrors, errMsg)
-			noteVerifiedPushFailure(cwd, issueID, branch, pushedCommitSHA, verifyErr)
+			noteVerifiedPushFailure(cwd, issueID, publishBranch, pushedCommitSHA, verifyErr)
 			style.PrintWarning("%s\nCommits exist locally but verified push failed. Witness will be notified.", errMsg)
 			goto notifyWitness
 		}
@@ -1377,7 +1431,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 				// forwarded onto the PR branch has no PR under the polecat's
 				// own branch name, so verifyReviewFixTarget also accepts
 				// HEAD == the PR's head commit.
-				if verifyErr := verifyReviewFixTarget(branch, headSHA, attachmentFields.ReviewBranch, completion.reusePR, reviewFixPRProbe{
+				if verifyErr := verifyReviewFixTarget(publishBranch, headSHA, attachmentFields.ReviewBranch, completion.reusePR, reviewFixPRProbe{
 					findPRNumber: g.FindPRNumber,
 					prHeadSHA:    g.GhPrHeadSHA,
 				}); verifyErr != nil {
