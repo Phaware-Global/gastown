@@ -13,6 +13,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/spf13/cobra"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/health"
 	"github.com/steveyegge/gastown/internal/style"
@@ -35,6 +36,9 @@ type HealthReport struct {
 }
 
 type ServerHealth struct {
+	// ForcedPort says Port was forced, so the report does not describe the
+	// town's server.
+	ForcedPort       bool    `json:"forced_port,omitempty"`
 	Running          bool    `json:"running"`
 	PID              int     `json:"pid,omitempty"`
 	Port             int     `json:"port,omitempty"`
@@ -132,8 +136,11 @@ func runHealth(cmd *cobra.Command, args []string) error {
 	// 4. Backups
 	report.Backups = checkBackupHealth(townRoot)
 
-	// 5. Processes
-	report.Processes = checkProcessHealth(report.Server.Port)
+	// 5. Processes. Under a forced port the town's server is not the expected
+	// one, so it would be listed as a zombie.
+	if !report.Server.ForcedPort {
+		report.Processes = checkProcessHealth(report.Server.Port)
+	}
 
 	// 6. Orphans
 	report.Orphans = checkOrphanDBs(townRoot)
@@ -151,6 +158,13 @@ func runHealth(cmd *cobra.Command, args []string) error {
 func checkServerHealth(townRoot string) *ServerHealth {
 	sh := &ServerHealth{}
 
+	// The town's state file and data directory describe its own server, so
+	// neither is reported for a forced port.
+	if port, forced := doltport.Forced(); forced {
+		sh.ForcedPort = true
+		sh.Port = port
+	}
+
 	running, pid, err := doltserver.IsRunning(townRoot)
 	if err != nil || !running {
 		sh.Running = false
@@ -160,17 +174,20 @@ func checkServerHealth(townRoot string) *ServerHealth {
 	sh.Running = true
 	sh.PID = pid
 
-	state, err := doltserver.LoadState(townRoot)
-	if err == nil {
-		sh.Port = state.Port
+	if !sh.ForcedPort {
+		if state, err := doltserver.LoadState(townRoot); err == nil {
+			sh.Port = state.Port
+		}
 	}
 
 	metrics := doltserver.GetHealthMetrics(townRoot)
 	sh.LatencyMs = metrics.QueryLatency.Milliseconds()
 	sh.Connections = metrics.Connections
 	sh.MaxConnections = metrics.MaxConnections
-	sh.DiskUsageBytes = metrics.DiskUsageBytes
-	sh.DiskUsageHuman = metrics.DiskUsageHuman
+	if !sh.ForcedPort {
+		sh.DiskUsageBytes = metrics.DiskUsageBytes
+		sh.DiskUsageHuman = metrics.DiskUsageHuman
+	}
 	if metrics.LastCommitAge > 0 {
 		sh.LastCommitAgeSec = metrics.LastCommitAge.Seconds()
 		sh.LastCommitDB = metrics.LastCommitDB
@@ -367,17 +384,27 @@ func noteOrNotFound(note string) string {
 func printHealthReport(r *HealthReport) {
 	// 1. Server
 	fmt.Printf("\n%s Dolt Server\n", style.Bold.Render("●"))
+	if r.Server.ForcedPort {
+		reachable := "not reachable"
+		if r.Server.Running {
+			reachable = "reachable"
+		}
+		fmt.Printf("  Status: %s on forced port %d\n", style.Bold.Render(reachable), r.Server.Port)
+		fmt.Printf("  %s is set: the town's server is out of scope\n", doltport.ForceEnv)
+	}
 	if r.Server.Running {
-		fmt.Printf("  Status: %s (PID %d)\n", style.Bold.Render("running"), r.Server.PID)
-		if r.Server.Port > 0 {
-			fmt.Printf("  Port: %d\n", r.Server.Port)
+		if !r.Server.ForcedPort {
+			fmt.Printf("  Status: %s (PID %d)\n", style.Bold.Render("running"), r.Server.PID)
+			if r.Server.Port > 0 {
+				fmt.Printf("  Port: %d\n", r.Server.Port)
+			}
 		}
 		fmt.Printf("  Latency: %dms\n", r.Server.LatencyMs)
 		fmt.Printf("  Connections: %d / %d\n", r.Server.Connections, r.Server.MaxConnections)
 		if r.Server.DiskUsageHuman != "" {
 			fmt.Printf("  Disk: %s\n", r.Server.DiskUsageHuman)
 		}
-	} else {
+	} else if !r.Server.ForcedPort {
 		fmt.Printf("  Status: %s\n", style.Dim.Render("not running"))
 	}
 
@@ -425,7 +452,9 @@ func printHealthReport(r *HealthReport) {
 
 	// 5. Processes
 	fmt.Printf("\n%s Processes\n", style.Bold.Render("●"))
-	if r.Processes.ZombieCount == 0 {
+	if r.Processes == nil {
+		fmt.Printf("  %s Not checked while a port is forced\n", style.Dim.Render("○"))
+	} else if r.Processes.ZombieCount == 0 {
 		fmt.Printf("  %s No zombie processes\n", style.Bold.Render("✓"))
 	} else {
 		fmt.Printf("  %s %d zombie(s): %v\n", style.Bold.Render("!"),
