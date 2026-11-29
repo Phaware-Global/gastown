@@ -936,16 +936,22 @@ Polecat: furiosa
 Patrol-Cycle: hq-wisp-ku6
 ```
 
-After running the litmus test against the body and revising as needed, build and create.
+After running the litmus test against the body and revising as needed, create the PR in
+three separate tool calls. The body never passes through the shell: a heredoc ends early if the
+body holds its delimiter line (the rest then runs as shell), and the command-substitution guard
+can refuse a heredoc whose body has backticks.
 
-Run the whole block below as ONE Bash call. The temp directory is shared by every agent on
-the host, and a refused tool call writes nothing: `mktemp` gives a path no other write has
-used, and the non-empty check stops before a missing body is published. Never write the body
-to a fixed or generic file name. If the block stops with an error, rerun all of it.
+**Call 1** — make a new directory and print the body path. The temp directory is shared by
+every agent on the host, so never use a fixed or generic file name:
 
 ```bash
-BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/pr-body-<issue-id>.XXXXXX") || { echo "ERROR: mktemp failed; PR not created" >&2; exit 1; }
-cat > "$BODY_FILE" <<'EOF' || { echo "ERROR: writing $BODY_FILE failed; PR not created" >&2; exit 1; }
+BODY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pr-body-<issue-id>.XXXXXX") && echo "$BODY_DIR/<issue-id>.md"
+```
+
+**Call 2** — write the body to exactly that path with your file-writing tool (not a shell
+command), using this layout:
+
+```markdown
 ## Problem
 
 <plain-English description of the user/operator-visible problem this PR addresses. Concrete enough that a reviewer outside this town understands what's broken or missing.>
@@ -963,8 +969,14 @@ Closes-Bead: <bead-id, e.g. gt-mwy.5 — never a G-number>
 Design-Ref: <G-number if this PR closes a design-ledger entry; omit if none>
 Polecat: <polecat name>
 Patrol-Cycle: <patrol cycle ID, e.g. hq-wisp-ku6>
-EOF
-[ -s "$BODY_FILE" ] || { echo "ERROR: PR body file $BODY_FILE is empty; PR not created" >&2; exit 1; }
+```
+
+**Call 3** — check the file, then create the PR. Shell variables do not survive between calls,
+so paste the path from call 1. If the check fails, the write did not happen: start again at call 1.
+
+```bash
+BODY_FILE='<path printed by call 1>'
+[ -n "$(find "$BODY_FILE" -type f -size +0 -mmin -10 2>/dev/null)" ] || { echo "ERROR: PR body file $BODY_FILE is missing, empty or not just written; PR not created" >&2; exit 1; }
 
 PR_JSON=$({{ cmd }} refinery pr create \
   --branch <polecat-branch> \

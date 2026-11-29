@@ -243,16 +243,20 @@ GATE: Cannot proceed to merge without fix OR bead filed
 {{- if eq .MergeStrategy "pr" }}
 **merge-push** (merge_strategy=pr): Create and shepherd a GitHub PR, then squash-merge.
 **This is a skeleton.** Run `bd show <merge-push>` for the full recipe, which includes
-building the PR body (heredoc into a fresh `mktemp` file), the bounded
+writing the PR body (file-writing tool, never a shell heredoc), the bounded
 review-fix loop, and escalation-on-loop-cap behavior. Do NOT paste the block below verbatim
 — the body file has to exist before `gt refinery pr create --body-file` is called.
 ```bash
 ## Resolve <merge-target> per Target Resolution Rule above.
 git checkout temp
 {{ cmd }} refinery pr push-branch --branch <polecat-branch> --mr <mr-id>   # never force-pushes an approved PR; exit 5 = held, skip the MR
-BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/pr-body-<issue-id>.XXXXXX") || exit 1   # never a fixed or generic name
-# ... write the PR body into "$BODY_FILE" in this same Bash call (see formula step) ...
-[ -s "$BODY_FILE" ] || { echo "ERROR: PR body file $BODY_FILE is empty; PR not created" >&2; exit 1; }
+BODY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pr-body-<issue-id>.XXXXXX") && echo "$BODY_DIR/<issue-id>.md"
+```
+Write the PR body to the printed path with your file-writing tool (see formula step), then in a
+new Bash call:
+```bash
+BODY_FILE='<printed path>'
+[ -n "$(find "$BODY_FILE" -type f -size +0 -mmin -10 2>/dev/null)" ] || { echo "ERROR: PR body file $BODY_FILE is missing, empty or not just written; PR not created" >&2; exit 1; }
 PR=$({{ cmd }} refinery pr create --branch <polecat-branch> --base <merge-target> \
        --title "<issue-title> (<issue-id>)" \
        --body-file "$BODY_FILE" --json | jq -r .number)
