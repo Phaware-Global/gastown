@@ -32,7 +32,7 @@ func (b *SocketBackend) Slots(ctx context.Context, session string) (execution.Sl
 	}
 	limit := 0
 	if c.ack.Capabilities != nil {
-		limit = int(c.ack.Capabilities.MaxSessions)
+		limit = c.ack.Capabilities.MaxSessions
 	}
 	if limit <= 0 {
 		slots.Free = execution.UnlimitedSlots
