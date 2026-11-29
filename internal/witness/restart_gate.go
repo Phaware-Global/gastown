@@ -75,11 +75,11 @@ func retireIdlePolecat(bd *BdCli, workDir, townRoot, rigName, polecatName string
 	}
 }
 
-// polecatNeedsSession reports whether a polecat has anything a new session would
-// act on: work on its hook, or changes in its worktree that are not yet pushed.
-// A session without either only occupies a slot. Anything that cannot be read
-// counts as work, so a failed lookup never strands it.
-func polecatNeedsSession(bd *BdCli, workDir, townRoot, rigName, polecatName, hookBead string) bool {
+// polecatHasWork reports whether a polecat has a bead for a session to resume:
+// on its hook, or hooked or in progress under its name. Changes left in the
+// worktree are not work to resume; a session without a bead only occupies a
+// slot. A lookup that fails counts as work, so it never strands a polecat.
+func polecatHasWork(bd *BdCli, workDir, townRoot, rigName, polecatName, hookBead string) bool {
 	if hookBead != "" {
 		status, ok := getBeadStatus(bd, workDir, hookBead)
 		if !ok || isOpenHookStatus(status) {
@@ -93,7 +93,32 @@ func polecatNeedsSession(bd *BdCli, workDir, townRoot, rigName, polecatName, hoo
 			return true
 		}
 	}
-	return hasUnsavedWork(townRoot, rigName, polecatName)
+	return false
+}
+
+// unsavedWorkNote names, in a zombie's Action, work that no restart will pick up.
+const unsavedWorkNote = "worktree holds unpushed or uncommitted changes"
+
+// leaveDeadPolecatStopped settles a dead session whose polecat has no work. One
+// with unsaved changes in its worktree is reported and keeps its agent state,
+// so nothing takes it for a free polecat; any other is marked idle.
+func leaveDeadPolecatStopped(bd *BdCli, workDir, townRoot, rigName, polecatName, sessionName string, t *tmux.Tmux, detectedAt time.Time, snap *agentBeadSnapshot, class ZombieClassification, opts DetectZombieOptions) (ZombieResult, bool) {
+	if !hasUnsavedWork(townRoot, rigName, polecatName) {
+		if !opts.NoRestart && !sessionRecreated(t, sessionName, detectedAt) {
+			retireIdlePolecat(bd, workDir, townRoot, rigName, polecatName, snap)
+		}
+		return ZombieResult{}, false
+	}
+	zombie := ZombieResult{
+		PolecatName:    polecatName,
+		Classification: class,
+		CleanupStatus:  snap.cleanupStatus(),
+		Action:         "not-restarted (no hooked or in_progress bead; " + unsavedWorkNote + ")",
+	}
+	if snap != nil {
+		zombie.AgentState = snap.AgentState
+	}
+	return zombie, true
 }
 
 // hasUnsavedWork reports whether the polecat's worktree holds uncommitted files,
@@ -121,7 +146,7 @@ func restartOrStop(bd *BdCli, workDir, townRoot, rigName, polecatName, sessionNa
 		zombie.Action = restartSuppressedAction(zombie.Classification)
 		return
 	}
-	if polecatNeedsSession(bd, workDir, townRoot, rigName, polecatName, zombie.HookBead) {
+	if polecatHasWork(bd, workDir, townRoot, rigName, polecatName, zombie.HookBead) {
 		if err := restartPolecatSession(workDir, rigName, polecatName); err != nil {
 			zombie.Error = err
 			zombie.Action = fmt.Sprintf("restart-failed (%s): %v", zombie.Classification, err)
@@ -136,11 +161,17 @@ func restartOrStop(bd *BdCli, workDir, townRoot, rigName, polecatName, sessionNa
 		zombie.Action = "stop-skipped (session recreated)"
 		return
 	}
-	zombie.Action = "stopped-session (no hooked or unsaved work)"
+	unsaved := hasUnsavedWork(townRoot, rigName, polecatName)
+	zombie.Action = "stopped-session (no hooked or in_progress bead)"
+	if unsaved {
+		zombie.Action = "stopped-session (no hooked or in_progress bead; " + unsavedWorkNote + ")"
+	}
 	if err := stopPolecatSession(workDir, rigName, polecatName); err != nil {
 		zombie.Error = err
 		zombie.Action = fmt.Sprintf("stop-failed (%s): %v", zombie.Classification, err)
 		return
 	}
-	retireIdlePolecat(bd, workDir, townRoot, rigName, polecatName, snap)
+	if !unsaved {
+		retireIdlePolecat(bd, workDir, townRoot, rigName, polecatName, snap)
+	}
 }

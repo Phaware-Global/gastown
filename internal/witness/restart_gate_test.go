@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,10 +70,11 @@ func TestDetectZombieDeadSession_RestartsOnlyWithWork(t *testing.T) {
 		lookupErr error
 		dirty     bool
 		want      int
+		report    bool // reported without a restart
 	}{
 		{name: "empty hook", want: 0},
 		{name: "hooked bead", hooked: hooked, want: 1},
-		{name: "uncommitted work", dirty: true, want: 1},
+		{name: "uncommitted work, empty hook", dirty: true, report: true},
 		{name: "hook unreadable", lookupErr: errors.New("db down"), want: 1},
 	}
 	intents := map[string]*DoneIntent{
@@ -95,21 +97,30 @@ func TestDetectZombieDeadSession_RestartsOnlyWithWork(t *testing.T) {
 					func([]string) error { return nil },
 				)
 
-				_, found := detectZombieDeadSession(bd, townRoot, townRoot, "testrig", "scavenger", "tr-scavenger",
+				z, found := detectZombieDeadSession(bd, townRoot, townRoot, "testrig", "scavenger", "tr-scavenger",
 					tmux.NewTmux(), intent, time.Now(), config.DefaultOperationalConfig().GetWitnessConfig(),
 					&agentBeadSnapshot{AgentState: "working"}, DetectZombieOptions{})
 
 				if *restarts != tt.want {
 					t.Errorf("restarts = %d, want %d", *restarts, tt.want)
 				}
-				if found != (tt.want == 1) {
-					t.Errorf("found = %v, want %v", found, tt.want == 1)
+				if found != (tt.want == 1 || tt.report) {
+					t.Errorf("found = %v, want %v", found, tt.want == 1 || tt.report)
+				}
+				if tt.report && (z.WasActive || !strings.Contains(z.Action, "unpushed or uncommitted")) {
+					t.Errorf("report = %+v, want inactive, naming the unsaved work", z)
 				}
 				if *stops != 0 {
 					t.Errorf("stops = %d, want 0 for an already dead session", *stops)
 				}
-				if idled != 1-tt.want {
-					t.Errorf("idle writes = %d, want %d", idled, 1-tt.want)
+				// A polecat with unsaved work keeps its state, so nothing
+				// takes it for a free slot to reuse.
+				wantIdled := 1 - tt.want
+				if tt.report {
+					wantIdled = 0
+				}
+				if idled != wantIdled {
+					t.Errorf("idle writes = %d, want %d", idled, wantIdled)
 				}
 			})
 		}
@@ -124,7 +135,7 @@ func TestRestartOrStop(t *testing.T) {
 		name                               string
 		hooked                             []*beads.Issue
 		hookStatus                         string // status of the agent bead's hook bead, if it has one
-		replaced                           bool
+		replaced, dirty                    bool
 		wantRestarts, wantStops, wantIdled int
 		wantActive                         bool
 	}{
@@ -133,6 +144,7 @@ func TestRestartOrStop(t *testing.T) {
 		{name: "open hook bead", hookStatus: "hooked", wantRestarts: 1, wantActive: true},
 		{name: "closed hook bead", hookStatus: "closed", wantStops: 1, wantIdled: 1},
 		{name: "session recreated", replaced: true},
+		{name: "unsaved work, empty hook", dirty: true, wantStops: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			restarts, stops := stubRestartSeams(t, tt.hooked, nil)
@@ -144,6 +156,9 @@ func TestRestartOrStop(t *testing.T) {
 				func([]string) error { return nil },
 			)
 			townRoot := t.TempDir()
+			if tt.dirty {
+				dirtyPolecatWorktree(t, townRoot)
+			}
 			z := &ZombieResult{PolecatName: "scavenger", WasActive: true, Classification: ZombieAgentDeadInSession}
 			if tt.hookStatus != "" {
 				z.HookBead = "tr-hook"
@@ -158,6 +173,9 @@ func TestRestartOrStop(t *testing.T) {
 			}
 			if z.WasActive != tt.wantActive {
 				t.Errorf("WasActive = %v, want %v", z.WasActive, tt.wantActive)
+			}
+			if tt.dirty && !strings.Contains(z.Action, "unpushed or uncommitted") {
+				t.Errorf("Action = %q, want it to name the unsaved work", z.Action)
 			}
 		})
 	}

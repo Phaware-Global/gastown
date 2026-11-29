@@ -74,6 +74,9 @@ yourself from this description. Report the script's output.
   session or agent process is dead. Crashed sessions (dead, work on hook) are
   restarted; stuck sessions (session alive, agent dead) are cleaned up and
   restarted.
+- **Restart hold**: a polecat whose agent bead carries the `restart-hold` label
+  is left alone. `gt patrol scan` and `gt session start`/`restart` honor the
+  same label. Set it with `bd update <agent-bead> --add-label restart-hold`.
 - **Deacon** (`hq-deacon`): heartbeat staleness is read from the JSON
   `timestamp` field in `deacon/heartbeat.json` (falling back to file mtime only
   if the timestamp is missing or malformed). A heartbeat past the

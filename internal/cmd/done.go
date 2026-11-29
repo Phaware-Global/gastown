@@ -2418,7 +2418,8 @@ func clearDoneIntentLabel(bd *beads.Beads, agentBeadID string) {
 // writers and clearDoneIntentLabel.
 func clearDoneIntentOnHardFail(cwd, townRoot, agentBeadID, issueID string) {
 	if agentBeadID != "" && cwd != "" {
-		clearDoneIntentLabel(beads.New(cwd), agentBeadID)
+		// Agent beads live in the town DB despite rig prefix — bypass routing.
+		clearDoneIntentLabel(beads.New(cwd).ForAgentBead(), agentBeadID)
 	}
 	if sessionName := os.Getenv("GT_SESSION"); sessionName != "" && townRoot != "" {
 		polecat.TouchSessionHeartbeatWithState(townRoot, sessionName, polecat.HeartbeatWorking, "gt done aborted: MR creation failed", issueID)

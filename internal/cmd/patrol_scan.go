@@ -49,6 +49,12 @@ is archived, and no convoy failure is recorded. Hold notifications require
 --notify and contain no recovery instructions. Stall and completion handling
 are unchanged.
 
+A restart needs a hooked or in_progress bead; unpushed or uncommitted work
+without one is reported, not restarted. A polecat whose agent bead carries the
+"restart-hold" label is detected and reported only, and is left out of
+notifications. The same label refuses gt session start and restart, the restore
+step of gt up, daemon lifecycle restarts and stuck-agent-dog requests.
+
 Use --notify to send mail when zombies with active work are detected.
 Long-running scan phases emit progress diagnostics to stderr so JSON stdout
 remains machine-readable while operators can see where a slow patrol is stuck.
@@ -101,6 +107,7 @@ type PatrolScanZombieItem struct {
 	CleanupStatus  string `json:"cleanup_status,omitempty"`
 	Action         string `json:"action"`
 	WasActive      bool   `json:"was_active"`
+	Held           bool   `json:"held,omitempty"`
 	Error          string `json:"error,omitempty"`
 }
 
@@ -244,7 +251,7 @@ func formatPatrolScanElapsed(elapsed time.Duration) string {
 func countActiveWorkZombies(result *witness.DetectZombiePolecatsResult) int {
 	count := 0
 	for _, z := range result.Zombies {
-		if z.WasActive {
+		if z.WasActive && !z.Held {
 			count++
 		}
 	}
@@ -256,7 +263,7 @@ func sendZombieNotification(router interface{ Send(*mail.Message) error }, rigNa
 	lines = append(lines, fmt.Sprintf("Patrol scan detected %d zombie(s) with active work in rig %s:", activeCount, rigName))
 	lines = append(lines, "")
 	for _, z := range result.Zombies {
-		if !z.WasActive {
+		if !z.WasActive || z.Held {
 			continue
 		}
 		line := fmt.Sprintf("- %s: %s (hook=%s, action=%s)",
@@ -324,6 +331,7 @@ func outputPatrolScanJSON(rigName, timestamp string, zombieResult *witness.Detec
 				CleanupStatus:  z.CleanupStatus,
 				Action:         z.Action,
 				WasActive:      z.WasActive,
+				Held:           z.Held,
 			}
 			if z.Error != nil {
 				item.Error = z.Error.Error()

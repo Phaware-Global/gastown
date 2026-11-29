@@ -540,3 +540,67 @@ func TestStuckAgentDogSkipsWhenFailureFlagsAreFalse(t *testing.T) {
 		t.Errorf("restart mails = %d, want 0\n%s", n, out)
 	}
 }
+
+// A polecat whose agent bead carries the restart-hold label is left alone, even
+// with hooked work and a dead session.
+func TestStuckAgentDogHonorsRestartHold(t *testing.T) {
+	for _, bin := range []string{"bash", "jq", "awk"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s not available", bin)
+		}
+	}
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%v", held), func(t *testing.T) {
+			labels := `[]`
+			if held {
+				labels = `["restart-hold"]`
+			}
+			town, stubs, tmp := t.TempDir(), t.TempDir(), t.TempDir()
+			for _, dir := range []string{filepath.Join(town, "mayor"), filepath.Join(town, "alpha", "polecats", "toast")} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			files := map[string]string{
+				filepath.Join(town, "mayor", "rigs.json"): `{"rigs":{"alpha":{"beads":{"prefix":"al"}}}}`,
+				filepath.Join(tmp, "hooked.json"):         `[{"id":"al-1","status":"hooked","assignee":"alpha/polecats/toast"}]`,
+				filepath.Join(stubs, "tmux"):              stuckAgentDogStubs["tmux"],
+				filepath.Join(stubs, "gt"):                stuckAgentDogStubs["gt"],
+				filepath.Join(stubs, "bd"): `#!/usr/bin/env bash
+case "$1 $2" in
+  "list "*) case "$*" in *--status=hooked*) cat "$HOOKED_JSON" ;; *) echo '[]' ;; esac ;;
+  "show al-alpha-polecat-toast") echo '[{"description":"","labels":` + labels + `}]' ;;
+  "show "*) echo '[{"status":"hooked"}]' ;;
+  "create "*) echo "wisp-1" ;;
+esac
+exit 0
+`,
+			}
+			for path, body := range files {
+				if err := os.WriteFile(path, []byte(body), 0o755); err != nil { //nolint:gosec // G306: test stubs must be executable
+					t.Fatal(err)
+				}
+			}
+			script, err := filepath.Abs("../../plugins/stuck-agent-dog/run.sh")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", script)
+			cmd.Env = append(os.Environ(),
+				"PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"GT_TOWN_ROOT="+town,
+				"CALLS="+filepath.Join(tmp, "calls.log"),
+				"HOOKED_JSON="+filepath.Join(tmp, "hooked.json"),
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run.sh failed: %v\n%s", err, out)
+			}
+			if requested := strings.Contains(string(out), "Requesting restart"); requested == held {
+				t.Errorf("restart requested = %v with held=%v\n%s", requested, held, out)
+			}
+		})
+	}
+}
