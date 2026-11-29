@@ -386,6 +386,12 @@ type DaemonThresholds struct {
 	// idle refineries while catching sessions stalled for hours (e.g. gt-cza).
 	RefineryHungThreshold string `json:"refinery_hung_threshold,omitempty"`
 
+	// RefineryCommandHungThreshold is how long a refinery with a pending wake
+	// event may be silent while running a shell command before being treated as
+	// hung (default "1h"). At or below RefineryHungThreshold, a running command
+	// earns no extra time.
+	RefineryCommandHungThreshold string `json:"refinery_command_hung_threshold,omitempty"`
+
 	// PressureCPUThreshold is the per-core load average above which new
 	// non-infrastructure spawns are deferred. Disabled by default (0).
 	// Recommended starting value: 3.0 (only trips under severe load).

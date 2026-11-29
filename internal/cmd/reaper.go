@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/daemon"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/reaper"
 	"github.com/steveyegge/gastown/internal/style"
 	"github.com/steveyegge/gastown/internal/workspace"
@@ -86,6 +87,9 @@ When run by a Dog:
   gt reaper scan --db=gastown          # Discover candidates
   gt reaper reap --db=gastown          # Close stale wisps
   gt reaper purge --db=gastown         # Delete old closed wisps + mail
+
+An operator can remove old closed wisps without the reaper patrol:
+  gt reaper purge-wisps                # Count; add --apply to delete
   gt reaper auto-close --db=gastown    # Close stale issues`,
 	RunE: requireSubcommand,
 }
@@ -750,6 +754,10 @@ func init() {
 		}
 	}
 
+	if port, ok := doltport.Forced(); ok {
+		defaultPort = port
+	}
+
 	for _, cmd := range []*cobra.Command{reaperScanCmd, reaperReapCmd, reaperPurgeCmd, reaperAutoCloseCmd, reaperCloseOrphanStepsCmd, reaperRunCmd, reaperDatabasesCmd} {
 		cmd.Flags().StringVar(&reaperDB, "db", "", "Database name (required for single-db commands)")
 		cmd.Flags().StringVar(&reaperHost, "host", defaultHost, "Dolt server host (env: GT_DOLT_HOST)")
@@ -760,8 +768,13 @@ func init() {
 		cmd.Flags().StringVar(&reaperDBDelay, "db-delay", "250ms", "Delay between databases to reduce Dolt load")
 	}
 
+	// purge-wisps has --apply in place of --dry-run.
+	reaperPurgeWispsCmd.Flags().StringVar(&reaperDB, "db", "", "Database names, comma separated (default: all)")
+	reaperPurgeWispsCmd.Flags().StringVar(&reaperHost, "host", defaultHost, "Dolt server host (env: GT_DOLT_HOST)")
+	reaperPurgeWispsCmd.Flags().IntVar(&reaperPort, "port", defaultPort, "Dolt server port (env: GT_DOLT_PORT)")
+
 	// JSON output flag for single-db commands
-	for _, cmd := range []*cobra.Command{reaperScanCmd, reaperReapCmd, reaperPurgeCmd, reaperAutoCloseCmd, reaperCloseOrphanStepsCmd, reaperDatabasesCmd} {
+	for _, cmd := range []*cobra.Command{reaperScanCmd, reaperReapCmd, reaperPurgeCmd, reaperPurgeWispsCmd, reaperAutoCloseCmd, reaperCloseOrphanStepsCmd, reaperDatabasesCmd} {
 		cmd.Flags().BoolVar(&reaperJSON, "json", false, "Output as JSON")
 	}
 
@@ -781,6 +794,7 @@ func init() {
 	reaperCmd.AddCommand(reaperScanCmd)
 	reaperCmd.AddCommand(reaperReapCmd)
 	reaperCmd.AddCommand(reaperPurgeCmd)
+	reaperCmd.AddCommand(reaperPurgeWispsCmd)
 	reaperCmd.AddCommand(reaperAutoCloseCmd)
 	reaperCmd.AddCommand(reaperCloseOrphanStepsCmd)
 	reaperCmd.AddCommand(reaperRunCmd)

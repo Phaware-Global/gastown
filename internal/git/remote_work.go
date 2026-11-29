@@ -98,6 +98,25 @@ func (g *Git) PublishRemoteWork(branch, tip, remote string) error {
 	return g.PushWithEnv(remote, tip+":refs/heads/"+branch, false, HooksDisabledEnv())
 }
 
+// PublishFastForward advances branch on remote from old to tip with client-side
+// hooks disabled. It refuses a tip that does not descend from old, and a remote
+// branch that is no longer at old.
+func (g *Git) PublishFastForward(branch, old, tip, remote string) error {
+	ff, err := g.IsAncestor(old, tip)
+	if err != nil {
+		return fmt.Errorf("checking that %s descends from %s: %w", tip, old, err)
+	}
+	if !ff {
+		return fmt.Errorf("refusing to publish to %s: not a fast-forward, %s does not descend from %s", branch, tip, old)
+	}
+	// The ancestry check makes this a fast-forward. The lease only pins what is
+	// replaced: without it, a branch rewound meanwhile would be advanced again.
+	_, err = g.runWithEnvAndTimeout([]string{"push",
+		"--force-with-lease=refs/heads/" + branch + ":" + old,
+		remote, tip + ":refs/heads/" + branch}, HooksDisabledEnv(), pushTimeout)
+	return err
+}
+
 // withRemoteWork folds unpublished remote work for branch into a preservation
 // verdict: work that is only in the work ref is not preserved, whatever the
 // host worktree's own HEAD says. That holds even when the worktree had nothing

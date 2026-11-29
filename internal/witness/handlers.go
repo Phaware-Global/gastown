@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1739,6 +1740,7 @@ type ZombieResult struct {
 	WasActive      bool   // true if evidence of recent work (active state or hooked bead)
 	Action         string // "restarted", "escalated", "cleanup-wisp-created", "auto-nuked" (explicit nuke only), "detected-restart-suppressed" (NoRestart)
 	BeadRecovered  bool   // true if hooked bead was reset to open for re-dispatch
+	Held           bool   // on restart hold, or the hold could not be read: detected only
 	Error          error
 }
 
@@ -1769,13 +1771,16 @@ type DetectZombiePolecatsResult struct {
 // infinite escalation loops on subsequent patrol cycles.
 //
 // gt-dsgp: Restart-first policy. A zombie with work is RESTARTED instead of
-// nuked, preserving its worktree and branch. A polecat with nothing on its hook
-// and nothing unsaved is not restarted (see polecatNeedsSession).
+// nuked, preserving its worktree and branch. A polecat with no hooked or
+// in_progress bead is not restarted (see polecatHasWork). A polecat whose agent
+// bead carries beads.LabelRestartHold, or cannot be read, is detected and
+// reported only.
 //
 // For each zombie found:
 //   - If polecat has a pending MR: skip (not a zombie, waiting for refinery)
 //   - If session is dead and the polecat has work: restart the session
-//   - If session is dead and it has none: leave it stopped, report nothing
+//   - If session is dead and it has none: leave it stopped, report it only if
+//     its worktree holds unsaved changes
 //   - If agent is dead or stuck inside a live session: restart the session if
 //     there is work, otherwise stop it
 //   - If git state is dirty (unpushed/uncommitted work): report cleanup_status,
@@ -1830,13 +1835,42 @@ func DetectZombiePolecatsWithOptions(bd *BdCli, workDir, rigName string, router 
 
 		// gt-2gra: Fetch agent bead data once per polecat instead of 3-5 times
 		// across helper functions. The snapshot is passed to sub-functions.
-		snap := fetchAgentBeadSnapshot(bd, workDir, agentBeadID)
+		snap, snapErr := readAgentBeadSnapshot(bd, workDir, agentBeadID)
+		if snapErr != nil {
+			result.Errors = append(result.Errors,
+				fmt.Errorf("reading agent bead %s, treating %s as on restart hold: %w", agentBeadID, polecatName, snapErr))
+		}
 
 		var labels []string
 		if snap != nil {
 			labels = snap.Labels
 		}
-		doneIntent := effectiveDoneIntent(bd, workDir, agentBeadID, snap, labels, !opts.NoRestart)
+		// A held polecat is handled as in a detect-only scan, and so is one
+		// whose hold cannot be read.
+		held := snapErr != nil || slices.Contains(labels, beads.LabelRestartHold)
+		polecatOpts := opts
+		polecatOpts.NoRestart = opts.NoRestart || held
+
+		doneIntent := effectiveDoneIntent(bd, workDir, agentBeadID, snap, labels, !polecatOpts.NoRestart)
+
+		// Without a hooked or in_progress bead there is no gt done to finish:
+		// the label is left over. A recent one may be a gt done still running.
+		if doneIntent != nil && time.Since(doneIntent.Timestamp) >= witCfg.DoneIntentRecentGraceD() {
+			hookBead := ""
+			if snap != nil {
+				hookBead = snap.HookBead
+			}
+			if !polecatHasWork(bd, workDir, townRoot, rigName, polecatName, hookBead) {
+				doneIntent = nil
+				if !polecatOpts.NoRestart {
+					var stale []string
+					for _, e := range parseDoneIntentLabels(labels) {
+						stale = append(stale, e.label)
+					}
+					clearDoneIntentLabels(bd, workDir, agentBeadID, stale)
+				}
+			}
+		}
 
 		if sessionAlive {
 			// gt-s8bq: Idle Polecat Heresy fix. Idle polecats are HEALTHY — they
@@ -1866,13 +1900,15 @@ func DetectZombiePolecatsWithOptions(bd *BdCli, workDir, rigName string, router 
 				continue
 			}
 
-			if zombie, found := detectZombieLiveSession(bd, workDir, townRoot, rigName, polecatName, sessionName, t, doneIntent, witCfg, snap, opts); found {
+			if zombie, found := detectZombieLiveSession(bd, workDir, townRoot, rigName, polecatName, sessionName, t, doneIntent, witCfg, snap, polecatOpts); found {
+				zombie.Held = held
 				result.Zombies = append(result.Zombies, zombie)
 			}
 			continue // Either handled or not a zombie
 		}
 
-		if zombie, found := detectZombieDeadSession(bd, workDir, townRoot, rigName, polecatName, sessionName, t, doneIntent, detectedAt, witCfg, snap, opts); found {
+		if zombie, found := detectZombieDeadSession(bd, workDir, townRoot, rigName, polecatName, sessionName, t, doneIntent, detectedAt, witCfg, snap, polecatOpts); found {
+			zombie.Held = held
 			result.Zombies = append(result.Zombies, zombie)
 		}
 	}
@@ -2167,12 +2203,8 @@ func detectZombieDeadSession(bd *BdCli, workDir, townRoot, rigName, polecatName,
 			return ZombieResult{}, false
 		}
 
-		if !polecatNeedsSession(bd, workDir, townRoot, rigName, polecatName, snapHook) {
-			// Nothing for a new session to do; stays stopped.
-			if !opts.NoRestart && !sessionRecreated(t, sessionName, detectedAt) {
-				retireIdlePolecat(bd, workDir, townRoot, rigName, polecatName, snap)
-			}
-			return ZombieResult{}, false
+		if !polecatHasWork(bd, workDir, townRoot, rigName, polecatName, snapHook) {
+			return leaveDeadPolecatStopped(bd, workDir, townRoot, rigName, polecatName, sessionName, t, detectedAt, snap, ZombieDoneIntentDead, opts)
 		}
 
 		// gt-dsgp: Restart instead of nuke — the session died during gt done,
@@ -2238,11 +2270,8 @@ func detectZombieDeadSession(bd *BdCli, workDir, townRoot, rigName, polecatName,
 	}
 
 	// An active agent_state alone is not a reason to start a session.
-	if !polecatNeedsSession(bd, workDir, townRoot, rigName, polecatName, snapHook) {
-		if !opts.NoRestart && !sessionRecreated(t, sessionName, detectedAt) {
-			retireIdlePolecat(bd, workDir, townRoot, rigName, polecatName, snap)
-		}
-		return ZombieResult{}, false
+	if !polecatHasWork(bd, workDir, townRoot, rigName, polecatName, snapHook) {
+		return leaveDeadPolecatStopped(bd, workDir, townRoot, rigName, polecatName, sessionName, t, detectedAt, snap, ZombieSessionDeadActive, opts)
 	}
 
 	// TOCTOU guard: verify session wasn't recreated since detection.
@@ -2745,12 +2774,16 @@ type agentBeadSnapshot struct {
 	Fields     *beads.AgentFields // parsed from description
 }
 
-// fetchAgentBeadSnapshot fetches all agent bead data in a single bd show call.
-// Returns nil if the bead doesn't exist or can't be queried.
-func fetchAgentBeadSnapshot(bd *BdCli, workDir, agentBeadID string) *agentBeadSnapshot {
+// readAgentBeadSnapshot fetches all agent bead data in a single bd show call.
+// A bead that does not exist gives a nil snapshot and no error; any other
+// failure to read it is returned.
+func readAgentBeadSnapshot(bd *BdCli, workDir, agentBeadID string) (*agentBeadSnapshot, error) {
 	output, err := bd.Exec(workDir, "show", agentBeadID, "--json")
-	if err != nil || output == "" {
-		return nil
+	if err != nil {
+		if strings.Contains(err.Error(), "no issue found matching") {
+			return nil, nil
+		}
+		return nil, err
 	}
 
 	var issues []struct {
@@ -2761,8 +2794,11 @@ func fetchAgentBeadSnapshot(bd *BdCli, workDir, agentBeadID string) *agentBeadSn
 		ActiveMR    string   `json:"active_mr"`
 		Description string   `json:"description"`
 	}
-	if err := json.Unmarshal([]byte(output), &issues); err != nil || len(issues) == 0 {
-		return nil
+	if err := json.Unmarshal([]byte(output), &issues); err != nil {
+		return nil, fmt.Errorf("parsing bd show output: %w", err)
+	}
+	if len(issues) == 0 {
+		return nil, nil
 	}
 
 	return &agentBeadSnapshot{
@@ -2772,7 +2808,7 @@ func fetchAgentBeadSnapshot(bd *BdCli, workDir, agentBeadID string) *agentBeadSn
 		UpdatedAt:  issues[0].UpdatedAt,
 		ActiveMR:   issues[0].ActiveMR,
 		Fields:     beads.ParseAgentFields(issues[0].Description),
-	}
+	}, nil
 }
 
 // snapshotAge returns the time since the agent bead was last updated.
