@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/constants"
@@ -40,8 +41,30 @@ func planReviewFixPublish(g *git.Git, w doneWork, rec reviewDispatch, defaultBra
 		return plan, fmt.Errorf("PR #%d's branch is %s, but %s was dispatched", rec.PR, pr.Branch, rec.Branch)
 	case pr.Branch == defaultBranch || git.IsProtectedBranch(pr.Branch):
 		return plan, fmt.Errorf("PR #%d's branch %s is protected", rec.PR, pr.Branch)
+	case pr.SHA != rec.Head && pr.SHA != tip:
+		return plan, fmt.Errorf("PR #%d's head moved from %s to %s since the dispatch; dispatch it again", rec.PR, rec.Head, pr.SHA)
 	}
 	return reviewFixPublish{branch: pr.Branch, head: pr.SHA, tip: tip}, nil
+}
+
+// deliveredReviewFix returns the open or merged PR a review-fix bead names when
+// its head already is the work, as on a retry after publishing. The bead's PR
+// number is safe to use here: nothing is pushed on the strength of it.
+func deliveredReviewFix(g *git.Git, w doneWork, cwd, issueID string) *git.PRHead {
+	issue, err := beads.NewWithBeadsDir(cwd, beads.ResolveBeadsDir(cwd)).Show(issueID)
+	if err != nil {
+		return nil // planning reads it again and reports the failure
+	}
+	fields := beads.ParseAttachmentFields(issue)
+	if !isReviewFixDispatch(fields) {
+		return nil
+	}
+	tip, tipErr := g.Rev(w.rev)
+	pr, err := g.GhPrHead(fields.ReviewPR)
+	if tipErr != nil || err != nil || pr.SHA != tip || (pr.State != "OPEN" && pr.State != "MERGED") {
+		return nil
+	}
+	return &pr
 }
 
 // remoteReviewFixPlan returns where to publish the work when issueID is a
@@ -67,6 +90,9 @@ func remoteReviewFixPlan(g *git.Git, w doneWork, townRoot, cwd, rigName, polecat
 		return nil, fmt.Errorf("%s names PR #%d, but gt sling recorded no review-fix dispatch of it to %s; dispatch it with gt sling --review-pr and --review-branch", issueID, fields.ReviewPR, polecat)
 	case !claimed || fields.ReviewPR != rec.PR:
 		return nil, fmt.Errorf("%s no longer names PR #%d from its dispatch record", issueID, rec.PR)
+	}
+	if age := time.Since(rec.Issued); age > reviewDispatchTTL {
+		return nil, fmt.Errorf("the dispatch of %s expired after %s; dispatch it again", issueID, reviewDispatchTTL)
 	}
 	if assignee, err := polecatNameFromAssignee(rigName, issue.Assignee); err != nil || assignee != polecat {
 		return nil, fmt.Errorf("%s is assigned to %q, not to polecat %s", issueID, issue.Assignee, polecat)
@@ -146,8 +172,15 @@ func detachedRemoteBranch(g *git.Git, townRoot, cwd, rigName, polecat string) (s
 	if err != nil {
 		return "", err
 	}
-	if rec == nil || rec.Bead != issueID {
-		return selectRemoteWorkBranch(workBranches, polecat, issueID, "", false)
+	if rec != nil && rec.Bead == issueID {
+		return selectRemoteWorkBranch(workBranches, polecat, issueID, rec.Branch, true)
 	}
-	return selectRemoteWorkBranch(workBranches, polecat, issueID, rec.Branch, true)
+	// A consumed record leaves only the bead to pick among the polecat's own
+	// refs for a retry; it still publishes nothing without a record.
+	if issue, err := beads.NewWithBeadsDir(cwd, beads.ResolveBeadsDir(cwd)).Show(issueID); err == nil {
+		if fields := beads.ParseAttachmentFields(issue); isReviewFixDispatch(fields) {
+			return selectRemoteWorkBranch(workBranches, polecat, issueID, fields.ReviewBranch, true)
+		}
+	}
+	return selectRemoteWorkBranch(workBranches, polecat, issueID, "", false)
 }

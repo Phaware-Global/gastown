@@ -119,7 +119,7 @@ func TestRemoteReviewFixPublish(t *testing.T) {
 				return pr, tt.lookupErr
 			}
 
-			rec := reviewDispatch{Bead: "gt-fix", PR: 7, Branch: prBranch}
+			rec := reviewDispatch{Bead: "gt-fix", PR: 7, Branch: prBranch, Head: prHead}
 			if tt.dispatched != "" {
 				rec.Branch = tt.dispatched
 			}
@@ -161,7 +161,7 @@ func TestRemoteReviewFixPublish(t *testing.T) {
 	t.Run("refuses a PR branch that moved after it was read", func(t *testing.T) {
 		host, _, prHead, _ := setup(t, true)
 		g := git.NewGit(host)
-		plan, err := planReviewFixPublish(g, remoteWork(t, true), reviewDispatch{Bead: "gt-fix", PR: 7, Branch: prBranch}, "main", func(int) (git.PRHead, error) {
+		plan, err := planReviewFixPublish(g, remoteWork(t, true), reviewDispatch{Bead: "gt-fix", PR: 7, Branch: prBranch, Head: prHead}, "main", func(int) (git.PRHead, error) {
 			return git.PRHead{Branch: prBranch, SHA: prHead, State: "OPEN"}, nil
 		})
 		if err != nil {

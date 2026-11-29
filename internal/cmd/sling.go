@@ -1066,11 +1066,7 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	)
 	fieldUpdates.ReviewPR = slingPR
 	fieldUpdates.ReviewBranch = slingBranchOverride
-	// gt done publishes a remote review fix by this host record, not the bead.
-	if err := recordReviewDispatch(townRoot, targetAgent, beadID, slingPR, slingBranchOverride); err != nil {
-		fmt.Printf("%s Could not record the review dispatch (a remote polecat's fix will not be published): %v\n", style.Dim.Render("Warning:"), err)
-	}
-	if err := storeFieldsInBead(beadID, fieldUpdates); err != nil {
+	if err := storeDispatchFields(townRoot, targetAgent, beadID, fieldUpdates); err != nil {
 		// Warn but don't fail - polecat will still complete work
 		fmt.Printf("%s Could not store fields in bead: %v\n", style.Dim.Render("Warning:"), err)
 	} else {

@@ -1,16 +1,22 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/steveyegge/gastown/internal/git"
+	"github.com/steveyegge/gastown/internal/polecat"
 )
 
 func TestReviewDispatchRecord(t *testing.T) {
 	const target = "gastown/polecats/toast"
-	want := reviewDispatch{Bead: "gt-fix", PR: 7, Branch: "polecat/nux/gt-1@abc"}
+	stubReviewPRHead(t, "abc123")
+	want := reviewDispatch{Bead: "gt-fix", PR: 7, Branch: "polecat/nux/gt-1@abc", Polecat: "gastown/toast", Head: "abc123"}
 	read := func(t *testing.T, town string) *reviewDispatch {
 		t.Helper()
 		got, err := readReviewDispatch(town, "gastown", "toast")
@@ -51,9 +57,7 @@ func TestReviewDispatchRecord(t *testing.T) {
 				}
 				return
 			}
-			if got == nil || *got != want {
-				t.Fatalf("got %+v, want %+v", got, want)
-			}
+			checkReviewDispatch(t, got, want)
 		})
 	}
 
@@ -63,6 +67,36 @@ func TestReviewDispatchRecord(t *testing.T) {
 		record(t, town, target, 0, "")
 		if got := read(t, town); got != nil {
 			t.Fatalf("still recorded: %+v", *got)
+		}
+	})
+
+	t.Run("an unreadable PR leaves no record", func(t *testing.T) {
+		town := t.TempDir()
+		record(t, town, target, 7, want.Branch)
+		readable := reviewPRHead
+		defer func() { reviewPRHead = readable }()
+		reviewPRHead = func(string, int) (git.PRHead, error) { return git.PRHead{}, errors.New("gh unavailable") }
+		if err := recordReviewDispatch(town, target, "gt-fix", 7, want.Branch); err == nil {
+			t.Fatal("recorded a dispatch without the PR head")
+		}
+		if got := read(t, town); got != nil {
+			t.Fatalf("still recorded: %+v", *got)
+		}
+	})
+
+	t.Run("one polecat's record is no use to another", func(t *testing.T) {
+		town := t.TempDir()
+		record(t, town, target, 7, want.Branch)
+		rig := filepath.Join(town, "gastown")
+		data, err := os.ReadFile(polecat.ReviewDispatchPath(rig, "toast"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(polecat.ReviewDispatchPath(rig, "nux"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := readReviewDispatch(town, "gastown", "nux"); err == nil {
+			t.Fatalf("nux read %+v", got)
 		}
 	})
 
@@ -125,6 +159,7 @@ esac
 	}
 	slingDryRun, slingNoConvoy, slingNoMerge, slingNoBoot = false, true, true, true
 	slingPR, slingBranchOverride, slingHookRawBead = 7, "polecat/nux/gt-1@abc", true
+	stubReviewPRHead(t, "abc123")
 
 	if err := runSling(nil, []string{"gt-test123", "gastown/polecats/toast"}); err != nil {
 		t.Fatalf("runSling: %v", err)
@@ -133,9 +168,30 @@ esac
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	want := reviewDispatch{Bead: "gt-test123", PR: 7, Branch: "polecat/nux/gt-1@abc"}
-	if got == nil || *got != want {
-		t.Fatalf("recorded %+v, want %+v", got, want)
+	checkReviewDispatch(t, got, reviewDispatch{Bead: "gt-test123", PR: 7, Branch: "polecat/nux/gt-1@abc", Polecat: "gastown/toast", Head: "abc123"})
+}
+
+// stubReviewPRHead makes every PR looked up at dispatch have the given head.
+func stubReviewPRHead(t *testing.T, sha string) {
+	t.Helper()
+	prev := reviewPRHead
+	t.Cleanup(func() { reviewPRHead = prev })
+	reviewPRHead = func(string, int) (git.PRHead, error) { return git.PRHead{SHA: sha, State: "OPEN"}, nil }
+}
+
+// checkReviewDispatch compares a record, apart from when it was issued, which
+// must be recent.
+func checkReviewDispatch(t *testing.T, got *reviewDispatch, want reviewDispatch) {
+	t.Helper()
+	if got == nil {
+		t.Fatal("nothing recorded")
+	}
+	if age := time.Since(got.Issued); age < 0 || age > time.Minute {
+		t.Errorf("issued %s ago", age)
+	}
+	want.Issued = got.Issued
+	if *got != want {
+		t.Fatalf("recorded %+v, want %+v", *got, want)
 	}
 }
 
@@ -147,5 +203,45 @@ func TestProxiedPolecatCannotSling(t *testing.T) {
 	err := runSling(nil, []string{"gt-test123", "gastown/polecats/toast"})
 	if err == nil || !strings.Contains(err.Error(), "polecats cannot sling") {
 		t.Fatalf("runSling = %v, want the polecat refusal", err)
+	}
+}
+
+// Batch, scheduler and convoy dispatch go through executeSling. It too must
+// replace what an earlier dispatch recorded for the polecat it hooks.
+func TestExecuteSlingClearsReviewDispatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script bd stub")
+	}
+	town := setupHookedBeadTown(t)
+	writeBDStub(t, filepath.Join(town, "bin"), `#!/bin/sh
+case " $* " in
+  *" show "*) echo '[{"title":"Test issue","status":"open","assignee":"","description":""}]' ;;
+esac
+`, "")
+	t.Setenv("GT_PROXY_IDENTITY", "")
+	t.Setenv("GT_TEST_ATTACHED_MOLECULE_LOG", filepath.Join(town, "mol.log"))
+
+	prevSpawn, prevHook, prevStart := spawnPolecatForSling, hookBeadWithRetryWithTownRootFn, startPolecatSessionFn
+	t.Cleanup(func() {
+		spawnPolecatForSling, hookBeadWithRetryWithTownRootFn, startPolecatSessionFn = prevSpawn, prevHook, prevStart
+	})
+	spawnPolecatForSling = func(rigName string, _ SlingSpawnOptions) (*SpawnedPolecatInfo, error) {
+		return &SpawnedPolecatInfo{RigName: rigName, PolecatName: "toast", ClonePath: town}, nil
+	}
+	hookBeadWithRetryWithTownRootFn = func(string, string, string, string) error { return nil }
+	startPolecatSessionFn = func(*SpawnedPolecatInfo) (string, error) { return "", nil }
+
+	record := filepath.Join(town, "gastown", ".runtime", "review-dispatch", "toast.json")
+	if err := os.MkdirAll(filepath.Dir(record), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(record, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executeSling(SlingParams{BeadID: "gt-test123", RigName: "gastown", TownRoot: town, NoConvoy: true}); err != nil {
+		t.Fatalf("executeSling: %v", err)
+	}
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Fatalf("the earlier record outlived the dispatch (stat err %v)", err)
 	}
 }

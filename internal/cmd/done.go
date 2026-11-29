@@ -1203,7 +1203,17 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		publishBranch := branch
 		var reviewFix *reviewFixPublish
 		var guardRef string
+		var delivered *git.PRHead
 		if work.remote && issueID != "" {
+			// Before planning: a delivered fix needs no push, and its PR may
+			// have merged since.
+			if delivered = deliveredReviewFix(g, work, cwd, issueID); delivered != nil {
+				fmt.Printf("%s PR branch %s already holds the work (%s); nothing to publish\n", style.Bold.Render("✓"), delivered.Branch, delivered.State)
+				publishBranch = delivered.Branch
+				consumeReviewDispatch(townRoot, rigName, os.Getenv("GT_POLECAT"), issueID)
+				doneCleanupStatus = cleanupStatusAfterSuccessfulPush(doneCleanupStatus)
+				goto afterPush
+			}
 			plan, err := remoteReviewFixPlan(g, work, townRoot, cwd, rigName, os.Getenv("GT_POLECAT"), issueID, defaultBranch)
 			if err != nil {
 				pushFailed = true
@@ -1344,6 +1354,9 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			goto notifyWitness
 		}
 		fmt.Printf("%s Branch pushed to origin\n", style.Bold.Render("✓"))
+		if reviewFix != nil {
+			consumeReviewDispatch(townRoot, rigName, os.Getenv("GT_POLECAT"), issueID)
+		}
 
 		// Fix cleanup_status after successful push (gt-wcr).
 		// Status was detected before push, so "unpushed" is now stale.
@@ -1623,7 +1636,8 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 				}
 				mrID = lookup.mrID
 				refineryOwnsMerge = lookup.refineryOwnsMerge
-				if lookup.mrFailed {
+				// A merged PR has no live MR bead, and needs none.
+				if lookup.mrFailed && (delivered == nil || delivered.State != "MERGED") {
 					mrFailed = true
 					doneErrors = append(doneErrors, lookup.errMsg)
 				}

@@ -338,6 +338,10 @@ checking it out:
   fast-forward is made, never to a fork, a protected or the default branch. A
   refused fix stays in the work ref: rebase it onto the PR branch on the worker
   and run `gt done` again.
+- The record authorizes one publish, for that bead, polecat and PR head, for 24
+  hours; the publish, the next dispatch and removing the polecat drop it. After
+  that, dispatch again. A retry needs none when the open or merged PR's head
+  already is the work: nothing is pushed.
 - If the host worktree is detached, the branch comes from the polecat's own
   work refs: the one named for the bead, else the dispatched review branch,
   else, for a review fix, the only one. An ambiguous choice is refused.

@@ -1,11 +1,15 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/steveyegge/gastown/internal/polecat"
 )
 
 // gt done for a remote review-fix polecat publishes to the PR branch, whether
@@ -27,8 +31,13 @@ func TestDoneRemoteReviewFix(t *testing.T) {
 		noRecord bool   // gt sling recorded no dispatch
 		forBead  string // bead the record is for; the completed one when empty
 		want     string // refusal expected in the output
+		then     string // what a second gt done follows: "replay" or "merge"
+		alter    func(*reviewDispatch)
 	}{
 		{name: "another polecat's PR branch", prBranch: anothers},
+		{name: "replay after the publish", prBranch: anothers, then: "replay"},
+		{name: "retry after the PR merged", prBranch: anothers, then: "merge"},
+		{name: "retry after the PR merged, detached host worktree", prBranch: anothers, detached: true, then: "merge"},
 		{name: "own PR branch, detached host worktree", prBranch: own, detached: true},
 		{name: "another polecat's PR branch, detached host worktree", prBranch: anothers, detached: true},
 		{name: "work beside the PR head", prBranch: anothers, beside: true, want: "not a fast-forward"},
@@ -36,6 +45,9 @@ func TestDoneRemoteReviewFix(t *testing.T) {
 		{name: "review_pr edited to another PR", prBranch: anothers, beadPR: 9, beadRef: victim, want: "dispatch record"},
 		{name: "review_branch edited to another branch", prBranch: anothers, beadRef: victim},
 		{name: "a review_pr no one dispatched", prBranch: anothers, noRecord: true, beadPR: 9, beadRef: victim, want: "recorded no review-fix dispatch"},
+		{name: "an expired record", prBranch: anothers, alter: func(r *reviewDispatch) { r.Issued = r.Issued.Add(-reviewDispatchTTL - time.Minute) }, want: "expired"},
+		{name: "a PR head that moved since the dispatch", prBranch: anothers, alter: func(r *reviewDispatch) { r.Head = strings.Repeat("0", 40) }, want: "moved from"},
+		{name: "another polecat's record", prBranch: anothers, alter: func(r *reviewDispatch) { r.Polecat = "testrig/other" }, want: "was issued for"},
 		{name: "a dispatch recorded for another bead", prBranch: anothers, forBead: "gt-old99", want: "recorded no review-fix dispatch"},
 	}
 	for _, tt := range tests {
@@ -83,8 +95,23 @@ func TestDoneRemoteReviewFix(t *testing.T) {
 					bead = "gt-abc12"
 				}
 				town := filepath.Dir(rigPath)
+				stubReviewPRHead(t, prHead)
 				if err := recordReviewDispatch(town, "testrig/polecats/sandbox", bead, 7, tt.prBranch); err != nil {
 					t.Fatalf("record dispatch: %v", err)
+				}
+				if tt.alter != nil {
+					rec, err := readReviewDispatch(town, "testrig", "sandbox")
+					if err != nil {
+						t.Fatal(err)
+					}
+					tt.alter(rec)
+					data, err := json.Marshal(rec)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(polecat.ReviewDispatchPath(rigPath, "sandbox"), data, 0o600); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			beadPR, beadRef := tt.beadPR, tt.beadRef
@@ -94,17 +121,20 @@ func TestDoneRemoteReviewFix(t *testing.T) {
 			if beadRef == "" {
 				beadRef = tt.prBranch
 			}
-			stubReviewFixTools(t, assignee, beadPR, beadRef, map[string]string{
+			stubs := stubReviewFixTools(t, assignee, beadPR, beadRef, map[string]string{
 				"7": prHeadJSON(tt.prBranch, prHead),
 				"9": prHeadJSON(victim, mainSHA),
 			})
 
-			var doneErr error
-			var warnings string
-			output := captureStdout(t, func() {
-				warnings = captureStderr(t, func() { doneErr = runDoneForTest(t, "gt-abc12") })
-			})
-			output += warnings
+			done := func() (string, error) {
+				var doneErr error
+				var warnings string
+				output := captureStdout(t, func() {
+					warnings = captureStderr(t, func() { doneErr = runDoneForTest(t, "gt-abc12") })
+				})
+				return output + warnings, doneErr
+			}
+			output, doneErr := done()
 
 			got, _, _ := strings.Cut(gitOut(t, worktree, "ls-remote", "origin", "refs/heads/"+tt.prBranch), "\t")
 			if now := gitOut(t, worktree, "ls-remote", "origin", "refs/heads/"+victim); !strings.HasPrefix(now, mainSHA) {
@@ -131,6 +161,44 @@ func TestDoneRemoteReviewFix(t *testing.T) {
 			if !strings.Contains(output, "completing against existing PR #7") {
 				t.Errorf("not completed against the PR:\n%s", output)
 			}
+
+			write := func(name, body string) {
+				if err := os.WriteFile(filepath.Join(stubs, name), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch tt.then {
+			case "replay": // the polecat pushes more and completes the bead again
+				write("pr-7.json", prHeadJSON(tt.prBranch, tip))
+				gitOut(t, worktree, "checkout", "-q", "-B", "worker", tip)
+				commitFile(t, worktree, "more.txt", "fix: not dispatched")
+				gitOut(t, worktree, "update-ref", "refs/remote-work/"+own, "HEAD")
+				gitOut(t, worktree, "checkout", "-q", own)
+				output, _ = done()
+				if now := gitOut(t, worktree, "ls-remote", "origin", "refs/heads/"+tt.prBranch); !strings.HasPrefix(now, tip) {
+					t.Errorf("a replay moved the PR branch: %s", now)
+				}
+				if !strings.Contains(output, "recorded no review-fix dispatch") {
+					t.Errorf("replay not refused:\n%s", output)
+				}
+			case "merge": // merged and its branch deleted before the polecat retries
+				write("pr-7.json", strings.Replace(prHeadJSON(tt.prBranch, tip), "OPEN", "MERGED", 1))
+				write("list.json", "[]")
+				gitOut(t, worktree, "push", "-q", "origin", "--delete", tt.prBranch)
+				if tt.detached {
+					gitOut(t, worktree, "checkout", "-q", "--detach")
+				}
+				output, doneErr = done()
+				if doneErr != nil || strings.Contains(output, "cannot publish") || strings.Contains(output, "dispatcher intervention") {
+					t.Errorf("retry after the merge did not complete (err %v):\n%s", doneErr, output)
+				}
+				if !strings.Contains(output, "completing against existing PR #7") {
+					t.Errorf("not completed against the PR:\n%s", output)
+				}
+				if now := gitOut(t, worktree, "ls-remote", "origin", "refs/heads/"+tt.prBranch); now != "" {
+					t.Errorf("the retry brought the merged branch back: %s", now)
+				}
+			}
 		})
 	}
 }
@@ -142,7 +210,7 @@ func prHeadJSON(branch, sha string) string {
 // stubReviewFixTools puts a bd that reports the polecat's bead with the given
 // review fields, and a gh that reports the PRs in heads by number, ahead of the
 // others on PATH.
-func stubReviewFixTools(t *testing.T, assignee string, reviewPR int, reviewBranch string, heads map[string]string) {
+func stubReviewFixTools(t *testing.T, assignee string, reviewPR int, reviewBranch string, heads map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
 	files := map[string]string{
@@ -155,10 +223,11 @@ case " $* " in
   *) echo '[]' ;;
 esac
 `,
+		"list.json": `[{"number":7}]`,
 		"gh": `#!/bin/sh
 case " $* " in
-  *isCrossRepository*) cat "${0%/*}/pr-$3.json" ;;
-  *" pr list "*) echo '[{"number":7}]' ;;
+  *headRefOid*) cat "${0%/*}/pr-$3.json" ;;
+  *" pr list "*) cat "${0%/*}/list.json" ;;
   *) exit 1 ;;
 esac
 `,
@@ -172,4 +241,5 @@ esac
 		}
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
 }

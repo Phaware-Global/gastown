@@ -10,34 +10,58 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/atomicfile"
-	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/git"
+	"github.com/steveyegge/gastown/internal/polecat"
+	"github.com/steveyegge/gastown/internal/style"
 )
+
+// reviewDispatchTTL is how long a record authorizes a publish.
+const reviewDispatchTTL = 24 * time.Hour
+
+// reviewPRHead reads a PR from the rig's clone. A seam for tests.
+var reviewPRHead = func(rigPath string, pr int) (git.PRHead, error) {
+	return git.NewGit(filepath.Join(rigPath, "mayor", "rig")).GhPrHead(pr)
+}
 
 // reviewDispatch is the host's record of the review fix gt sling last
 // dispatched to a polecat. gt done takes a remote polecat's push target from
-// it: the same facts on the bead can be edited by the agent. The field names
-// are distinct from an issue's, so that an exported issue never parses as one.
+// it, not from the agent-editable bead, for one publish of that bead by that
+// polecat onto that PR head. The field names are distinct from an issue's, so
+// that an exported issue never parses as one.
 type reviewDispatch struct {
-	Bead   string `json:"review_bead"`
-	PR     int    `json:"review_pr"`
-	Branch string `json:"review_branch"`
+	Bead    string    `json:"review_bead"`
+	PR      int       `json:"review_pr"`
+	Branch  string    `json:"review_branch"`
+	Polecat string    `json:"review_polecat"` // rig/name
+	Head    string    `json:"review_head"`    // the PR's head at dispatch
+	Issued  time.Time `json:"review_issued"`
 }
 
-func reviewDispatchPath(townRoot, rigName, polecat string) (string, error) {
-	for _, c := range []string{rigName, polecat} {
+func reviewDispatchPath(townRoot, rigName, name string) (string, error) {
+	for _, c := range []string{rigName, name} {
 		if c == "" || c == "." || c == ".." || strings.ContainsAny(c, `/\`) {
-			return "", fmt.Errorf("no review dispatch record for rig %q polecat %q", rigName, polecat)
+			return "", fmt.Errorf("no review dispatch record for rig %q polecat %q", rigName, name)
 		}
 	}
-	return filepath.Join(townRoot, rigName, constants.DirRuntime, "review-dispatch", polecat+".json"), nil
+	return polecat.ReviewDispatchPath(filepath.Join(townRoot, rigName), name), nil
 }
 
-// recordReviewDispatch records what gt sling dispatched to targetAgent, if it
-// is a polecat. A dispatch that is not a review fix with both its PR and branch
-// named drops any record, so an older one never outlives it. A proxied caller
-// is refused: the record is what the proxied agent must not be able to write.
+// storeDispatchFields stores a dispatch's fields on its bead, after writing
+// targetAgent's review-dispatch record or, for anything but a review fix,
+// clearing it. Every dispatch path goes through it.
+func storeDispatchFields(townRoot, targetAgent, beadID string, updates beadFieldUpdates) error {
+	if err := recordReviewDispatch(townRoot, targetAgent, beadID, updates.ReviewPR, updates.ReviewBranch); err != nil {
+		style.PrintWarning("could not record the review dispatch (a remote polecat's fix will not be published): %v", err)
+	}
+	return storeFieldsInBead(beadID, updates)
+}
+
+// recordReviewDispatch records what was dispatched to targetAgent, if it is a
+// polecat, after dropping any earlier record. A proxied caller is refused: the
+// record is what the proxied agent must not be able to write.
 func recordReviewDispatch(townRoot, targetAgent, beadID string, pr int, branch string) error {
 	parts := strings.Split(targetAgent, "/")
 	if len(parts) != 3 || parts[1] != "polecats" {
@@ -50,19 +74,37 @@ func recordReviewDispatch(townRoot, targetAgent, beadID string, pr int, branch s
 	if err != nil {
 		return err
 	}
+	rigPath := filepath.Join(townRoot, parts[0])
+	if err := polecat.DropReviewDispatch(rigPath, parts[2]); err != nil {
+		return err
+	}
 	if pr <= 0 || branch == "" {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
 		return nil
 	}
-	return atomicfile.EnsureDirAndWriteJSONWithPerm(path, reviewDispatch{Bead: beadID, PR: pr, Branch: branch}, 0o600)
+	head, err := reviewPRHead(rigPath, pr)
+	if err != nil {
+		return fmt.Errorf("reading PR #%d: %w", pr, err)
+	}
+	rec := reviewDispatch{Bead: beadID, PR: pr, Branch: branch, Polecat: parts[0] + "/" + parts[2], Head: head.SHA, Issued: time.Now().UTC()}
+	return atomicfile.EnsureDirAndWriteJSONWithPerm(path, rec, 0o600)
+}
+
+// consumeReviewDispatch removes the polecat's record for issueID once its
+// review fix is delivered, so that it authorizes no second publish.
+func consumeReviewDispatch(townRoot, rigName, name, issueID string) {
+	rec, err := readReviewDispatch(townRoot, rigName, name)
+	if err == nil && rec != nil && rec.Bead == issueID {
+		err = polecat.DropReviewDispatch(filepath.Join(townRoot, rigName), name)
+	}
+	if err != nil {
+		style.PrintWarning("could not consume the review dispatch record of %s: %v", name, err)
+	}
 }
 
 // readReviewDispatch returns the record for a polecat, or nil when there is
 // none.
-func readReviewDispatch(townRoot, rigName, polecat string) (*reviewDispatch, error) {
-	path, err := reviewDispatchPath(townRoot, rigName, polecat)
+func readReviewDispatch(townRoot, rigName, name string) (*reviewDispatch, error) {
+	path, err := reviewDispatchPath(townRoot, rigName, name)
 	if err != nil {
 		return nil, err
 	}
@@ -82,8 +124,11 @@ func readReviewDispatch(townRoot, rigName, polecat string) (*reviewDispatch, err
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("reading %s: more than one record", path)
 	}
-	if rec.Bead == "" || rec.PR <= 0 || rec.Branch == "" {
+	if rec.Bead == "" || rec.PR <= 0 || rec.Branch == "" || rec.Head == "" || rec.Issued.IsZero() {
 		return nil, fmt.Errorf("reading %s: incomplete record", path)
+	}
+	if rec.Polecat != rigName+"/"+name {
+		return nil, fmt.Errorf("reading %s: the record was issued for %q", path, rec.Polecat)
 	}
 	return &rec, nil
 }
