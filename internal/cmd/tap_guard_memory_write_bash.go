@@ -19,6 +19,10 @@ import (
 // only known at run time, or code goes to another language, a command that
 // names a memory path is blocked rather than read.
 //
+// This is a best-effort guard against accidental writes by well-meaning agents,
+// not a security boundary: more ways around a reading of shell text always
+// exist.
+//
 // The verdict only ever adds to that of the frozen detector in
 // memwritebaseline. Where text goes to another shell it is read both as bash
 // and as zsh reads it, and a command that names a memory path is blocked if
@@ -649,7 +653,8 @@ var wrapperValueFlags = map[string]map[string]bool{
 	"nice":    {"-n": true},
 	"sudo":    {"-u": true, "-g": true},
 	"timeout": {"-s": true, "-k": true},
-	"xargs":   {"-I": true, "-n": true, "-P": true, "-L": true, "-d": true, "-E": true, "-s": true},
+	"xargs": {"-I": true, "-J": true, "-R": true, "-S": true, "-a": true, "-n": true, "-P": true,
+		"-L": true, "-d": true, "-E": true, "-s": true},
 }
 
 var shellKeywords = map[string]bool{
@@ -727,16 +732,21 @@ func (s *shellScope) run(words []string, stdin *string, piped bool) (string, boo
 			expanded[i] = s.expand(a)
 		}
 		if interpreterName.MatchString(name) {
-			if p, ok := s.interpreterWrite(words, expanded, stdin, piped); ok {
+			if p, ok := s.interpreterWrite(words, stdin, piped); ok {
 				return p, true
 			}
 		}
 		if takesTargetsFromXargs(words, name, expanded) {
 			s.scan.unclear = true
 		}
-		if name == "mv" { // moving a file out removes it; renaming the directory does not
+		switch name {
+		case "mv": // moving a file out removes it
+			if p, ok := s.moveSource(expanded); ok {
+				return p, true
+			}
+		case "rm", "rmdir", "unlink", "shred":
 			for _, a := range operands(expanded) {
-				if p := s.resolve(a); isClaudeCodeMemoryPath(p) {
+				if p := s.resolve(a); holdsMemory(p) {
 					return p, true
 				}
 			}
@@ -845,21 +855,7 @@ func copyTargets(name string, args []string, isMemory func(string) bool) []strin
 	var sources []string
 	intoDir := false     // -t says the destination is a directory
 	if name != "rsync" { // rsync -t preserves times
-		for i, a := range args {
-			if a == "--" { // what follows are operands, whatever they look like
-				break
-			}
-			if dir, ok := strings.CutPrefix(a, "--target-directory="); ok {
-				dest, sources, intoDir = dir, operands(args), true
-				break
-			}
-			short := len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.HasSuffix(a, "t")
-			if (short || a == "--target-directory") && i+1 < len(args) {
-				dest, intoDir = args[i+1], true
-				sources = operands(append(append([]string{}, args[:i]...), args[i+2:]...))
-				break
-			}
-		}
+		dest, sources, intoDir = targetDirectory(args)
 	}
 	if dest == "" {
 		ops := operands(args)
