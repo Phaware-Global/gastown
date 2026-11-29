@@ -37,7 +37,7 @@ Exit codes:
 		if !found {
 			return nil
 		}
-		fmt.Fprintf(os.Stderr, "❌ BLOCKED: %q runs PR code. Do not run PR code: "+
+		fmt.Fprintf(os.Stderr, "❌ BLOCKED (%s). Do not run PR code: "+
 			"it would run next to your GitHub token.\n"+
 			"Read the code instead.\n", what)
 		return NewSilentExit(2)
@@ -95,15 +95,27 @@ func envString(words []string) (string, bool) {
 	return "", false
 }
 
-// runsPRCode returns the first part of command that runs PR code.
+// runsPRCode returns why command is blocked: the first part of it that runs PR
+// code, or that it cannot be read well enough to tell.
 func runsPRCode(command string) (string, bool) {
+	return prCodeInText(command, 0)
+}
+
+func prCodeInText(text string, depth int) (string, bool) {
 	unclear := false
-	return prCodeInTokens(lexer{unclear: &unclear}.split(command), 0)
+	tokens := lexer{unclear: &unclear}.split(text)
+	if what, found := prCodeInTokens(tokens, depth); found {
+		return what, true
+	}
+	if unclear {
+		return "shell syntax that cannot be read for certain", true
+	}
+	return "", false
 }
 
 func prCodeInTokens(tokens []shellToken, depth int) (string, bool) {
-	if depth > maxShellDepth {
-		return "", false
+	if depth > maxShellDepth && len(tokens) > 0 {
+		return "commands nested too deep to read", true
 	}
 	var (
 		words []string
@@ -154,11 +166,8 @@ func prCodeInTokens(tokens []shellToken, depth int) (string, bool) {
 // prCodeInCommand checks one simple command, fed stdin if non-nil or else a
 // pipe or file if fed.
 func prCodeInCommand(words []string, stdin *string, fed bool, depth int) (string, bool) {
-	nested := func(text string) (string, bool) {
-		unclear := false
-		return prCodeInTokens(lexer{unclear: &unclear}.split(text), depth+1)
-	}
-	if line, ok := envString(words); ok && depth < maxShellDepth {
+	nested := func(text string) (string, bool) { return prCodeInText(text, depth+1) }
+	if line, ok := envString(words); ok {
 		return nested(line)
 	}
 	var scope shellScope

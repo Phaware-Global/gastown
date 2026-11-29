@@ -706,8 +706,15 @@ func (s *shellScope) run(words []string, stdin *string, piped bool) (string, boo
 		s.chdir(args)
 	case isShell(name):
 		in := s.shellInput(args)
+		s.scan.unclear = s.scan.unclear || in.unknown
+		// An option that takes a value would end the options early, so the
+		// word after any "-…c" is read as a command too.
+		if after, ok := wordAfterC(args); ok && !(in.hasC && after == in.command) {
+			if p, ok := scanShellWrites(after, s.clone()); ok {
+				return p, true
+			}
+		}
 		if in.hasC {
-			s.scan.unclear = s.scan.unclear || in.unknown
 			return scanShellWrites(in.command, s.clone())
 		}
 		return s.runScript(in.script, in.fromStdin, stdin, piped)
@@ -757,6 +764,17 @@ var stdinPaths = []string{"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 
 func (s shellScope) isStdin(word string) bool {
 	return slices.Contains(stdinPaths, s.resolve(word))
+}
+
+// wordAfterC returns the word following the first single-dash flag that ends in
+// "c", wherever it is among args.
+func wordAfterC(args []string) (string, bool) {
+	for i := 0; i+1 < len(args); i++ {
+		if f := args[i]; strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "--") && strings.HasSuffix(f, "c") {
+			return args[i+1], true
+		}
+	}
+	return "", false
 }
 
 // shellRun is what a shell's arguments say it runs.
