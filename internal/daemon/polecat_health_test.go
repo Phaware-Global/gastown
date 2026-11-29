@@ -842,6 +842,66 @@ func TestReapIdlePolecat_SkipsWhenWorkLookupFails(t *testing.T) {
 	}
 }
 
+// bd list answers "no matches" in more than one way, and may put warnings on
+// stdout. None of that is a failed lookup.
+func TestBDListHasRows(t *testing.T) {
+	tests := []struct {
+		name    string
+		output  string
+		want    bool
+		wantErr bool
+	}{
+		{"empty array", "[]\n", false, false},
+		{"no output", "", false, false},
+		{"plain text for no matches", "No issues found.\n", false, false},
+		{"warning then empty array", "warning: beads.role not configured\n[]\n", false, false},
+		{"warning then nothing", "warning: beads.role not configured\n", false, false},
+		{"rows", `[{"id":"gt-1"}]`, true, false},
+		{"warning then rows", "warning: beads.role not configured\n[{\"id\":\"gt-1\"}]\n", true, false},
+		{"truncated JSON", `[{"id":"gt-1"`, false, true},
+		{"JSON object, not a list", `{"error":"database is locked"}`, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := bdListHasRows([]byte(tt.output))
+			if got != tt.want || (err != nil) != tt.wantErr {
+				t.Errorf("bdListHasRows(%q) = %v, %v; want %v, error=%v", tt.output, got, err, tt.want, tt.wantErr)
+			}
+		})
+	}
+}
+
+// A work-free polecat is still reaped when bd list says "no matches" as text,
+// as nothing at all, or behind a stdout warning.
+func TestReapIdlePolecat_ReapsWhenWorkListIsEmptyAsText(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mocks for tmux and bd")
+	}
+	agentJSON := `[{"id":"gt-myr-polecat-mycat","issue_type":"agent","labels":["gt:agent"],"description":"agent_state: working","hook_bead":"","agent_state":"working","updated_at":"` + time.Now().UTC().Format(time.RFC3339) + `"}]`
+	for name, list := range map[string]string{
+		"plain text":         "echo 'No issues found.'",
+		"no output":          ":",
+		"warning then array": "echo 'warning: beads.role not configured'; echo '[]'",
+	} {
+		t.Run(name, func(t *testing.T) {
+			binDir := t.TempDir()
+			writeFakeTmuxWithPane(t, binDir, "bash", "", testIdlePane)
+			bdPath := filepath.Join(binDir, "bd")
+			script := "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then " + list + "; exit 0; fi\necho '" + agentJSON + "'\n"
+			if err := os.WriteFile(bdPath, []byte(script), 0755); err != nil {
+				t.Fatalf("writing fake bd: %v", err)
+			}
+			d, logBuf, _ := idleReapFixture(t, binDir, bdPath)
+
+			d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 0)
+
+			if !strings.Contains(logBuf.String(), "working-no-hook") {
+				t.Errorf("expected the work-free polecat to be reaped, got: %q", logBuf.String())
+			}
+		})
+	}
+}
+
 // A legacy hook_bead left on an agent bead says nothing about current work.
 func TestReapIdlePolecat_IgnoresLegacyHookBead(t *testing.T) {
 	if runtime.GOOS == "windows" {

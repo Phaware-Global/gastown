@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -3388,8 +3389,9 @@ func (d *Daemon) emitMassDeathEvent() {
 // with a non-terminal status (hooked, in_progress, or open). The work bead's
 // status and assignee are the only record of hook state.
 //
-// A query that fails leaves the answer unknown, which is reported as true:
-// the callers reap on false, and a bd outage must not read as "no work".
+// A query that fails, or whose JSON does not parse, leaves the answer unknown,
+// which is reported as true: the callers reap on false, and a bd outage must
+// not read as "no work".
 func (d *Daemon) hasAssignedOpenWork(rigName, assignee string) bool {
 	rigDir := beads.GetRigDirForName(d.config.TownRoot, rigName)
 	unknown := false
@@ -3408,16 +3410,38 @@ func (d *Daemon) hasAssignedOpenWork(rigName, assignee string) bool {
 			unknown = true
 			continue
 		}
-		var issues []json.RawMessage
-		if err := json.Unmarshal(output, &issues); err != nil {
+		found, err := bdListHasRows(output)
+		if err != nil {
 			unknown = true
 			continue
 		}
-		if len(issues) > 0 {
+		if found {
 			return true
 		}
 	}
 	return unknown
+}
+
+// bdListHasRows reports whether the stdout of a successful bd list --json
+// holds any rows. bd may print "warning:" lines on stdout, and plain text such
+// as "No issues found." instead of [] when nothing matches; neither is a
+// failure. Output that starts as JSON and does not parse is one.
+func bdListHasRows(output []byte) (bool, error) {
+	var rest []byte
+	for _, line := range bytes.Split(output, []byte("\n")) {
+		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("warning:")) {
+			rest = append(append(rest, line...), '\n')
+		}
+	}
+	rest = bytes.TrimSpace(rest)
+	if len(rest) == 0 || (rest[0] != '[' && rest[0] != '{') {
+		return false, nil
+	}
+	var issues []json.RawMessage
+	if err := json.Unmarshal(rest, &issues); err != nil {
+		return false, err
+	}
+	return len(issues) > 0, nil
 }
 
 // notifyWitnessOfCrashedPolecat notifies the witness when a polecat crash is detected.
