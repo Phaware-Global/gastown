@@ -1066,7 +1066,7 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	)
 	fieldUpdates.ReviewPR = slingPR
 	fieldUpdates.ReviewBranch = slingBranchOverride
-	if err := storeFieldsInBead(beadID, fieldUpdates); err != nil {
+	if err := storeDispatchFields(townRoot, targetAgent, beadID, fieldUpdates); err != nil {
 		// Warn but don't fail - polecat will still complete work
 		fmt.Printf("%s Could not store fields in bead: %v\n", style.Dim.Render("Warning:"), err)
 	} else {

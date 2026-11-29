@@ -56,6 +56,10 @@ not actionable and must be dropped:
   source to its sink, against how the code is actually reached.
 - `codegraph_node` — read surrounding code when the diff alone is ambiguous.
 
+**Never run PR code.** Read this checkout; do not execute anything from it: no
+builds, tests, scripts, `make` targets, package installs or reproductions. It
+would run next to your GitHub token. Ground each finding in the code you read.
+
 ### 4. Evidence standard
 Report **only** findings you can ground in a concrete `file:line` plus an
 explicit failure or exploit scenario — the input, interleaving, or call path

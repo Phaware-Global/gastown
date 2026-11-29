@@ -1394,13 +1394,6 @@ func TestReuseIdlePolecat_ResumeBranchHardSyncsAwayStaleContent(t *testing.T) {
 		t.Fatalf("checkout mayorRig back to main: %v", err)
 	}
 
-	// A background codegraph watcher on the dev machine touches
-	// .codegraph/.gitignore in any git repo it notices, including this
-	// test's tmp worktree — an environmental artifact, not real dirtiness.
-	// Clear it so the reuse-safety gate below sees exactly what the test
-	// intends: a clean, pushed worktree.
-	_ = os.RemoveAll(filepath.Join(polecat.ClonePath, ".codegraph"))
-
 	reused, err := mgr.ReuseIdlePolecat("toast", AddOptions{ResumeBranch: prBranch, HookBead: "gt-166"})
 	if err != nil {
 		t.Fatalf("ReuseIdlePolecat: %v", err)
@@ -3759,6 +3752,25 @@ func TestRemoveWith_MissingWorktreeOnBareRepoHintRunsInTheBareRepo(t *testing.T)
 	}
 }
 
+func TestAddWithOptions_IndexesTheNewWorktree(t *testing.T) {
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+	var indexed []string
+	prev := ensureCodegraphIndex
+	ensureCodegraphIndex = func(worktreePath, _, _ string) error {
+		indexed = append(indexed, worktreePath)
+		return nil
+	}
+	t.Cleanup(func() { ensureCodegraphIndex = prev })
+
+	p, err := mgr.AddWithOptions("toast", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+	if len(indexed) != 1 || indexed[0] != p.ClonePath {
+		t.Errorf("indexed = %q, want only %q", indexed, p.ClonePath)
+	}
+}
+
 // bd's dial errors other than "connection refused" (i/o timeout, no route to
 // host) carry no marker isDoltConfigError matches except bd's "The Dolt server
 // may not be running" diagnosis. The error must keep it after bd's `bd dolt
@@ -3794,5 +3806,39 @@ func TestIsDoltConfigError_NonRefusedBdDialError(t *testing.T) {
 				t.Errorf("isDoltConfigError(%v) = false, want true (would retry ~2 min instead of failing fast)", err)
 			}
 		})
+	}
+}
+
+// A review-dispatch record is for one life of a polecat name: nuking it, or
+// giving the name or the idle polecat new work, drops the record.
+func TestReviewDispatchRecordDroppedWithPolecat(t *testing.T) {
+	mgr, mayorRig := setupCanonicalBranchManagerTest(t)
+	useBareOrigin(t, mayorRig)
+	record := filepath.Join(mgr.rig.Path, ".runtime", "review-dispatch", "toast.json")
+
+	for _, step := range []struct {
+		name string
+		run  func() error
+	}{
+		{"a new polecat takes the name", func() error { _, err := mgr.AddWithOptions("toast", AddOptions{}); return err }},
+		{"the idle polecat is reused", func() error {
+			_ = git.NewGit(mgr.clonePath("toast")).CleanForce()
+			_, err := mgr.ReuseIdlePolecat("toast", AddOptions{HookBead: "gt-next"})
+			return err
+		}},
+		{"the polecat is nuked", func() error { return mgr.RemoveWithOptions("toast", true, true, false) }},
+	} {
+		if err := os.MkdirAll(filepath.Dir(record), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(record, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := step.run(); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Errorf("%s: the record is still there (stat err %v)", step.name, err)
+		}
 	}
 }

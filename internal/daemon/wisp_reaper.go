@@ -67,29 +67,53 @@ func CheckReaperWritesAllowed(townRoot string) error {
 		return fmt.Errorf("wisp_reaper is listed in disabled_patrols in %s", filepath.Join(townRoot, "settings", "config.json"))
 	}
 
+	wr, err := readWispReaperSwitches(townRoot)
+	switch {
+	case err != nil || wr == nil:
+		return err
+	case !wr.Enabled:
+		return fmt.Errorf("patrols.wisp_reaper.enabled is false in %s", PatrolConfigFile(townRoot))
+	case !wispReaperDestructive(wr):
+		return destructiveOffError(townRoot)
+	}
+	return nil
+}
+
+// CheckReaperDestructiveAllowed errors if mayor/daemon.json sets
+// wisp_reaper.destructive=false, or cannot be read. It is for operator deletes
+// that run with the daemon patrol off, so enabled and disabled_patrols are not
+// consulted.
+func CheckReaperDestructiveAllowed(townRoot string) error {
+	wr, err := readWispReaperSwitches(townRoot)
+	if err != nil || wispReaperDestructive(wr) {
+		return err
+	}
+	return destructiveOffError(townRoot)
+}
+
+func destructiveOffError(townRoot string) error {
+	return fmt.Errorf("patrols.wisp_reaper.destructive is false in %s", PatrolConfigFile(townRoot))
+}
+
+// readWispReaperSwitches returns the wisp_reaper section of mayor/daemon.json,
+// or nil if the file or section is absent.
+func readWispReaperSwitches(townRoot string) (*WispReaperConfig, error) {
 	path := PatrolConfigFile(townRoot)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("cannot read %s to check the reaper kill switch: %w", path, err)
+		return nil, fmt.Errorf("cannot read %s to check the reaper kill switch: %w", path, err)
 	}
 	var cfg DaemonPatrolConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return fmt.Errorf("cannot parse %s to check the reaper kill switch: %w", path, err)
+		return nil, fmt.Errorf("cannot parse %s to check the reaper kill switch: %w", path, err)
 	}
-	if cfg.Patrols == nil || cfg.Patrols.WispReaper == nil {
-		return nil
+	if cfg.Patrols == nil {
+		return nil, nil
 	}
-	wr := cfg.Patrols.WispReaper
-	switch {
-	case !wr.Enabled:
-		return fmt.Errorf("patrols.wisp_reaper.enabled is false in %s", path)
-	case !wispReaperDestructive(wr):
-		return fmt.Errorf("patrols.wisp_reaper.destructive is false in %s", path)
-	}
-	return nil
+	return cfg.Patrols.WispReaper, nil
 }
 
 // wispReaperInterval returns the configured interval, or the default (1h).

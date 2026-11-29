@@ -3,6 +3,7 @@ package git
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/steveyegge/gastown/internal/constants"
@@ -68,18 +69,16 @@ func (g *Git) RemoteWorkBranches() ([]string, error) {
 	return branches, nil
 }
 
-// hooksDisabledEnv makes git run no client-side hook. It is used wherever the
-// host publishes commits written on another machine: the repository's hooks
-// path may resolve inside a worktree, and no hook may run on their account.
-var hooksDisabledEnv = []string{
-	"GIT_CONFIG_COUNT=1",
-	"GIT_CONFIG_KEY_0=core.hooksPath",
-	"GIT_CONFIG_VALUE_0=/dev/null",
-}
-
-// HooksDisabledEnv returns the environment that disables client-side hooks.
+// HooksDisabledEnv returns the environment that disables client-side hooks, as
+// KEY=value entries. The host publishes commits written on another machine
+// under it: the repository's hooks path may resolve inside a worktree, and no
+// hook may run on their account.
 func HooksDisabledEnv() []string {
-	return append([]string(nil), hooksDisabledEnv...)
+	var env []string
+	for k, v := range constants.GitHooksPathEnv(constants.NoHooksPath, os.Getenv) {
+		env = append(env, k+"="+v)
+	}
+	return env
 }
 
 // PublishRemoteWork pushes tip, a commit of the work ref for branch, to remote
@@ -96,7 +95,26 @@ func (g *Git) PublishRemoteWork(branch, tip, remote string) error {
 	if tip == "" {
 		return fmt.Errorf("publishing remote work for %s: no commit given", branch)
 	}
-	return g.PushWithEnv(remote, tip+":refs/heads/"+branch, false, hooksDisabledEnv)
+	return g.PushWithEnv(remote, tip+":refs/heads/"+branch, false, HooksDisabledEnv())
+}
+
+// PublishFastForward advances branch on remote from old to tip with client-side
+// hooks disabled. It refuses a tip that does not descend from old, and a remote
+// branch that is no longer at old.
+func (g *Git) PublishFastForward(branch, old, tip, remote string) error {
+	ff, err := g.IsAncestor(old, tip)
+	if err != nil {
+		return fmt.Errorf("checking that %s descends from %s: %w", tip, old, err)
+	}
+	if !ff {
+		return fmt.Errorf("refusing to publish to %s: not a fast-forward, %s does not descend from %s", branch, tip, old)
+	}
+	// The ancestry check makes this a fast-forward. The lease only pins what is
+	// replaced: without it, a branch rewound meanwhile would be advanced again.
+	_, err = g.runWithEnvAndTimeout([]string{"push",
+		"--force-with-lease=refs/heads/" + branch + ":" + old,
+		remote, tip + ":refs/heads/" + branch}, HooksDisabledEnv(), pushTimeout)
+	return err
 }
 
 // withRemoteWork folds unpublished remote work for branch into a preservation

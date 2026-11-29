@@ -52,6 +52,11 @@ const (
 	doltStateRetries = 3
 )
 
+// ensureCodegraphIndex starts a detached indexer that outlives its caller and
+// writes into the worktree. It is a variable so tests can replace it: a live
+// indexer recreates .codegraph/ under a t.TempDir that is being removed.
+var ensureCodegraphIndex = rig.EnsureCodegraphIndex
+
 // doltBackoff calculates exponential backoff with ±25% jitter for a given attempt (1-indexed).
 // Formula: base * 2^(attempt-1) * (1 ± 25% random), capped at doltBackoffMax.
 func doltBackoff(attempt int) time.Duration {
@@ -736,6 +741,7 @@ func (m *Manager) addWithOptionsLocked(name string, opts AddOptions, polecatDir 
 		return nil, fmt.Errorf("%w: %s", ErrDiskSpaceLow, msg)
 	}
 
+	m.dropReviewDispatch(name)
 	clonePath := filepath.Join(polecatDir, m.rig.Name)
 	branchName := m.buildBranchName(name, opts.HookBead)
 	if opts.ResumeBranch != "" {
@@ -853,7 +859,7 @@ func (m *Manager) addWithOptionsLocked(name string, opts AddOptions, polecatDir 
 		return nil, err
 	}
 
-	if err := rig.EnsureCodegraphIndex(clonePath, townRoot, m.rig.Path); err != nil {
+	if err := ensureCodegraphIndex(clonePath, townRoot, m.rig.Path); err != nil {
 		style.PrintWarning("could not start codegraph indexing: %v", err)
 	}
 
@@ -897,6 +903,7 @@ func (m *Manager) AddWithOptions(name string, opts AddOptions) (_ *Polecat, retE
 	if m.exists(name) {
 		return nil, ErrPolecatExists
 	}
+	m.dropReviewDispatch(name)
 
 	// Pre-check: Verify sufficient disk space before creating worktree.
 	// Spawning a polecat creates a git worktree, copies overlay files, and writes
@@ -1083,7 +1090,7 @@ func (m *Manager) AddWithOptions(name string, opts AddOptions) (_ *Polecat, retE
 		return nil, err
 	}
 
-	if err := rig.EnsureCodegraphIndex(clonePath, townRoot, m.rig.Path); err != nil {
+	if err := ensureCodegraphIndex(clonePath, townRoot, m.rig.Path); err != nil {
 		style.PrintWarning("could not start codegraph indexing: %v", err)
 	}
 
@@ -1367,6 +1374,7 @@ func (m *Manager) RemoveWith(name string, opts RemoveOptions) (retErr error) {
 		return err
 	}
 
+	m.dropReviewDispatch(name)
 	// Reset agent bead FIRST, before any filesystem operations.
 	// This prevents a race where a concurrent sling allocates the same name,
 	// sets hook_bead, and then has it cleared by this cleanup. By resetting
@@ -2124,7 +2132,7 @@ func (m *Manager) RepairWorktreeWithOptions(name string, force bool, opts AddOpt
 		style.PrintWarning("could not update local git excludes: %v", err)
 	}
 
-	if err := rig.EnsureCodegraphIndex(newClonePath, m.townRoot, m.rig.Path); err != nil {
+	if err := ensureCodegraphIndex(newClonePath, m.townRoot, m.rig.Path); err != nil {
 		style.PrintWarning("could not start codegraph indexing: %v", err)
 	}
 
@@ -2217,6 +2225,7 @@ func (m *Manager) ReuseIdlePolecat(name string, opts AddOptions) (*Polecat, erro
 	if _, err := os.Stat(clonePath); err != nil {
 		return nil, fmt.Errorf("idle polecat worktree not found at %s: %w", clonePath, err)
 	}
+	m.dropReviewDispatch(name)
 
 	// hq-x0v7v: per-bead target/ clean hook.
 	// Rust polecats accumulate huge target/ dirs (30-50 GB each) when reused
@@ -2707,11 +2716,24 @@ func (m *Manager) List() ([]*Polecat, error) {
 // that can be reused by gt sling without creating a new worktree.
 // Persistent polecat model (gt-4ac).
 func (m *Manager) FindIdlePolecat() (*Polecat, error) {
+	return m.FindIdlePolecatContext(context.Background(), nil)
+}
+
+// FindIdlePolecatContext is FindIdlePolecat that stops between polecats once ctx
+// is done. progress, if non-nil, is told how many of the rig's polecats have
+// been checked.
+func (m *Manager) FindIdlePolecatContext(ctx context.Context, progress func(checked, total int)) (*Polecat, error) {
 	polecats, err := m.List()
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range polecats {
+	for i, p := range polecats {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if progress != nil {
+			progress(i, len(polecats))
+		}
 		if p.State == StateIdle && m.reuseDecisionForPolecat(p.Name, p.State).Reusable {
 			return p, nil
 		}
