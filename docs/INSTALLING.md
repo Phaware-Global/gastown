@@ -358,7 +358,14 @@ invalidates the grants and makes tccd re-hash the binary on every gt call.
    ```
 
 3. Remove and re-add `gt` under Full Disk Access, and approve the Removable
-   Volumes prompt, once. Later signed rebuilds keep the grants.
+   Volumes prompt, once. Later signed rebuilds keep those two grants.
+
+Signing does not keep Local Network access. A signed rebuild has left Full Disk
+Access working while Local Network access was lost: remote-worker polecat
+starts from tmux failed with "no route to host", although the worker answered
+from a shell. After every rebuild, the operator should grant `gt` Local Network
+access again (System Settings > Privacy & Security > Local Network) and check
+that Full Disk Access and Removable Volumes still hold.
 
 Signing needs the login keychain, so run it from a GUI login session (a tmux
 session is fine), not a bare ssh session. If signing fails, the existing
@@ -382,6 +389,9 @@ go install github.com/steveyegge/beads/cmd/bd@latest
 
 Run the `command -v gt` and `gt version` checks before `gt doctor --fix` so a
 stale shadow binary does not run the repair step first.
+
+A new `gt` can add guards that existing agent settings do not run yet. After
+updating, review `gt hooks diff` and apply it with `gt hooks sync`.
 
 If `command -v gt` points at a different install channel than the one you just
 updated, fix your PATH before continuing.

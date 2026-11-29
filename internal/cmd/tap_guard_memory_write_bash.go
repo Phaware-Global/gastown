@@ -14,9 +14,10 @@ import (
 // This file finds the files a Bash command writes, so the memory-write guard
 // can judge them. It follows the ordinary ways an agent writes a file from the
 // shell: redirects, tee, in-place editors, and the copy, move and create
-// commands, including through cd, simple variables, command substitutions and
-// scripts fed to a shell. It is not a shell: a path computed at run time, or a
-// write made by another program (a Python or Node script, say), is not seen.
+// commands, removals, including through cd, simple variables, command
+// substitutions and scripts fed to a shell. It is not a shell: where a target is
+// only known at run time, or code goes to another language, a command that
+// names a memory path is blocked rather than read.
 //
 // The verdict only ever adds to that of the frozen detector in
 // memwritebaseline. Where text goes to another shell it is read both as bash
@@ -571,9 +572,10 @@ func scanShellTokens(toks []shellToken, scope shellScope) (string, bool) {
 			if isMemoryTarget(p) {
 				return p, true
 			}
+			scope.noteTarget(p)
 			scope.scan.written[p] = true
 		}
-		if name, _ := scope.commandName(words); isShell(name) {
+		if name, _ := scope.commandName(words); isShell(name) || interpreterName.MatchString(name) {
 			for _, f := range input {
 				if scope.scan.written[scope.resolve(f)] {
 					scope.scan.unclear = true
@@ -724,12 +726,28 @@ func (s *shellScope) run(words []string, stdin *string, piped bool) (string, boo
 		for i, a := range args {
 			expanded[i] = s.expand(a)
 		}
+		if interpreterName.MatchString(name) {
+			if p, ok := s.interpreterWrite(words, expanded, stdin, piped); ok {
+				return p, true
+			}
+		}
+		if takesTargetsFromXargs(words, name, expanded) {
+			s.scan.unclear = true
+		}
+		if name == "mv" { // moving a file out removes it; renaming the directory does not
+			for _, a := range operands(expanded) {
+				if p := s.resolve(a); isClaudeCodeMemoryPath(p) {
+					return p, true
+				}
+			}
+		}
 		isMemory := func(word string) bool { return isMemoryTarget(s.resolve(word)) }
 		for _, target := range writtenFiles(name, expanded, isMemory) {
 			p := s.resolve(target)
 			if isMemoryTarget(p) {
 				return p, true
 			}
+			s.noteTarget(p)
 			s.scan.written[p] = true
 		}
 	}
@@ -804,7 +822,7 @@ func (s *shellScope) chdir(args []string) {
 // isMemory reports whether an argument names a memory path.
 func writtenFiles(name string, args []string, isMemory func(string) bool) []string {
 	switch name {
-	case "tee", "touch", "truncate":
+	case "tee", "touch", "truncate", "rm", "rmdir", "unlink", "shred":
 		return operands(args)
 	case "dd":
 		for _, a := range args {

@@ -187,7 +187,7 @@ var memoryBashCases = []struct {
 	{name: "quoted mention", command: `gt nudge mayor/ "do not run echo x >> ` + memoryCaseDir + `/a.md"`},
 	{name: "heredoc mention", command: "cat > /tmp/doc.md <<'EOF'\necho x >> " + memoryCaseDir + "/a.md\nEOF"},
 	{name: "comment", command: "ls # echo x >> " + memoryCaseDir + "/a.md"},
-	{name: "remove is allowed", command: "rm " + memoryCaseDir + "/a.md"},
+	{name: "remove", command: "rm " + memoryCaseDir + "/a.md", block: true},
 	{name: "fd duplication", command: "ls " + memoryCaseDir + " 2>&1"},
 	{name: "other memory directory", command: "echo x >> /work/repo/memory/notes.md"},
 	{name: "other claude directory", command: "echo x >> /home/u/.claude/projects/p/settings.json"},
