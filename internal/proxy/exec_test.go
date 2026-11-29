@@ -447,34 +447,24 @@ func TestHandleExec_BDCreateRepoAliasPinsCanonicalBeadsDir(t *testing.T) {
 		assert.Contains(t, resp.Stdout, "BEADS_DOLT_SERVER_DATABASE=hq\n")
 	})
 
-	t.Run("path-like repo remains explicit", func(t *testing.T) {
-		resp := run(`{"argv":["bd","create","--repo","gastown/mayor/rig","--title","x"]}`)
-		assert.Contains(t, resp.Stdout, "[create][--repo][gastown/mayor/rig][--title][x]")
-		assert.Contains(t, resp.Stdout, "BEADS_DIR=\n")
-		assert.Contains(t, resp.Stdout, "BEADS_DOLT_SERVER_DATABASE=\n")
-		assert.Contains(t, resp.Stdout, "BEADS_DOLT_DATA_DIR=\n")
-		assert.Contains(t, resp.Stdout, "BD_DOLT_AUTO_COMMIT=on")
-		assert.Contains(t, resp.Stdout, "BD_NO_GIT_OPS=true")
-	})
-
-	t.Run("unknown bare repo remains explicit", func(t *testing.T) {
-		resp := run(`{"argv":["bd","create","--repo","unknown","--title","x"]}`)
-		assert.Contains(t, resp.Stdout, "[create][--repo][unknown][--title][x]")
-		assert.Contains(t, resp.Stdout, "BEADS_DIR=\n")
-		assert.Contains(t, resp.Stdout, "BD_DOLT_AUTO_COMMIT=on")
-	})
+	// A --repo that names no rig is a path on the host.
+	for name, argv := range map[string]string{
+		"path-like repo":       `"--repo","gastown/mayor/rig"`,
+		"unknown bare repo":    `"--repo","unknown"`,
+		"duplicate repo flags": `"--repo","gastown","--repo","/tmp/other"`,
+	} {
+		t.Run(name+" returns 403", func(t *testing.T) {
+			code, body := runStatus(`{"argv":["bd","create",` + argv + `,"--title","x"]}`)
+			assert.Equal(t, http.StatusForbidden, code)
+			assert.Contains(t, body, `flag "--repo" is not permitted`)
+		})
+	}
 
 	t.Run("repo after sentinel remains positional", func(t *testing.T) {
 		resp := run(`{"argv":["bd","create","--","--repo","gastown"]}`)
 		assert.Contains(t, resp.Stdout, "[create][--][--repo][gastown]")
 		assert.Contains(t, resp.Stdout, "BEADS_DIR=\n")
 		assert.Contains(t, resp.Stdout, "BEADS_DOLT_SERVER_DATABASE=\n")
-	})
-
-	t.Run("duplicate repo flags remain explicit", func(t *testing.T) {
-		resp := run(`{"argv":["bd","create","--repo","gastown","--repo","/tmp/other","--title","x"]}`)
-		assert.Contains(t, resp.Stdout, "[create][--repo][gastown][--repo][/tmp/other][--title][x]")
-		assert.Contains(t, resp.Stdout, "BEADS_DIR=\n")
 	})
 
 	t.Run("global flag before forbidden bd subcommand returns 403", func(t *testing.T) {

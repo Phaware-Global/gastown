@@ -44,7 +44,7 @@ func trackConvoyFailures(bd *BdCli, workDir string, result *DetectZombiePolecats
 		// didn't complete it. Submitted/orphan cleanup states can still carry a
 		// hook_bead for traceability, but they must not increment mountain failure
 		// counts.
-		if zombie.HookBead == "" || !zombieImpliesActiveFailure(*zombie) {
+		if zombie.Held || zombie.HookBead == "" || !zombieImpliesActiveFailure(*zombie) {
 			continue
 		}
 
