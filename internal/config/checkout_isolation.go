@@ -39,17 +39,9 @@ func PRCheckoutRuntimeConfig(role, rigPath, agentOverride string) (*RuntimeConfi
 	if rigPath == "" {
 		return nil, fmt.Errorf("refusing to start in a PR checkout: no rig path to locate the %s settings", role)
 	}
-	townRoot := filepath.Dir(rigPath)
-	var rc *RuntimeConfig
-	if agentOverride == "" {
-		rc = ResolveRoleAgentConfig(role, townRoot, rigPath)
-	} else {
-		var err error
-		rc, _, err = ResolveAgentConfigWithOverride(townRoot, rigPath, agentOverride)
-		if err != nil {
-			return nil, err
-		}
-		rc = withRoleSettingsFlag(rc, role, rigPath)
+	rc, err := ResolveRoleAgentConfigWithOverride(role, filepath.Dir(rigPath), rigPath, agentOverride)
+	if err != nil {
+		return nil, err
 	}
 	if err := verifyCheckoutIsolation(rc, rc.Env, RoleSettingsFile(rc, role, rigPath)); err != nil {
 		return nil, err
