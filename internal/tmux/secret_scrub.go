@@ -62,22 +62,23 @@ func isEnvName(s string) bool {
 }
 
 // secretTownRoot returns the town whose config names the secrets: hint, else
-// what this process says, else the server, whose environment any pane can write.
-func (t *Tmux) secretTownRoot(hint string) string {
+// what this process says. The server's environment is never asked: any pane can
+// write it. Empty means unknown, and then nothing is granted.
+func secretTownRoot(hint string) string {
 	for _, root := range []string{hint, os.Getenv("GT_TOWN_ROOT"), os.Getenv("GT_ROOT")} {
 		if root != "" {
 			return root
 		}
 	}
-	root, _ := t.GetGlobalEnvironment("GT_TOWN_ROOT")
-	return root
+	return ""
 }
 
 // WithholdGlobalSecrets takes every secret out of the printed global environment
 // of the server, hiding those some role may hold and removing the rest. Each
 // existing session gets, in its own environment, those of the server's secrets
 // its role may hold, so that its next respawn still has them. townRoot may be
-// empty.
+// empty; if the town stays unknown, secrets are hidden and none is removed or
+// granted.
 // Without a running server there is nothing to do.
 //
 // Values are read one name at a time and never logged.
@@ -89,7 +90,7 @@ func (t *Tmux) WithholdGlobalSecrets(townRoot string) {
 	if err != nil {
 		return
 	}
-	townRoot = t.secretTownRoot(townRoot)
+	townRoot = secretTownRoot(townRoot)
 	configured := config.ConfiguredSecretEnvNames(townRoot)
 	visible := map[string]string{}
 	for _, line := range strings.Split(listing, "\n") {
@@ -110,7 +111,7 @@ func (t *Tmux) WithholdGlobalSecrets(townRoot string) {
 	// Hide before granting: grantSecrets reads the hidden variables.
 	holdable := config.AllSessionSecretNames(townRoot)
 	for name, value := range visible {
-		if slices.Contains(holdable, name) {
+		if townRoot == "" || slices.Contains(holdable, name) {
 			_, _ = t.run("set-environment", "-g", "-h", name, value)
 		} else {
 			_, _ = t.run("set-environment", "-g", "-u", name)
@@ -130,6 +131,9 @@ func (t *Tmux) WithholdGlobalSecrets(townRoot string) {
 // that it does not matter who starts the session, else, with fromCaller, this
 // process's own. fromCaller is only for a session this process is creating.
 func (t *Tmux) grantSecrets(session, gtRole, townRoot string, fromCaller bool) {
+	if townRoot == "" {
+		return
+	}
 	configured := config.ConfiguredSecretEnvNames(townRoot)
 	for _, name := range envNames(config.SessionSecretAllowlist(gtRole, townRoot)) {
 		// The allowlist can name variables that are not secrets by name.
@@ -160,7 +164,7 @@ func (t *Tmux) isolateSecrets(session, gtRole, townRoot string) {
 	if runtime.GOOS == "windows" {
 		return
 	}
-	townRoot = t.secretTownRoot(townRoot)
+	townRoot = secretTownRoot(townRoot)
 	if gtRole == "" {
 		gtRole, _ = sessionRole(session)
 	}
@@ -171,7 +175,7 @@ func (t *Tmux) isolateSecrets(session, gtRole, townRoot string) {
 // scrubForTarget prepares a respawn of the target pane, using the role of the
 // session that owns it. An unknown session is granted nothing.
 func (t *Tmux) scrubForTarget(target, command string) string {
-	townRoot := t.secretTownRoot("")
+	townRoot := secretTownRoot("")
 	var gtRole string
 	session, err := t.run("display-message", "-p", "-t", target, "#{session_name}")
 	if session = strings.TrimSpace(session); err == nil && session != "" && runtime.GOOS != "windows" {

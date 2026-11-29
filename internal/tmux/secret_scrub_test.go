@@ -365,3 +365,61 @@ func TestScrubbedStarterStillGivesSessionItsSecrets(t *testing.T) {
 		t.Errorf("polecat session secrets = %v, want %v", got, want)
 	}
 }
+
+// Any pane can write the server's global GT_TOWN_ROOT, so it never says which
+// allowlist applies. A starter that does not know its town grants nothing.
+func TestServerGlobalTownRootDoesNotChooseTheAllowlist(t *testing.T) {
+	tm := scrubTestServer(t)
+	t.Setenv("GT_TOWN_ROOT", "")
+	t.Setenv("GT_ROOT", "")
+
+	planted := t.TempDir()
+	settings := filepath.Join(planted, "settings", "config.json")
+	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"type":"town-settings","version":1,"role_secrets":{"witness":["UNRELATED_DEPLOY_PASSWORD"]}}`
+	if err := os.WriteFile(settings, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous, previousErr := tm.GetGlobalEnvironment("GT_TOWN_ROOT")
+	if err := tm.SetGlobalEnvironment("GT_TOWN_ROOT", planted); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if previousErr == nil {
+			_ = tm.SetGlobalEnvironment("GT_TOWN_ROOT", previous)
+		} else {
+			_, _ = tm.run("set-environment", "-g", "-u", "GT_TOWN_ROOT")
+		}
+	})
+	for _, name := range scrubFixtures {
+		_, _ = tm.run("set-environment", "-g", "-u", name)
+		t.Setenv(name, "fixture")
+	}
+
+	session := "gt-scrub-planted"
+	scrubRoles[session] = "rig/witness"
+	_ = tm.KillSession(session)
+	t.Cleanup(func() { _ = tm.KillSession(session) })
+	env := map[string]string{"GT_ROLE": "rig/witness"}
+	if err := tm.NewSessionWithCommandAndEnv(session, t.TempDir(), "sleep 30", env); err != nil {
+		t.Fatalf("NewSessionWithCommandAndEnv: %v", err)
+	}
+	if got := listedNames(t, tm, session, scrubFixtures); len(got) != 0 {
+		t.Errorf("session was granted %v", got)
+	}
+
+	// Secrets on the server are hidden, not removed: without the town's config
+	// there is no telling which some role may hold.
+	seedGlobal(t, tm, scrubFixtures...)
+	tm.WithholdGlobalSecrets("")
+	if got := listedNames(t, tm, "", scrubFixtures); len(got) != 0 {
+		t.Errorf("global environment still holds %v", got)
+	}
+	for _, name := range scrubFixtures {
+		if out, err := tm.run("show-environment", "-g", "-h", name); err != nil || !strings.HasPrefix(out, name+"=") {
+			t.Errorf("%s was removed from the server (err=%v)", name, err)
+		}
+	}
+}

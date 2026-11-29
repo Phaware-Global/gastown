@@ -389,7 +389,7 @@ func (t *Tmux) NewSessionWithCommand(name, workDir, command string) error {
 		if workDir != "" {
 			respawnArgs = append(respawnArgs, "-c", workDir)
 		}
-		respawnArgs = append(respawnArgs, scrubSecrets("", t.secretTownRoot(""), commandInWorkDir(workDir, command)))
+		respawnArgs = append(respawnArgs, scrubSecrets("", secretTownRoot(""), commandInWorkDir(workDir, command)))
 		if _, err := t.run(respawnArgs...); err != nil {
 			_ = t.KillSession(name)
 			return fmt.Errorf("failed to start command in session %q: %w", name, err)
@@ -444,7 +444,7 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	townRoot := t.secretTownRoot(env["GT_ROOT"])
+	townRoot := secretTownRoot(env["GT_ROOT"])
 	allowed := config.SessionSecretAllowlist(env["GT_ROLE"], townRoot)
 	configured := config.ConfiguredSecretEnvNames(townRoot)
 	for _, k := range keys {
