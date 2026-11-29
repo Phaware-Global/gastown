@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -21,24 +20,42 @@ var interpreterName = regexp.MustCompile(`^(python[0-9.]*|pypy3?|node|nodejs|den
 // it gives an interpreter a memory path.
 const interpreterMemoryCode = "(interpreter code naming a memory path)"
 
-// memoryLayout matches .claude/projects/…/memory in folded text, written as a
-// path or as the quoted parts code joins into one.
-var memoryLayout = regexp.MustCompile("(?s)\\.claude[\"'`),\\s/+]+projects\\b.*?[\"'`/]memory([^\\w.-]|$)")
+// memoryParts match, in folded text, the parts of a .claude/projects/…/memory
+// path. Code joins them in any order, so each is looked for on its own, but
+// "projects" and "memory" only as a whole path part or quoted string, which
+// leaves prose and names like memory-svc alone.
+var memoryParts = []*regexp.Regexp{
+	regexp.MustCompile(`(?m)(^|[^\w-])\.claude([^\w.-]|$)`),
+	regexp.MustCompile("(?m)(^|[\"'`/])projects([\"'`/]|$)"),
+	regexp.MustCompile("(?m)(^|[\"'`/])memory([\"'`/]|$)"),
+}
+
+// namesMemoryParts reports whether the folded text holds every part.
+func namesMemoryParts(text string) bool {
+	return !slices.ContainsFunc(memoryParts, func(part *regexp.Regexp) bool { return !part.MatchString(text) })
+}
 
 // interpreterWrite blocks an interpreter that is given a memory path, since
 // whether its code writes there cannot be determined. The path may be in the
 // directory, the words, the code on standard input or a variable. Where what it
 // is given is known only at run time, the command is left unclear.
 func (s *shellScope) interpreterWrite(words []string, stdin *string, piped bool) (string, bool) {
-	given := append([]string{s.cwd}, words...)
+	// Relative paths start in the directory, which counts from .claude down.
+	var under string
+	if i := claudeDir.FindStringIndex(s.cwd); i != nil {
+		under = s.cwd[i[0]:]
+	}
+	given := append([]string{under}, words...)
 	if stdin != nil {
 		given = append(given, *stdin)
 	}
 	runtime := slices.ContainsFunc(given[1:], func(w string) bool {
 		return strings.Contains(homeAsTilde(s.expand(w)), "$")
 	})
-	given = append(given, slices.Sorted(maps.Values(s.vars))...)
-	if memoryLayout.MatchString(cases.Fold().String(s.expand(strings.Join(given, "\n")))) {
+	for _, v := range s.vars {
+		given = append(given, v)
+	}
+	if namesMemoryParts(cases.Fold().String(s.expand(strings.Join(given, "\n")))) {
 		return interpreterMemoryCode, true
 	}
 	// An unknown directory, or paths and code arriving on a pipe or through
@@ -68,20 +85,64 @@ func homeAsTilde(p string) string {
 var (
 	// homeOrAbove matches a folded path to a home directory or above one.
 	homeOrAbove = regexp.MustCompile(`^(/|~[^/]*|/root|/var/root|/users(/[^/]+)?|/home(/[^/]+)?)$`)
-	// projectsDir matches Claude's projects directory and one project in it.
-	projectsDir = regexp.MustCompile(`(^|/)\.claude/projects(/[^/]+)?$`)
-	claudeDir   = regexp.MustCompile(`(^|/)\.claude(/|$)`)
+	// claudeDir matches a .claude directory in a path.
+	claudeDir = regexp.MustCompile(`(^|/)\.claude(/|$)`)
 )
 
-// holdsMemory reports whether the directory p has memory directories below it,
-// so that removing or moving it removes memory.
+// segmentMatches reports whether the path segment seg names name, literally or
+// as a glob. As in the shell, a glob matches a leading dot only if it has one.
+func segmentMatches(seg, name string) bool {
+	if seg == name {
+		return true
+	}
+	if !strings.ContainsAny(seg, "*?[") || strings.HasPrefix(name, ".") && !strings.HasPrefix(seg, ".") {
+		return false
+	}
+	ok, _ := path.Match(strings.ReplaceAll(seg, "[!", "[^"), name)
+	return ok
+}
+
+// holdsMemory reports whether p, which may hold globs, is or can expand to a
+// directory above a memory directory, so that removing or moving it removes
+// memory. A glob that can expand to a memory directory counts too.
 func holdsMemory(p string) bool {
 	p = cases.Fold().String(homeAsTilde(p))
-	if rest, ok := strings.CutSuffix(p, "/*"); ok && path.Base(rest) == ".claude" {
-		p = rest
+	segs := strings.Split(p, "/")
+	if len(segs) > 1 && segs[0] == "" { // a glob for the directory of homes
+		for _, homes := range []string{"users", "home"} {
+			if segmentMatches(segs[1], homes) {
+				segs[1] = homes
+				p = strings.Join(segs, "/")
+				break
+			}
+		}
 	}
-	return projectsDir.MatchString(p) || homeOrAbove.MatchString(p) ||
-		path.Base(p) == ".claude" && homeOrAbove.MatchString(path.Dir(p))
+	if homeOrAbove.MatchString(p) {
+		return true
+	}
+	for i, seg := range segs {
+		if !segmentMatches(seg, ".claude") {
+			continue
+		}
+		home := homeOrAbove.MatchString(strings.Join(segs[:i], "/"))
+		switch rest := segs[i+1:]; {
+		case len(rest) == 0:
+			if home {
+				return true
+			}
+		// A glob under a repository's .claude is not Claude's projects.
+		case !segmentMatches(rest[0], "projects") || rest[0] != "projects" && !home:
+		case len(rest) <= 2: // the projects directory, or one project
+			return true
+		case segmentMatches(rest[2], "memory"):
+			// A memory path spelled out is judged by the memory-path rules,
+			// which let a directory be renamed to a sibling.
+			if !isMemoryTarget(p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // noteTarget leaves the command unclear when where p points is not known until
