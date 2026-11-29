@@ -637,13 +637,19 @@ func (s *Service) detachStream(x *agentExec, st *execStream, msg string, err err
 		}
 	}
 	x.sess.summary.IdleSince = time.Now().UTC()
-	if timeout > 0 {
+	// An exec that is already being ended is left to its end routine, which
+	// terminates and reaps on its own schedule: a cancel here would kill a
+	// container agent's docker exec client and with it the agent's grace.
+	ending := x.ending
+	if timeout > 0 && !ending {
 		x.timer = time.AfterFunc(timeout, func() { s.detachTimeout(x) })
 	}
 	s.mu.Unlock()
 	x.ring.detachReader()
 
-	if timeout > 0 {
+	if ending {
+		s.log.Warn(msg+"; the agent is already being ended", "session", x.name, "err", err)
+	} else if timeout > 0 {
 		s.log.Warn(msg+"; the agent stays, detached", "session", x.name, "err", err, "detach_timeout", timeout)
 	} else {
 		s.log.Warn(msg+"; canceling the attached agent", "session", x.name, "err", err)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ import (
 //
 //   - fail: one pattern per line; an invocation whose argv contains one exits 1.
 //   - badnonce: the in-container kill prints the wrong nonce.
+//   - ignoreterm: the agent outlives kill -TERM -1 (it is still shutting down).
 //   - sentinel: a path; each `rm` appends to rm.seen whether it existed.
 //
 // `run` prints a fresh container ID (cid1, cid2, ...). The agent's `docker
@@ -55,7 +57,9 @@ fi
 case "$all" in
   *"command -v gt"*) echo "/opt/gt/gt"; echo "/opt/gt/bd"; exit 0 ;;
   *"kill -TERM -1"*|*"kill -KILL -1"*)
-    if [ -f "$d/agent.pid" ]; then kill -KILL "$(cat "$d/agent.pid")" 2>/dev/null; fi
+    keep=""
+    case "$all" in *"kill -TERM -1"*) if [ -f "$d/ignoreterm" ]; then keep=1; fi ;; esac
+    if [ -z "$keep" ] && [ -f "$d/agent.pid" ]; then kill -KILL "$(cat "$d/agent.pid")" 2>/dev/null; fi
     if [ -f "$d/badnonce" ]; then echo "not-the-nonce"; exit 0; fi
     echo "${all##*echo }"; exit 0 ;;
 esac
@@ -412,4 +416,43 @@ esac
 	// Still running: a command that timed out is an unknown outcome.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "running"), []byte("true\n"), 0644))
 	assert.Error(t, x.containerKill("KILL"))
+}
+
+// TestContainerExec_StreamFaultDuringEndKeepsTheGrace: once the end routine
+// has sent its TERM, a stream that then faults (the launcher went away, or
+// fell behind the output) must not cancel the exec. Cancelling kills the
+// docker exec client, the routine would read that as the agent's exit, and
+// kill -KILL -1 would land on an agent that is still shutting down.
+func TestContainerExec_StreamFaultDuringEndKeepsTheGrace(t *testing.T) {
+	dockerDir := fakeDockerOnPath(t)
+	addr, _, b, ep := provisionContainer(t, dockerDir)
+	require.NoError(t, os.WriteFile(filepath.Join(dockerDir, "ignoreterm"), nil, 0644))
+
+	conn, codec := attachStream(t, addr, reattachSession, []string{"agent"}, nil)
+	_, _, err := sockproto.ReadFrame(codec.Reader())
+	require.NoError(t, err)
+	logged := func(sub string) bool { return indexOf(fakeDockerLog(t, dockerDir), sub) >= 0 }
+
+	torn := make(chan error, 1)
+	go func() { torn <- b.Teardown(context.Background(), ep) }()
+	require.Eventually(t, func() bool { return logged("kill -TERM -1") }, 10*time.Second, 20*time.Millisecond)
+	termAt := time.Now()
+
+	require.NoError(t, conn.Close()) // the stream faults at the agent's next output
+	raw, err := os.ReadFile(filepath.Join(dockerDir, "agent.pid"))
+	require.NoError(t, err)
+	client, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, err)
+	time.Sleep(3 * time.Second)
+	assert.False(t, logged("kill -KILL -1"), "the kill step must wait out the grace")
+	assert.True(t, pidAlive(client), "the docker exec client must be left to the end routine")
+
+	select {
+	case err := <-torn:
+		require.NoError(t, err)
+	case <-time.After(execWaitDelay + 30*time.Second):
+		t.Fatal("teardown never finished")
+	}
+	assert.True(t, logged("kill -KILL -1"))
+	assert.GreaterOrEqual(t, time.Since(termAt), execWaitDelay-time.Second)
 }
