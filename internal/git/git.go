@@ -2523,6 +2523,41 @@ func (g *Git) GhPrHasReviewFromOnSHA(prNumber int, user, sha string) (bool, erro
 	return false, nil
 }
 
+// PRHead describes the source branch of a pull request as GitHub reports it.
+type PRHead struct {
+	Branch          string `json:"headRefName"`
+	SHA             string `json:"headRefOid"`
+	State           string `json:"state"` // OPEN, CLOSED or MERGED
+	CrossRepository bool   `json:"isCrossRepository"`
+}
+
+// PRHeadTimeout bounds GhPrHead: gt sling calls it while holding a lock.
+var PRHeadTimeout = 30 * time.Second
+
+// GhPrHead returns the source branch of a pull request.
+func (g *Git) GhPrHead(prNumber int) (PRHead, error) {
+	var head PRHead
+	ctx, cancel := context.WithTimeout(context.Background(), PRHeadTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprintf("%d", prNumber),
+		"--json", "headRefName,headRefOid,state,isCrossRepository")
+	cmd.Dir = g.workDir
+	cmd.WaitDelay = ghWaitDelay // a child of gh may keep the output open
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return head, fmt.Errorf("gh pr view failed: %s: %w", strings.TrimSpace(stderr.String()), err)
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &head); err != nil {
+		return head, fmt.Errorf("parsing PR #%d: %w", prNumber, err)
+	}
+	if head.Branch == "" || head.SHA == "" {
+		return head, fmt.Errorf("gh pr view returned no head for PR #%d", prNumber)
+	}
+	return head, nil
+}
+
 // GhPrHeadSHA returns the current head commit OID of the PR's source branch
 // as known to GitHub. Used by the await-review SHA-scoped gate to drive
 // HasReviewFromOnSHA without trusting potentially stale local refs or

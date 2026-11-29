@@ -1005,6 +1005,13 @@ func startPolecatsWithWork(townRoot, rigName string) ([]string, map[string]error
 			continue
 		}
 
+		if running, _ := polecatMgr.IsRunning(polecatName); !running {
+			if err := checkPolecatRestart(townRoot, rigName, polecatName); err != nil {
+				errors[polecatName] = err
+				continue
+			}
+		}
+
 		// This polecat has work - start it using SessionManager
 		if err := polecatMgr.Start(polecatName, polecat.SessionStartOptions{}); err != nil {
 			if err == polecat.ErrSessionRunning {

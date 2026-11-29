@@ -60,7 +60,8 @@ case "$*" in
   *-V*)            echo "tmux 3.3a"; exit 0;;
   *has-session*)   exit 0;;
   *show-environment*) exit 1;;
-  *session_activity*) echo "1";;
+  *session_activity*) echo "1";; # creation time: output does not move it
+  *window_activity*) echo "1";;
   *display-message*) echo "claude";;
   *list-panes*)    printf "claude\t\n"; exit 0;;
   *kill-session*)  exit 0;;
@@ -90,7 +91,8 @@ case "$*" in
   *-V*)            echo "tmux 3.3a"; exit 0;;
   *has-session*)   exit 0;;
   *show-environment*) exit 1;;
-  *session_activity*) echo "%s";;
+  *session_activity*) echo "1";; # creation time: output does not move it
+  *window_activity*) echo "%s";;
   *display-message*) echo "claude";;
   *list-panes*)    printf "claude\t\n"; exit 0;;
   *kill-session*)  exit 0;;
@@ -248,7 +250,8 @@ case "$*" in
   *-V*)            echo "tmux 3.3a"; exit 0;;
   *has-session*)   exit 0;;
   *show-environment*) exit 1;;
-  *session_activity*) echo "%s";;
+  *session_activity*) echo "1";; # creation time: output does not move it
+  *window_activity*) echo "%s";;
   *display-message*) echo "claude";;
   *list-panes*)    printf "claude\t\n"; exit 0;;
   *kill-session*)  exit 0;;

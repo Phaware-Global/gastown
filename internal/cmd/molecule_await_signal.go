@@ -145,13 +145,28 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("not in a Gas Town workspace: %w", err)
 	}
 
-	beadsDir := beads.ResolveBeadsDir(workDir)
+	// agentBead is cleared when no database can be chosen for it, so the wait
+	// goes on without bead state.
+	agentBead := awaitSignalAgentBead
+	localDir := beads.ResolveBeadsDir(workDir)
+	beadsDir, unresolved := localDir, false
+	if agentBead != "" {
+		dir, err := agentBeadsDir(agentBead, localDir)
+		if err != nil {
+			if !awaitSignalQuiet {
+				fmt.Printf("%s Could not read agent bead (starting at idle=0): %v\n",
+					style.Dim.Render("⚠"), err)
+			}
+			agentBead, unresolved = "", true
+		}
+		beadsDir = dir
+	}
 
 	// Read current idle cycles and backoff window from agent bead (if specified)
 	var idleCycles int
 	var backoffUntil time.Time // zero value means no active window
-	if awaitSignalAgentBead != "" {
-		labels, err := getAgentLabels(awaitSignalAgentBead, beadsDir)
+	if agentBead != "" {
+		labels, err := getAgentLabels(agentBead, beadsDir)
 		if err != nil {
 			// Agent bead might not exist yet - that's OK, start at 0
 			if !awaitSignalQuiet {
@@ -185,7 +200,7 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 	timeout := fullTimeout
 	resumed := false
 	now := time.Now()
-	if awaitSignalAgentBead != "" && !backoffUntil.IsZero() && backoffUntil.After(now) {
+	if agentBead != "" && !backoffUntil.IsZero() && backoffUntil.After(now) {
 		remaining := backoffUntil.Sub(now)
 		// Sanity: remaining should not exceed the calculated full timeout.
 		// If idle:N was reset externally, the stored window may be stale.
@@ -196,9 +211,9 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 	}
 
 	// Persist the backoff window end time so interrupted invocations can resume.
-	if awaitSignalAgentBead != "" && !resumed {
+	if agentBead != "" && !resumed {
 		windowEnd := now.Add(timeout)
-		if err := setAgentBackoffUntil(awaitSignalAgentBead, beadsDir, windowEnd); err != nil {
+		if err := setAgentBackoffUntil(agentBead, beadsDir, windowEnd); err != nil {
 			if !awaitSignalQuiet {
 				fmt.Printf("%s Failed to persist backoff window: %v\n",
 					style.Dim.Render("⚠"), err)
@@ -210,7 +225,7 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 		if resumed {
 			fmt.Printf("%s Resuming backoff (remaining: %v, idle: %d)...\n",
 				style.Dim.Render("⏳"), timeout.Round(time.Second), idleCycles)
-		} else if awaitSignalAgentBead != "" {
+		} else if agentBead != "" {
 			fmt.Printf("%s Awaiting signal (timeout: %v, idle: %d)...\n",
 				style.Dim.Render("⏳"), timeout, idleCycles)
 		} else {
@@ -232,10 +247,14 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 
 	result.Elapsed = time.Since(startTime)
 
+	if unresolved {
+		heartbeatIfResolvable(awaitSignalAgentBead, localDir, awaitSignalQuiet)
+	}
+
 	// On timeout, increment idle cycles and clear backoff window
-	if result.Reason == "timeout" && awaitSignalAgentBead != "" {
+	if result.Reason == "timeout" && agentBead != "" {
 		newIdleCycles := idleCycles + 1
-		if err := setAgentIdleCycles(awaitSignalAgentBead, beadsDir, newIdleCycles); err != nil {
+		if err := setAgentIdleCycles(agentBead, beadsDir, newIdleCycles); err != nil {
 			if !awaitSignalQuiet {
 				fmt.Printf("%s Failed to update agent bead idle count: %v\n",
 					style.Dim.Render("⚠"), err)
@@ -244,17 +263,17 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 			result.IdleCycles = newIdleCycles
 		}
 		// Update last_activity so watchers know agent is still alive
-		if err := updateAgentHeartbeat(awaitSignalAgentBead, beadsDir); err != nil {
+		if err := updateAgentHeartbeat(agentBead, beadsDir); err != nil {
 			if !awaitSignalQuiet {
 				fmt.Printf("%s Failed to update agent heartbeat: %v\n",
 					style.Dim.Render("⚠"), err)
 			}
 		}
 		// Clear the backoff window — timeout completed normally
-		_ = clearAgentBackoffUntil(awaitSignalAgentBead, beadsDir)
-	} else if result.Reason == "signal" && awaitSignalAgentBead != "" {
+		_ = clearAgentBackoffUntil(agentBead, beadsDir)
+	} else if result.Reason == "signal" && agentBead != "" {
 		// On signal, update last_activity to prove agent is alive
-		if err := updateAgentHeartbeat(awaitSignalAgentBead, beadsDir); err != nil {
+		if err := updateAgentHeartbeat(agentBead, beadsDir); err != nil {
 			if !awaitSignalQuiet {
 				fmt.Printf("%s Failed to update agent heartbeat: %v\n",
 					style.Dim.Render("⚠"), err)
@@ -263,7 +282,7 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 		// Report current idle cycles (caller should reset)
 		result.IdleCycles = idleCycles
 		// Clear the backoff window — woken by real activity
-		_ = clearAgentBackoffUntil(awaitSignalAgentBead, beadsDir)
+		_ = clearAgentBackoffUntil(agentBead, beadsDir)
 	}
 
 	// Set effort level based on idle cycles.
@@ -296,7 +315,7 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 				fmt.Printf("  %s\n", style.Dim.Render(sig))
 			}
 		case "timeout":
-			if awaitSignalAgentBead != "" {
+			if agentBead != "" {
 				fmt.Printf("%s Timeout after %v (idle cycle: %d)\n",
 					style.Dim.Render("⏱"), result.Elapsed.Round(time.Millisecond), result.IdleCycles)
 			} else {
