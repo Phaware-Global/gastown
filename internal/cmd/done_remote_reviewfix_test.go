@@ -84,24 +84,24 @@ func TestRemoteReviewFixPublish(t *testing.T) {
 	}
 
 	tests := []struct {
-		name         string
-		beside       bool
-		pr           func(pr *git.PRHead, tip string)
-		lookupErr    error
-		reviewBranch string
-		wantPlanErr  string
-		wantPushErr  string
-		published    bool
+		name        string
+		beside      bool
+		dispatched  string // branch in the dispatch record; prBranch when empty
+		pr          func(pr *git.PRHead, tip string)
+		lookupErr   error
+		wantPlanErr string
+		wantPushErr string
+		published   bool
 	}{
-		{name: "fast-forwards the PR branch", reviewBranch: prBranch, published: true},
-		{name: "no review branch named", published: true},
+		{name: "fast-forwards the PR branch", published: true},
 		{name: "work that does not descend from the PR head", beside: true, wantPushErr: "fast-forward"},
-		{name: "PR head already holds the work", pr: func(pr *git.PRHead, tip string) { pr.SHA, pr.State = tip, "MERGED" }},
+		{name: "PR head already holds the work", pr: func(pr *git.PRHead, tip string) { pr.SHA = tip }},
+		{name: "merged PR that holds the work", pr: func(pr *git.PRHead, tip string) { pr.SHA, pr.State = tip, "MERGED" }, wantPlanErr: "not open"},
 		{name: "closed PR", pr: func(pr *git.PRHead, _ string) { pr.State = "CLOSED" }, wantPlanErr: "not open"},
 		{name: "PR from a fork", pr: func(pr *git.PRHead, _ string) { pr.CrossRepository = true }, wantPlanErr: "another repository"},
-		{name: "PR head is the default branch", pr: func(pr *git.PRHead, _ string) { pr.Branch = "main" }, wantPlanErr: "protected"},
-		{name: "PR head is a protected branch", pr: func(pr *git.PRHead, _ string) { pr.Branch = "master" }, wantPlanErr: "protected"},
-		{name: "bead names another branch", reviewBranch: "polecat/bar/other", wantPlanErr: "review_branch"},
+		{name: "PR head is the default branch", dispatched: "main", pr: func(pr *git.PRHead, _ string) { pr.Branch = "main" }, wantPlanErr: "protected"},
+		{name: "PR head is a protected branch", dispatched: "master", pr: func(pr *git.PRHead, _ string) { pr.Branch = "master" }, wantPlanErr: "protected"},
+		{name: "PR is not on the dispatched branch", pr: func(pr *git.PRHead, _ string) { pr.Branch = "polecat/bar/other" }, wantPlanErr: "dispatched"},
 		{name: "PR cannot be read", lookupErr: errors.New("gh unavailable"), wantPlanErr: "gh unavailable"},
 	}
 	for _, tt := range tests {
@@ -119,7 +119,11 @@ func TestRemoteReviewFixPublish(t *testing.T) {
 				return pr, tt.lookupErr
 			}
 
-			plan, err := planReviewFixPublish(g, remoteWork(t, true), 7, tt.reviewBranch, "main", lookup)
+			rec := reviewDispatch{Bead: "gt-fix", PR: 7, Branch: prBranch}
+			if tt.dispatched != "" {
+				rec.Branch = tt.dispatched
+			}
+			plan, err := planReviewFixPublish(g, remoteWork(t, true), rec, "main", lookup)
 			if tt.wantPlanErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantPlanErr) {
 					t.Fatalf("plan err = %v, want one containing %q", err, tt.wantPlanErr)
@@ -157,7 +161,7 @@ func TestRemoteReviewFixPublish(t *testing.T) {
 	t.Run("refuses a PR branch that moved after it was read", func(t *testing.T) {
 		host, _, prHead, _ := setup(t, true)
 		g := git.NewGit(host)
-		plan, err := planReviewFixPublish(g, remoteWork(t, true), 7, "", "main", func(int) (git.PRHead, error) {
+		plan, err := planReviewFixPublish(g, remoteWork(t, true), reviewDispatch{Bead: "gt-fix", PR: 7, Branch: prBranch}, "main", func(int) (git.PRHead, error) {
 			return git.PRHead{Branch: prBranch, SHA: prHead, State: "OPEN"}, nil
 		})
 		if err != nil {

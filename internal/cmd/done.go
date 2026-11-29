@@ -441,11 +441,11 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 	work := resolveDoneWork(filepath.Join(townRoot, rigName), branch, isPolecatWork)
 
 	// A remote polecat's host worktree can be detached, and its HEAD then says
-	// nothing about the work: take the branch from the work refs and the bead.
+	// nothing about the work: take the branch from the work refs and the dispatch.
 	// Only a COMPLETED exit needs it, so a failure is reported there.
 	var detachedErr error
 	if work.remote && (branch == "HEAD" || branch == "") {
-		resolved, err := detachedRemoteBranch(g, cwd, rigName, os.Getenv("GT_POLECAT"))
+		resolved, err := detachedRemoteBranch(g, townRoot, cwd, rigName, os.Getenv("GT_POLECAT"))
 		if err != nil {
 			detachedErr = err
 		} else {
@@ -1204,7 +1204,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		var reviewFix *reviewFixPublish
 		var guardRef string
 		if work.remote && issueID != "" {
-			plan, err := remoteReviewFixPlan(g, work, cwd, rigName, os.Getenv("GT_POLECAT"), issueID, defaultBranch)
+			plan, err := remoteReviewFixPlan(g, work, townRoot, cwd, rigName, os.Getenv("GT_POLECAT"), issueID, defaultBranch)
 			if err != nil {
 				pushFailed = true
 				errMsg := fmt.Sprintf("cannot publish the review fix: %v", err)

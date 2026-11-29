@@ -19,48 +19,59 @@ type reviewFixPublish struct {
 	tip    string // the work commit to publish
 }
 
-// planReviewFixPublish decides where the work for PR prNumber goes. The branch
-// is the one GitHub reports for the PR: the bead names the PR, and a
-// review_branch it records can only cause a refusal, never pick the target.
-func planReviewFixPublish(g *git.Git, w doneWork, prNumber int, reviewBranch, defaultBranch string, lookup func(int) (git.PRHead, error)) (reviewFixPublish, error) {
+// planReviewFixPublish decides whether the work may go to the branch gt sling
+// dispatched. GitHub must report the PR open with that branch as its head.
+func planReviewFixPublish(g *git.Git, w doneWork, rec reviewDispatch, defaultBranch string, lookup func(int) (git.PRHead, error)) (reviewFixPublish, error) {
 	var plan reviewFixPublish
 	tip, err := g.Rev(w.rev)
 	if err != nil {
 		return plan, fmt.Errorf("resolving %s: %w", w.rev, err)
 	}
-	pr, err := lookup(prNumber)
+	pr, err := lookup(rec.PR)
 	if err != nil {
-		return plan, fmt.Errorf("reading PR #%d: %w", prNumber, err)
+		return plan, fmt.Errorf("reading PR #%d: %w", rec.PR, err)
 	}
 	switch {
+	case pr.State != "OPEN":
+		return plan, fmt.Errorf("PR #%d is %s, not open", rec.PR, pr.State)
 	case pr.CrossRepository:
-		return plan, fmt.Errorf("PR #%d's branch is in another repository", prNumber)
+		return plan, fmt.Errorf("PR #%d's branch is in another repository", rec.PR)
+	case pr.Branch != rec.Branch:
+		return plan, fmt.Errorf("PR #%d's branch is %s, but %s was dispatched", rec.PR, pr.Branch, rec.Branch)
 	case pr.Branch == defaultBranch || git.IsProtectedBranch(pr.Branch):
-		return plan, fmt.Errorf("PR #%d's branch %s is protected", prNumber, pr.Branch)
-	case reviewBranch != "" && reviewBranch != pr.Branch:
-		return plan, fmt.Errorf("PR #%d's branch is %s, but the bead's review_branch is %s", prNumber, pr.Branch, reviewBranch)
-	case pr.SHA != tip && pr.State != "OPEN":
-		return plan, fmt.Errorf("PR #%d is %s, not open", prNumber, pr.State)
+		return plan, fmt.Errorf("PR #%d's branch %s is protected", rec.PR, pr.Branch)
 	}
 	return reviewFixPublish{branch: pr.Branch, head: pr.SHA, tip: tip}, nil
 }
 
 // remoteReviewFixPlan returns where to publish the work when issueID is a
-// review-fix dispatch, and nil when it is not. The dispatch must be assigned to
-// the polecat completing it, so that --issue cannot borrow another's PR.
-func remoteReviewFixPlan(g *git.Git, w doneWork, cwd, rigName, polecat, issueID, defaultBranch string) (*reviewFixPublish, error) {
+// review-fix dispatch, and nil when it is not. The push target comes from the
+// record gt sling wrote for this polecat. The bead, which the agent can edit,
+// never picks it: a bead that disagrees with the record is refused.
+func remoteReviewFixPlan(g *git.Git, w doneWork, townRoot, cwd, rigName, polecat, issueID, defaultBranch string) (*reviewFixPublish, error) {
 	issue, err := beads.NewWithBeadsDir(cwd, beads.ResolveBeadsDir(cwd)).Show(issueID)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", issueID, err)
 	}
+	rec, err := readReviewDispatch(townRoot, rigName, polecat)
+	if err != nil {
+		return nil, err
+	}
 	fields := beads.ParseAttachmentFields(issue)
-	if !isReviewFixDispatch(fields) {
-		return nil, nil
+	claimed := isReviewFixDispatch(fields)
+	switch {
+	case rec == nil || rec.Bead != issueID:
+		if !claimed {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s names PR #%d, but gt sling recorded no review-fix dispatch of it to %s; dispatch it with gt sling --review-pr and --review-branch", issueID, fields.ReviewPR, polecat)
+	case !claimed || fields.ReviewPR != rec.PR:
+		return nil, fmt.Errorf("%s no longer names PR #%d from its dispatch record", issueID, rec.PR)
 	}
 	if assignee, err := polecatNameFromAssignee(rigName, issue.Assignee); err != nil || assignee != polecat {
 		return nil, fmt.Errorf("%s is assigned to %q, not to polecat %s", issueID, issue.Assignee, polecat)
 	}
-	plan, err := planReviewFixPublish(g, w, fields.ReviewPR, fields.ReviewBranch, defaultBranch, g.GhPrHead)
+	plan, err := planReviewFixPublish(g, w, *rec, defaultBranch, g.GhPrHead)
 	if err != nil {
 		return nil, err
 	}
@@ -121,8 +132,8 @@ func selectRemoteWorkBranch(workBranches []string, polecat, issueID, reviewBranc
 }
 
 // detachedRemoteBranch names the branch of a remote polecat whose host worktree
-// has none checked out, from its work refs and its bead.
-func detachedRemoteBranch(g *git.Git, cwd, rigName, polecat string) (string, error) {
+// has none checked out, from its work refs and its dispatch.
+func detachedRemoteBranch(g *git.Git, townRoot, cwd, rigName, polecat string) (string, error) {
 	workBranches, err := g.RemoteWorkBranches()
 	if err != nil {
 		return "", fmt.Errorf("listing work refs: %w", err)
@@ -131,17 +142,12 @@ func detachedRemoteBranch(g *git.Git, cwd, rigName, polecat string) (string, err
 	if issueID == "" {
 		issueID, _ = selectAssignedIssue("", findAssignedBeadsForAgent(cwd, rigName+"/polecats/"+polecat))
 	}
-	var fields *beads.AttachmentFields
-	if issueID != "" {
-		issue, err := beads.New(cwd).Show(issueID)
-		if err != nil {
-			return "", fmt.Errorf("reading %s: %w", issueID, err)
-		}
-		fields = beads.ParseAttachmentFields(issue)
+	rec, err := readReviewDispatch(townRoot, rigName, polecat)
+	if err != nil {
+		return "", err
 	}
-	reviewBranch := ""
-	if fields != nil {
-		reviewBranch = fields.ReviewBranch
+	if rec == nil || rec.Bead != issueID {
+		return selectRemoteWorkBranch(workBranches, polecat, issueID, "", false)
 	}
-	return selectRemoteWorkBranch(workBranches, polecat, issueID, reviewBranch, isReviewFixDispatch(fields))
+	return selectRemoteWorkBranch(workBranches, polecat, issueID, rec.Branch, true)
 }

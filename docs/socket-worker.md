@@ -328,17 +328,19 @@ checking it out:
   every commit the ref points at. The branch on origin is then the record of
   the work. If anything fails, or the worker pushed more in the meantime, the
   work ref is kept.
-- For a review fix (the bead has `review_pr`), the work is published to the
-  PR's head branch, whether or not that is the polecat's own, because the
-  worker cannot push to it. The bead must be assigned to the polecat, and the
-  branch is the one GitHub reports for the PR.
-  Only a fast-forward is made, and it is refused for a closed PR, a PR from a
-  fork, a protected or default branch, or a `review_branch` on the bead that
-  names a different branch. A refused fix stays in the work ref: rebase it onto
-  the PR branch on the worker and run `gt done` again.
+- A review fix is published to the PR's head branch, whether or not that is the
+  polecat's own, because the worker cannot push to it. The PR and branch come
+  from a record `gt sling --review-pr --review-branch` writes on the host
+  (`<rig>/.runtime/review-dispatch/`), not from the bead, which the agent can
+  edit. It is refused when there is no record for the bead, the bead's
+  `review_pr` disagrees with it, the bead is not assigned to the polecat, or
+  GitHub does not report that PR open with that head branch. Only a
+  fast-forward is made, never to a fork, a protected or the default branch. A
+  refused fix stays in the work ref: rebase it onto the PR branch on the worker
+  and run `gt done` again.
 - If the host worktree is detached, the branch comes from the polecat's own
-  work refs: the one named for the bead, else the bead's `review_branch`, else,
-  for a review fix, the only one. An ambiguous choice is refused.
+  work refs: the one named for the bead, else the dispatched review branch,
+  else, for a review fix, the only one. An ambiguous choice is refused.
 
 A polecat that keeps working on the same branch afterwards, for a review fix,
 must start from a newly provisioned session: that session takes the branch's

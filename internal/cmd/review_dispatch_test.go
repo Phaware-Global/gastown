@@ -1,0 +1,151 @@
+package cmd
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestReviewDispatchRecord(t *testing.T) {
+	const target = "gastown/polecats/toast"
+	want := reviewDispatch{Bead: "gt-fix", PR: 7, Branch: "polecat/nux/gt-1@abc"}
+	read := func(t *testing.T, town string) *reviewDispatch {
+		t.Helper()
+		got, err := readReviewDispatch(town, "gastown", "toast")
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		return got
+	}
+	record := func(t *testing.T, town, agent string, pr int, branch string) {
+		t.Helper()
+		if err := recordReviewDispatch(town, agent, "gt-fix", pr, branch); err != nil {
+			t.Fatalf("record: %v", err)
+		}
+	}
+	t.Setenv("GT_PROXY_IDENTITY", "")
+
+	tests := []struct {
+		name   string
+		agent  string
+		pr     int
+		branch string
+		want   bool
+	}{
+		{name: "a review-fix dispatch is recorded", agent: target, pr: 7, branch: want.Branch, want: true},
+		{name: "a dispatch with no PR is not", agent: target, branch: want.Branch},
+		{name: "a dispatch with no branch is not", agent: target, pr: 7},
+		{name: "a crew target is not", agent: "gastown/crew/toast", pr: 7, branch: want.Branch},
+		{name: "the mayor is not", agent: "mayor/", pr: 7, branch: want.Branch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			town := t.TempDir()
+			record(t, town, tt.agent, tt.pr, tt.branch)
+			got := read(t, town)
+			if !tt.want {
+				if got != nil {
+					t.Fatalf("recorded %+v", *got)
+				}
+				return
+			}
+			if got == nil || *got != want {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+
+	t.Run("a later ordinary dispatch drops the record", func(t *testing.T) {
+		town := t.TempDir()
+		record(t, town, target, 7, want.Branch)
+		record(t, town, target, 0, "")
+		if got := read(t, town); got != nil {
+			t.Fatalf("still recorded: %+v", *got)
+		}
+	})
+
+	t.Run("a proxied caller cannot write one", func(t *testing.T) {
+		town := t.TempDir()
+		t.Setenv("GT_PROXY_IDENTITY", "gastown/toast")
+		if err := recordReviewDispatch(town, target, "gt-fix", 7, want.Branch); err == nil {
+			t.Fatal("a proxied caller recorded a dispatch")
+		}
+		if got := read(t, town); got != nil {
+			t.Fatalf("recorded %+v", *got)
+		}
+	})
+
+	// A proxied agent can make bd export issues to a path it chooses.
+	t.Run("a file that is not a record is refused", func(t *testing.T) {
+		town := t.TempDir()
+		record(t, town, target, 7, want.Branch)
+		path := filepath.Join(town, "gastown", ".runtime", "review-dispatch", "toast.json")
+		line := `{"id":"gt-x","review_bead":"gt-fix","review_pr":9,"review_branch":"other"}`
+		if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := readReviewDispatch(town, "gastown", "toast"); err == nil {
+			t.Fatalf("read %+v from an export line", got)
+		}
+	})
+}
+
+// gt sling writes the record gt done later publishes by.
+func TestSlingRecordsReviewDispatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script bd stub")
+	}
+	// A town with the gastown rig, and a bd that reports an open bead.
+	town := setupHookedBeadTown(t)
+	writeBDStub(t, filepath.Join(town, "bin"), `#!/bin/sh
+case " $* " in
+  *" show "*) echo '[{"title":"Test issue","status":"open","assignee":"","description":""}]' ;;
+esac
+`, "")
+	for key, value := range map[string]string{
+		"GT_CREW": "", "GT_POLECAT": "", "TMUX_PANE": "", "GT_PROXY_IDENTITY": "",
+		"GT_TEST_SKIP_HOOK_VERIFY":      "1",
+		"GT_TEST_ATTACHED_MOLECULE_LOG": filepath.Join(town, "mol.log"),
+	} {
+		t.Setenv(key, value)
+	}
+
+	prevResolve := resolveTargetAgentFn
+	prevDryRun, prevNoConvoy, prevNoMerge, prevBoot := slingDryRun, slingNoConvoy, slingNoMerge, slingNoBoot
+	prevPR, prevBranch, prevRaw := slingPR, slingBranchOverride, slingHookRawBead
+	t.Cleanup(func() {
+		resolveTargetAgentFn = prevResolve
+		slingDryRun, slingNoConvoy, slingNoMerge, slingNoBoot = prevDryRun, prevNoConvoy, prevNoMerge, prevBoot
+		slingPR, slingBranchOverride, slingHookRawBead = prevPR, prevBranch, prevRaw
+	})
+	resolveTargetAgentFn = func(string) (string, string, string, error) {
+		return "gastown/polecats/toast", "", town, nil
+	}
+	slingDryRun, slingNoConvoy, slingNoMerge, slingNoBoot = false, true, true, true
+	slingPR, slingBranchOverride, slingHookRawBead = 7, "polecat/nux/gt-1@abc", true
+
+	if err := runSling(nil, []string{"gt-test123", "gastown/polecats/toast"}); err != nil {
+		t.Fatalf("runSling: %v", err)
+	}
+	got, err := readReviewDispatch(town, "gastown", "toast")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	want := reviewDispatch{Bead: "gt-test123", PR: 7, Branch: "polecat/nux/gt-1@abc"}
+	if got == nil || *got != want {
+		t.Fatalf("recorded %+v, want %+v", got, want)
+	}
+}
+
+// The record is only as good as a proxied agent's inability to run gt sling.
+// The proxy runs its commands with GT_ROLE=polecat (internal/proxy).
+func TestProxiedPolecatCannotSling(t *testing.T) {
+	t.Setenv(EnvGTRole, "polecat")
+	t.Setenv("GT_POLECAT", "toast")
+	err := runSling(nil, []string{"gt-test123", "gastown/polecats/toast"})
+	if err == nil || !strings.Contains(err.Error(), "polecats cannot sling") {
+		t.Fatalf("runSling = %v, want the polecat refusal", err)
+	}
+}
