@@ -2144,8 +2144,10 @@ func (d *Daemon) ensureRefineryRunning(rigName string) {
 		// refinery is correctly idle. Two mechanical signals catch a real wedge
 		// without flapping idle sessions:
 		//   1. A fresh, unconsumed wake event past the hung threshold — the
-		//      refinery was told to act NOW but has gone silent. A healthy refinery
-		//      consumes its events, so none pend; only a wedged one lets them pile.
+		//      refinery was told to act NOW but has gone silent with nothing running.
+		//      Events pend while it works, since it consumes them between cycles, and
+		//      a long test run in the background prints nothing, so a running shell
+		//      command holds this signal off.
 		//   2. Silence past a much longer wedge backstop WITH work queued — catches
 		//      a refinery that consumed its event and then froze mid-merge (which
 		//      emits no new event, so signal 1 misses it; gt-cza's 39h stall). An
@@ -2154,14 +2156,20 @@ func (d *Daemon) ensureRefineryRunning(rigName string) {
 		if mgr.IsHealthy(hung) == tmux.AgentHung {
 			wedgeBackstop := time.Duration(refineryWedgeBackstopMultiplier) * hung
 			var reapReason string
+			pending := d.hasPendingEvents("refinery", rigName)
+			busy := pending && d.tmux.HasRunningShellCommand(mgr.SessionName())
 			switch {
-			case d.hasPendingEvents("refinery", rigName):
+			case pending && !busy:
 				reapReason = fmt.Sprintf("pending events, no activity for >%v", hung)
 			case mgr.IsHealthy(wedgeBackstop) == tmux.AgentHung && d.refineryHasWork(mgr, rigName):
 				reapReason = fmt.Sprintf("work queued, no activity for >%v (wedge backstop)", wedgeBackstop)
 			}
 			if reapReason == "" {
-				d.logger.Printf("Refinery for %s is idle (no pending events, within wedge backstop); leaving silent session running (not reaping)", rigName)
+				why := "idle (no pending events"
+				if busy {
+					why = "running a command (events pending"
+				}
+				d.logger.Printf("Refinery for %s is %s, within wedge backstop); leaving silent session running (not reaping)", rigName, why)
 				return
 			}
 			d.logger.Printf("Refinery for %s is stuck (%s), reaping for respawn", rigName, reapReason)

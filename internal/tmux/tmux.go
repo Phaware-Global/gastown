@@ -2683,19 +2683,48 @@ func (t *Tmux) GetPanePID(target string) (string, error) {
 	return result, nil
 }
 
-// GetSessionActivity returns the last activity time for a session.
-// This is updated whenever there's any activity in the session (input/output).
+// GetSessionActivity returns when any window of the session last had output.
+// It does not use #{session_activity}, which follows client input only and so
+// stays at the creation time of a detached session.
 func (t *Tmux) GetSessionActivity(session string) (time.Time, error) {
-	out, err := t.run("display-message", "-t", session, "-p", "#{session_activity}")
+	out, err := t.run("list-windows", "-t", session, "-F", "#{window_activity}")
 	if err != nil {
 		return time.Time{}, err
 	}
 
-	timestamp, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("parsing session activity: %w", err)
+	var latest int64
+	for _, field := range strings.Fields(out) {
+		timestamp, err := strconv.ParseInt(field, 10, 64)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("parsing session activity: %w", err)
+		}
+		latest = max(latest, timestamp)
 	}
-	return time.Unix(timestamp, 0), nil
+	if latest == 0 {
+		return time.Time{}, fmt.Errorf("no activity time for session %s", session)
+	}
+	return time.Unix(latest, 0), nil
+}
+
+// shellSnapshotPath is in the command line of every shell Claude Code starts to
+// run a command: it sources a snapshot file from its config directory.
+const shellSnapshotPath = "/shell-snapshots/snapshot-"
+
+// HasRunningShellCommand reports whether Claude Code in session is running a
+// shell command, in the foreground or background. It is false if the process
+// tree cannot be read.
+func (t *Tmux) HasRunningShellCommand(session string) bool {
+	pid, err := t.GetPanePID(session)
+	if err != nil {
+		return false
+	}
+	pids := getAllDescendants(pid)
+	if len(pids) == 0 {
+		return false
+	}
+	// -ww: do not truncate the command line.
+	out, err := exec.Command("ps", "-ww", "-o", "command=", "-p", strings.Join(pids, ",")).Output()
+	return err == nil && strings.Contains(string(out), shellSnapshotPath)
 }
 
 // ZombieStatus describes the liveness state of a tmux agent session.

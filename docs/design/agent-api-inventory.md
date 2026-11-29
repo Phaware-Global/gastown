@@ -456,8 +456,8 @@ returns allow/deny with reason
 
 **Fragility**:
 - HungSessionThreshold = 30 minutes (hardcoded default)
-- Activity timestamp from tmux `#{session_activity}` — measures any terminal
-  activity, not meaningful agent work
+- Activity timestamp from tmux `#{window_activity}` — measures any terminal
+  output, not meaningful agent work
 - A sleeping agent with no output looks hung even if healthy
 
 **API mapping**: `GET /health` — agent reports status, context_usage, last_activity
