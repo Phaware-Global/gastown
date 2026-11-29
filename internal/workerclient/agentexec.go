@@ -500,22 +500,24 @@ func (x *agentExec) endContainer() error {
 	if !x.current() {
 		return errExecNotCurrent
 	}
-	// The docker exec client is how the agent's exit is observed. One that was
-	// killed (a dropped stream with detach timeout 0 cancels ctx) says nothing
-	// about the agent, which outlives its client: it still gets the TERM step
-	// and the whole grace.
-	clientGone := isClosed(x.leaderExited)
-	if !clientGone || x.ctx.Err() != nil {
+	// The docker exec client is how the agent's exit is observed, and only a
+	// client that returned BY ITSELF reports it. One that was killed — a
+	// faulting stream with detach timeout 0 cancels ctx, before this routine
+	// or in the instant it starts — says nothing about the agent, which
+	// outlives its client. So the grace does not depend on who killed the
+	// client or when: unless the client is seen to exit with ctx intact, the
+	// agent gets the TERM step and all of execWaitDelay.
+	if !isClosed(x.leaderExited) || x.ctx.Err() != nil {
 		if err := x.containerKill("TERM"); err != nil {
 			return err
 		}
-		var exited <-chan struct{}
-		if !clientGone {
-			exited = x.leaderExited
-		}
+		grace := time.After(execWaitDelay)
 		select {
-		case <-exited:
-		case <-time.After(execWaitDelay):
+		case <-x.leaderExited:
+			if x.ctx.Err() != nil {
+				<-grace
+			}
+		case <-grace:
 		}
 	}
 	if !x.current() {

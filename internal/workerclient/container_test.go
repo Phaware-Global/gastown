@@ -456,3 +456,34 @@ func TestContainerExec_StreamFaultDuringEndKeepsTheGrace(t *testing.T) {
 	assert.True(t, logged("kill -KILL -1"))
 	assert.GreaterOrEqual(t, time.Since(termAt), execWaitDelay-time.Second)
 }
+
+// TestContainerExec_CancelledClientIsNotTheAgentsExit: the grace does not
+// depend on who killed the docker exec client, or when. A stream fault can
+// cancel the exec in the instant before its end routine starts — the launcher
+// is killed and the session torn down together — and the client then dies
+// DURING the grace. Only a client that returned by itself reports the agent's
+// exit; a cancelled one must not end the wait.
+func TestContainerExec_CancelledClientIsNotTheAgentsExit(t *testing.T) {
+	dockerDir := fakeDockerOnPath(t)
+	addr, svc, _, _ := provisionContainer(t, dockerDir)
+	require.NoError(t, os.WriteFile(filepath.Join(dockerDir, "ignoreterm"), nil, 0644))
+
+	_, codec := attachStream(t, addr, reattachSession, []string{"agent"}, nil)
+	_, _, err := sockproto.ReadFrame(codec.Reader())
+	require.NoError(t, err)
+	x := sessionExec(svc)
+	require.NotNil(t, x)
+
+	// What a faulting stream does with detach timeout 0, then the end routine
+	// at once: the client is cancelled but has not been seen to exit yet.
+	x.cancel()
+	started := time.Now()
+	require.NoError(t, x.end())
+	assert.GreaterOrEqual(t, time.Since(started), execWaitDelay,
+		"the in-container agent must get its whole grace before kill -KILL -1")
+
+	calls := fakeDockerLog(t, dockerDir)
+	term := indexOf(calls, "kill -TERM -1")
+	require.GreaterOrEqual(t, term, 0, "%v", calls)
+	assert.Greater(t, indexOf(calls, "kill -KILL -1"), term, "%v", calls)
+}
