@@ -104,7 +104,10 @@ func runAgentState(cmd *cobra.Command, args []string) error {
 	if beadsDir == "" {
 		return fmt.Errorf("not in a beads workspace")
 	}
-	beadsDir = agentBeadsDir(agentBead, beadsDir)
+	beadsDir, err = agentBeadsDir(agentBead, beadsDir)
+	if err != nil {
+		return err
+	}
 
 	// Determine operation mode
 	hasSet := len(agentStateSet) > 0
@@ -301,9 +304,6 @@ func getAllAgentLabels(agentBead, beadsDir string) ([]string, error) {
 
 	if err := beads.TrimWaitDelay(cmd.Run()); err != nil {
 		errMsg := beads.RedirectDoltStartHint(strings.TrimSpace(stderr.String()))
-		if bdReportsNoIssue(errMsg) || bdReportsNoIssue(stdout.String()) {
-			return nil, fmt.Errorf("%w: %s", errAgentBeadNotFound, agentBead)
-		}
 		if errMsg != "" {
 			return nil, fmt.Errorf("%s", errMsg)
 		}
@@ -336,7 +336,7 @@ func parseAgentBeadLabels(stdout, stderr []byte, agentBead string) ([]string, er
 	}
 
 	if len(issues) == 0 {
-		return nil, fmt.Errorf("%w: %s", errAgentBeadNotFound, agentBead)
+		return nil, fmt.Errorf("agent bead not found: %s", agentBead)
 	}
 
 	return issues[0].Labels, nil

@@ -172,12 +172,18 @@ func runMoleculeAwaitEvent(cmd *cobra.Command, args []string) error {
 	// Read current idle cycles and backoff window from agent bead
 	var idleCycles int
 	var backoffUntil time.Time
-	var beadsDir string
+	var beadsDir, unresolvedFrom string
 	if awaitEventAgentBead != "" {
 		workDir, wdErr := findLocalBeadsDir()
 		if wdErr == nil {
-			beadsDir = agentBeadsDir(awaitEventAgentBead, beads.ResolveBeadsDir(workDir))
-			labels, labErr := getAgentLabels(awaitEventAgentBead, beadsDir)
+			localDir := beads.ResolveBeadsDir(workDir)
+			var labels map[string]string
+			var labErr error
+			if beadsDir, labErr = agentBeadsDir(awaitEventAgentBead, localDir); labErr == nil {
+				labels, labErr = getAgentLabels(awaitEventAgentBead, beadsDir)
+			} else {
+				unresolvedFrom = localDir
+			}
 			if labErr != nil {
 				if !awaitEventQuiet {
 					fmt.Printf("%s Could not read agent bead (starting at idle=0): %v\n",
@@ -248,6 +254,10 @@ func runMoleculeAwaitEvent(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("event watch failed: %w", err)
 	}
 	result.Elapsed = time.Since(startTime)
+
+	if unresolvedFrom != "" {
+		heartbeatIfResolvable(awaitEventAgentBead, unresolvedFrom, awaitEventQuiet)
+	}
 
 	// Update agent bead idle cycles and heartbeat
 	if awaitEventAgentBead != "" && beadsDir != "" {
