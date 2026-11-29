@@ -3701,7 +3701,12 @@ func (d *Daemon) reapIdlePolecat(rigName, polecatName string, timeout, maxRuntim
 		// No hooked work + stale heartbeat — but check if the agent process
 		// is still actively running before reaping. A failed gt sling rollback
 		// can clear the hook while the agent is still working (GH#3342).
-		if d.tmux.IsAgentAlive(sessionName) {
+		//
+		// A live process sitting at its idle prompt is not working. That is
+		// every polecat kept alive after gt done: its process never exits, and
+		// for a remote backend the pane process is the launcher, which lives as
+		// long as the worker session does.
+		if d.tmux.IsAgentAlive(sessionName) && !d.tmux.IsIdle(sessionName) {
 			return
 		}
 		d.killIdlePolecat(rigName, polecatName, sessionName, staleDuration, timeout, "working-no-hook")

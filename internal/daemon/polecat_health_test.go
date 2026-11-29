@@ -676,6 +676,96 @@ func TestReapIdlePolecat_ReapsIdleNoHook(t *testing.T) {
 	}
 }
 
+// writeFakeTmuxWithPane creates a fake tmux for a live session whose pane runs
+// paneCommand and shows paneText. processNames, when set, is the session's
+// GT_PROCESS_NAMES, as a remote backend sets it to its launcher.
+func writeFakeTmuxWithPane(t *testing.T, dir, paneCommand, processNames, paneText string) {
+	t.Helper()
+	script := fmt.Sprintf("#!/bin/sh\n"+
+		"case \"$*\" in\n"+
+		"  *has-session*) exit 0;;\n"+
+		"  *show-environment*GT_PROCESS_NAMES) [ -n '%[2]s' ] || exit 1; echo 'GT_PROCESS_NAMES=%[2]s';;\n"+
+		"  *display-message*) echo '%[1]s';;\n"+
+		"  *capture-pane*) printf '%%s\\n' '%[3]s';;\n"+
+		"  *kill-session*) exit 0;;\n"+
+		"  *) exit 1;;\n"+
+		"esac\n", paneCommand, processNames, paneText)
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0755); err != nil {
+		t.Fatalf("writing fake tmux: %v", err)
+	}
+}
+
+// A polecat with no assigned work and a stale heartbeat is reaped when its
+// pane sits at the idle prompt, although its pane process is alive: the agent
+// for a local polecat, the backend's launcher for a remote one. A pane that
+// shows the agent working is left alone (GH#3342).
+func TestReapIdlePolecat_LiveProcessAtIdlePrompt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mocks for tmux and bd")
+	}
+	const idlePane = "❯ \n  ⏵⏵ bypass permissions on"
+	const busyPane = "✻ Working… (esc to interrupt)\n❯ \n  ⏵⏵ bypass permissions on"
+	tests := []struct {
+		name         string
+		paneCommand  string
+		processNames string
+		paneText     string
+		wantReap     bool
+	}{
+		{"remote launcher, idle prompt", "launcher", "launcher", idlePane, true},
+		{"remote launcher, agent working", "launcher", "launcher", busyPane, false},
+		{"local agent, idle prompt", "claude", "", idlePane, true},
+		{"local agent, working", "claude", "", busyPane, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			old := session.DefaultRegistry()
+			reg := session.NewPrefixRegistry()
+			reg.Register("myr", "myr")
+			session.SetDefaultRegistry(reg)
+			defer session.SetDefaultRegistry(old)
+
+			binDir := t.TempDir()
+			writeFakeTmuxWithPane(t, binDir, tt.paneCommand, tt.processNames, tt.paneText)
+			bdPath := writeFakeTestBD(t, binDir, "working", "working", "", time.Now().UTC().Format(time.RFC3339))
+			t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+			townRoot := t.TempDir()
+			var logBuf strings.Builder
+			d := &Daemon{
+				config: &Config{TownRoot: townRoot},
+				logger: log.New(&logBuf, "", 0),
+				tmux:   tmux.NewTmuxWithSocket(""),
+				bdPath: bdPath,
+			}
+			if !d.tmux.IsAgentAlive("myr-mycat") {
+				t.Fatalf("fixture: pane process %q must count as alive", tt.paneCommand)
+			}
+
+			hbPath := filepath.Join(townRoot, ".runtime", "heartbeats", "myr-mycat.json")
+			if err := os.MkdirAll(filepath.Dir(hbPath), 0755); err != nil {
+				t.Fatalf("creating heartbeat dir: %v", err)
+			}
+			data, err := json.Marshal(polecat.SessionHeartbeat{
+				Timestamp: time.Now().UTC().Add(-20 * time.Minute),
+				State:     polecat.HeartbeatWorking,
+			})
+			if err != nil {
+				t.Fatalf("marshaling heartbeat: %v", err)
+			}
+			if err := os.WriteFile(hbPath, data, 0644); err != nil {
+				t.Fatalf("writing heartbeat: %v", err)
+			}
+
+			d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 0)
+
+			if got := strings.Contains(logBuf.String(), "working-no-hook"); got != tt.wantReap {
+				t.Errorf("reaped = %v, want %v (log: %q)", got, tt.wantReap, logBuf.String())
+			}
+		})
+	}
+}
+
 // A legacy hook_bead left on an agent bead says nothing about current work.
 func TestReapIdlePolecat_IgnoresLegacyHookBead(t *testing.T) {
 	if runtime.GOOS == "windows" {
