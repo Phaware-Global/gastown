@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -59,18 +60,26 @@ func storeDispatchFields(townRoot, targetAgent, beadID string, updates beadField
 	return storeFieldsInBead(beadID, updates)
 }
 
-// recordReviewDispatch records what was dispatched to targetAgent, if it is a
-// polecat, after dropping any earlier record. A proxied caller is refused: the
-// record is what the proxied agent must not be able to write.
+// recordReviewDispatch revokes every earlier grant for the bead and for the
+// target, then records what was dispatched to targetAgent, if it is a polecat.
+// A proxied caller is refused: the record is what the proxied agent must not be
+// able to write.
 func recordReviewDispatch(townRoot, targetAgent, beadID string, pr int, branch string) error {
+	if id := os.Getenv("GT_PROXY_IDENTITY"); id != "" {
+		return fmt.Errorf("a review dispatch cannot be recorded through the proxy (caller %s)", id)
+	}
+	// The bead may be leaving another polecat, in any rig.
+	pattern := filepath.ToSlash(polecat.ReviewDispatchPath("*", "*"))
+	held, _ := fs.Glob(os.DirFS(townRoot), pattern) // fails only on a bad pattern
+	for _, p := range held {
+		rigName, _, _ := strings.Cut(p, "/")
+		dropReviewDispatchFor(townRoot, rigName, strings.TrimSuffix(path.Base(p), ".json"), beadID)
+	}
 	parts := strings.Split(targetAgent, "/")
 	if len(parts) != 3 || parts[1] != "polecats" {
 		return nil
 	}
-	if id := os.Getenv("GT_PROXY_IDENTITY"); id != "" {
-		return fmt.Errorf("a review dispatch cannot be recorded through the proxy (caller %s)", id)
-	}
-	path, err := reviewDispatchPath(townRoot, parts[0], parts[2])
+	file, err := reviewDispatchPath(townRoot, parts[0], parts[2])
 	if err != nil {
 		return err
 	}
@@ -86,18 +95,18 @@ func recordReviewDispatch(townRoot, targetAgent, beadID string, pr int, branch s
 		return fmt.Errorf("reading PR #%d: %w", pr, err)
 	}
 	rec := reviewDispatch{Bead: beadID, PR: pr, Branch: branch, Polecat: parts[0] + "/" + parts[2], Head: head.SHA, Issued: time.Now().UTC()}
-	return atomicfile.EnsureDirAndWriteJSONWithPerm(path, rec, 0o600)
+	return atomicfile.EnsureDirAndWriteJSONWithPerm(file, rec, 0o600)
 }
 
-// consumeReviewDispatch removes the polecat's record for issueID once its
-// review fix is delivered, so that it authorizes no second publish.
-func consumeReviewDispatch(townRoot, rigName, name, issueID string) {
+// dropReviewDispatchFor removes the polecat's record if it is for issueID, so
+// that it authorizes no further publish of it.
+func dropReviewDispatchFor(townRoot, rigName, name, issueID string) {
 	rec, err := readReviewDispatch(townRoot, rigName, name)
 	if err == nil && rec != nil && rec.Bead == issueID {
 		err = polecat.DropReviewDispatch(filepath.Join(townRoot, rigName), name)
 	}
 	if err != nil {
-		style.PrintWarning("could not consume the review dispatch record of %s: %v", name, err)
+		style.PrintWarning("could not drop the review dispatch record of %s: %v", name, err)
 	}
 }
 

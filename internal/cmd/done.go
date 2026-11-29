@@ -1210,7 +1210,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			if delivered = deliveredReviewFix(g, work, cwd, issueID); delivered != nil {
 				fmt.Printf("%s PR branch %s already holds the work (%s); nothing to publish\n", style.Bold.Render("✓"), delivered.Branch, delivered.State)
 				publishBranch = delivered.Branch
-				consumeReviewDispatch(townRoot, rigName, os.Getenv("GT_POLECAT"), issueID)
+				dropReviewDispatchFor(townRoot, rigName, os.Getenv("GT_POLECAT"), issueID)
 				doneCleanupStatus = cleanupStatusAfterSuccessfulPush(doneCleanupStatus)
 				goto afterPush
 			}
@@ -1355,7 +1355,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		}
 		fmt.Printf("%s Branch pushed to origin\n", style.Bold.Render("✓"))
 		if reviewFix != nil {
-			consumeReviewDispatch(townRoot, rigName, os.Getenv("GT_POLECAT"), issueID)
+			dropReviewDispatchFor(townRoot, rigName, os.Getenv("GT_POLECAT"), issueID)
 		}
 
 		// Fix cleanup_status after successful push (gt-wcr).

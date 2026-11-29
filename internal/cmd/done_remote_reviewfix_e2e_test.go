@@ -33,6 +33,7 @@ func TestDoneRemoteReviewFix(t *testing.T) {
 		want     string // refusal expected in the output
 		then     string // what a second gt done follows: "replay" or "merge"
 		alter    func(*reviewDispatch)
+		toast    string // the bead also dispatched to polecat toast: "before" or "after" this one
 	}{
 		{name: "another polecat's PR branch", prBranch: anothers},
 		{name: "replay after the publish", prBranch: anothers, then: "replay"},
@@ -45,6 +46,8 @@ func TestDoneRemoteReviewFix(t *testing.T) {
 		{name: "review_pr edited to another PR", prBranch: anothers, beadPR: 9, beadRef: victim, want: "dispatch record"},
 		{name: "review_branch edited to another branch", prBranch: anothers, beadRef: victim},
 		{name: "a review_pr no one dispatched", prBranch: anothers, noRecord: true, beadPR: 9, beadRef: victim, want: "recorded no review-fix dispatch"},
+		{name: "a bead re-dispatched to another polecat", prBranch: anothers, toast: "after", want: "recorded no review-fix dispatch"},
+		{name: "a bead re-dispatched from another polecat", prBranch: anothers, toast: "before"},
 		{name: "an expired record", prBranch: anothers, alter: func(r *reviewDispatch) { r.Issued = r.Issued.Add(-reviewDispatchTTL - time.Minute) }, want: "expired"},
 		{name: "a PR head that moved since the dispatch", prBranch: anothers, alter: func(r *reviewDispatch) { r.Head = strings.Repeat("0", 40) }, want: "moved from"},
 		{name: "another polecat's record", prBranch: anothers, alter: func(r *reviewDispatch) { r.Polecat = "testrig/other" }, want: "was issued for"},
@@ -96,8 +99,30 @@ func TestDoneRemoteReviewFix(t *testing.T) {
 				}
 				town := filepath.Dir(rigPath)
 				stubReviewPRHead(t, prHead)
-				if err := recordReviewDispatch(town, "testrig/polecats/sandbox", bead, 7, tt.prBranch); err != nil {
-					t.Fatalf("record dispatch: %v", err)
+				dispatch := func(name string) {
+					if err := recordReviewDispatch(town, "testrig/polecats/"+name, bead, 7, tt.prBranch); err != nil {
+						t.Fatalf("record dispatch: %v", err)
+					}
+				}
+				if tt.toast == "before" {
+					dispatch("toast")
+				}
+				dispatch("sandbox")
+				if tt.toast == "after" {
+					dispatch("toast")
+				}
+				if tt.toast != "" {
+					// Only the polecat dispatched last holds a grant.
+					holder, revoked := "sandbox", "toast"
+					if tt.toast == "after" {
+						holder, revoked = "toast", "sandbox"
+					}
+					if rec, err := readReviewDispatch(town, "testrig", holder); err != nil || rec == nil {
+						t.Errorf("%s has no record (err %v)", holder, err)
+					}
+					if rec, err := readReviewDispatch(town, "testrig", revoked); err != nil || rec != nil {
+						t.Errorf("%s still holds %+v (err %v)", revoked, rec, err)
+					}
 				}
 				if tt.alter != nil {
 					rec, err := readReviewDispatch(town, "testrig", "sandbox")

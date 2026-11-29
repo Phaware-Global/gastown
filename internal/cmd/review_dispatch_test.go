@@ -70,6 +70,24 @@ func TestReviewDispatchRecord(t *testing.T) {
 		}
 	})
 
+	// Wherever the bead goes next, every earlier grant for it ends.
+	for _, next := range []string{"gastown/polecats/nux", "other/polecats/toast", "gastown/crew/max", "mayor/"} {
+		t.Run("a later dispatch of the bead to "+next+" revokes the grant", func(t *testing.T) {
+			town := t.TempDir()
+			record(t, town, target, 7, want.Branch)
+			if err := recordReviewDispatch(town, "gastown/polecats/furiosa", "gt-else", 8, "b"); err != nil {
+				t.Fatalf("record: %v", err)
+			}
+			record(t, town, next, 0, "")
+			if got := read(t, town); got != nil {
+				t.Errorf("still recorded: %+v", *got)
+			}
+			if got, err := readReviewDispatch(town, "gastown", "furiosa"); err != nil || got == nil {
+				t.Errorf("another bead's record was dropped (err %v)", err)
+			}
+		})
+	}
+
 	t.Run("an unreadable PR leaves no record", func(t *testing.T) {
 		town := t.TempDir()
 		record(t, town, target, 7, want.Branch)
@@ -243,5 +261,38 @@ esac
 	}
 	if _, err := os.Stat(record); !os.IsNotExist(err) {
 		t.Fatalf("the earlier record outlived the dispatch (stat err %v)", err)
+	}
+}
+
+// The sling holds its lock while it records, so a stalled gh must not hold it.
+func TestReviewDispatchStalledGh(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script gh stub")
+	}
+	t.Setenv("GT_PROXY_IDENTITY", "")
+	town := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(town, "gastown", "mayor", "rig"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// gh answers long after the deadline; its child keeps the output open.
+	bin := t.TempDir()
+	stub := "#!/bin/sh\nsleep 20\necho '{\"headRefName\":\"b\",\"headRefOid\":\"abc\",\"state\":\"OPEN\"}'\n"
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	prev := git.PRHeadTimeout
+	t.Cleanup(func() { git.PRHeadTimeout = prev })
+	git.PRHeadTimeout = 200 * time.Millisecond
+
+	start := time.Now()
+	if err := recordReviewDispatch(town, "gastown/polecats/toast", "gt-fix", 7, "b"); err == nil {
+		t.Error("recorded a dispatch from a stalled gh")
+	}
+	if took := time.Since(start); took > 15*time.Second {
+		t.Errorf("waited %s for gh", took)
+	}
+	if got, err := readReviewDispatch(town, "gastown", "toast"); err != nil || got != nil {
+		t.Errorf("granted %+v (err %v)", got, err)
 	}
 }
