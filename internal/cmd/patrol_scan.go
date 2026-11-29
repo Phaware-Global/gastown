@@ -51,9 +51,10 @@ are unchanged.
 
 A restart needs a hooked or in_progress bead; unpushed or uncommitted work
 without one is reported, not restarted. A polecat whose agent bead carries the
-"restart-hold" label is detected and reported only, and is left out of
-notifications. The same label refuses gt session start and restart, the restore
-step of gt up, daemon lifecycle restarts and stuck-agent-dog requests.
+"restart-hold" label, or cannot be read, is detected and reported only, and is
+left out of notifications. The same label refuses gt session start and restart,
+the restore step of gt up, daemon lifecycle restarts and stuck-agent-dog
+requests.
 
 Use --notify to send mail when zombies with active work are detected.
 Long-running scan phases emit progress diagnostics to stderr so JSON stdout

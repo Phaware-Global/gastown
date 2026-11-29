@@ -10,6 +10,7 @@ import (
 	"github.com/steveyegge/gastown/internal/execution"
 	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/session"
+	"github.com/steveyegge/gastown/internal/witness"
 )
 
 // Seams for tests.
@@ -17,6 +18,7 @@ var (
 	polecatRestartHeld  = polecat.RestartHeld
 	polecatSlotReporter = polecat.SlotReporter
 	queuedDispatches    = countQueuedDispatches
+	polecatAssignedWork = witness.HasAssignedWork
 )
 
 // slotQueryTimeout bounds the capacity question put to a remote worker.
@@ -25,7 +27,8 @@ const slotQueryTimeout = 15 * time.Second
 // checkPolecatRestart is the gate every command that starts or restarts an
 // existing polecat's session passes before touching it. It refuses a polecat on
 // restart hold, and a remote one that would take a slot its worker lacks, or
-// its last free slot while dispatches are queued. Dispatch does not pass here.
+// its last free slot while dispatches are queued and it has no hooked or
+// in_progress bead. Dispatch does not pass here.
 func checkPolecatRestart(townRoot, rigName, polecatName string) error {
 	address := rigName + "/" + polecatName
 	held, err := polecatRestartHeld(townRoot, rigName, polecatName)
@@ -51,6 +54,10 @@ func checkPolecatRestart(townRoot, rigName, polecatName string) error {
 		return nil
 	case slots.Free == 0:
 		return fmt.Errorf("not starting %s: worker %s has no free session slot", address, reporter.Worker())
+	}
+	// The last slot. Work already assigned does not yield to new dispatch.
+	if assigned, err := polecatAssignedWork(townRoot, rigName, polecatName); err == nil && assigned {
+		return nil
 	}
 	queued, err := queuedDispatches(townRoot, reporter.Worker())
 	if err != nil {

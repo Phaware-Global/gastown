@@ -1740,7 +1740,7 @@ type ZombieResult struct {
 	WasActive      bool   // true if evidence of recent work (active state or hooked bead)
 	Action         string // "restarted", "escalated", "cleanup-wisp-created", "auto-nuked" (explicit nuke only), "detected-restart-suppressed" (NoRestart)
 	BeadRecovered  bool   // true if hooked bead was reset to open for re-dispatch
-	Held           bool   // the polecat is on restart hold: detected only
+	Held           bool   // on restart hold, or the hold could not be read: detected only
 	Error          error
 }
 
@@ -1773,7 +1773,8 @@ type DetectZombiePolecatsResult struct {
 // gt-dsgp: Restart-first policy. A zombie with work is RESTARTED instead of
 // nuked, preserving its worktree and branch. A polecat with no hooked or
 // in_progress bead is not restarted (see polecatHasWork). A polecat whose agent
-// bead carries beads.LabelRestartHold is detected and reported only.
+// bead carries beads.LabelRestartHold, or cannot be read, is detected and
+// reported only.
 //
 // For each zombie found:
 //   - If polecat has a pending MR: skip (not a zombie, waiting for refinery)
@@ -1834,14 +1835,19 @@ func DetectZombiePolecatsWithOptions(bd *BdCli, workDir, rigName string, router 
 
 		// gt-2gra: Fetch agent bead data once per polecat instead of 3-5 times
 		// across helper functions. The snapshot is passed to sub-functions.
-		snap := fetchAgentBeadSnapshot(bd, workDir, agentBeadID)
+		snap, snapErr := readAgentBeadSnapshot(bd, workDir, agentBeadID)
+		if snapErr != nil {
+			result.Errors = append(result.Errors,
+				fmt.Errorf("reading agent bead %s, treating %s as on restart hold: %w", agentBeadID, polecatName, snapErr))
+		}
 
 		var labels []string
 		if snap != nil {
 			labels = snap.Labels
 		}
-		// A held polecat is handled as in a detect-only scan.
-		held := slices.Contains(labels, beads.LabelRestartHold)
+		// A held polecat is handled as in a detect-only scan, and so is one
+		// whose hold cannot be read.
+		held := snapErr != nil || slices.Contains(labels, beads.LabelRestartHold)
 		polecatOpts := opts
 		polecatOpts.NoRestart = opts.NoRestart || held
 
@@ -2768,12 +2774,16 @@ type agentBeadSnapshot struct {
 	Fields     *beads.AgentFields // parsed from description
 }
 
-// fetchAgentBeadSnapshot fetches all agent bead data in a single bd show call.
-// Returns nil if the bead doesn't exist or can't be queried.
-func fetchAgentBeadSnapshot(bd *BdCli, workDir, agentBeadID string) *agentBeadSnapshot {
+// readAgentBeadSnapshot fetches all agent bead data in a single bd show call.
+// A bead that does not exist gives a nil snapshot and no error; any other
+// failure to read it is returned.
+func readAgentBeadSnapshot(bd *BdCli, workDir, agentBeadID string) (*agentBeadSnapshot, error) {
 	output, err := bd.Exec(workDir, "show", agentBeadID, "--json")
-	if err != nil || output == "" {
-		return nil
+	if err != nil {
+		if strings.Contains(err.Error(), "no issue found matching") {
+			return nil, nil
+		}
+		return nil, err
 	}
 
 	var issues []struct {
@@ -2784,8 +2794,11 @@ func fetchAgentBeadSnapshot(bd *BdCli, workDir, agentBeadID string) *agentBeadSn
 		ActiveMR    string   `json:"active_mr"`
 		Description string   `json:"description"`
 	}
-	if err := json.Unmarshal([]byte(output), &issues); err != nil || len(issues) == 0 {
-		return nil
+	if err := json.Unmarshal([]byte(output), &issues); err != nil {
+		return nil, fmt.Errorf("parsing bd show output: %w", err)
+	}
+	if len(issues) == 0 {
+		return nil, nil
 	}
 
 	return &agentBeadSnapshot{
@@ -2795,7 +2808,7 @@ func fetchAgentBeadSnapshot(bd *BdCli, workDir, agentBeadID string) *agentBeadSn
 		UpdatedAt:  issues[0].UpdatedAt,
 		ActiveMR:   issues[0].ActiveMR,
 		Fields:     beads.ParseAgentFields(issues[0].Description),
-	}
+	}, nil
 }
 
 // snapshotAge returns the time since the agent bead was last updated.

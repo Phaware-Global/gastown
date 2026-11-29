@@ -33,6 +33,22 @@ var listAssignedWork = func(townRoot, rigName, assignee, status string) ([]*bead
 	return found, nil
 }
 
+// HasAssignedWork reports whether a bead is hooked or in progress under the
+// polecat's name.
+func HasAssignedWork(townRoot, rigName, polecatName string) (bool, error) {
+	assignee := rigName + "/polecats/" + polecatName
+	for _, status := range []string{beads.StatusHooked, "in_progress"} {
+		issues, err := listAssignedWork(townRoot, rigName, assignee, status)
+		if err != nil {
+			return false, err
+		}
+		if len(issues) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // stopPolecatSession kills a polecat's session, keeping its worktree and branch.
 // A var so tests can observe whether a stop was attempted.
 var stopPolecatSession = func(workDir, rigName, polecatName string) error {
@@ -86,14 +102,8 @@ func polecatHasWork(bd *BdCli, workDir, townRoot, rigName, polecatName, hookBead
 			return true
 		}
 	}
-	assignee := rigName + "/polecats/" + polecatName
-	for _, status := range []string{beads.StatusHooked, "in_progress"} {
-		issues, err := listAssignedWork(townRoot, rigName, assignee, status)
-		if err != nil || len(issues) > 0 {
-			return true
-		}
-	}
-	return false
+	assigned, err := HasAssignedWork(townRoot, rigName, polecatName)
+	return assigned || err != nil
 }
 
 // unsavedWorkNote names, in a zombie's Action, work that no restart will pick up.

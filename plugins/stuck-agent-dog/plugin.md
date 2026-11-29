@@ -77,6 +77,7 @@ yourself from this description. Report the script's output.
 - **Restart hold**: a polecat whose agent bead carries the `restart-hold` label
   is left alone. `gt patrol scan` and `gt session start`/`restart` honor the
   same label. Set it with `bd update <agent-bead> --add-label restart-hold`.
+  A polecat whose agent bead cannot be read is skipped for that cycle.
 - **Deacon** (`hq-deacon`): heartbeat staleness is read from the JSON
   `timestamp` field in `deacon/heartbeat.json` (falling back to file mtime only
   if the timestamp is missing or malformed). A heartbeat past the
