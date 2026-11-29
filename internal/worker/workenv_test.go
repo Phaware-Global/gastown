@@ -185,7 +185,8 @@ func TestWorkEnvPrepare_AgentPreflight(t *testing.T) {
 		assert.Contains(t, err.Error(), "/bin/sh not usable")
 		// Last call must be the teardown rm of the failed container.
 		calls := dockerCalls(t, logFile)
-		assert.Equal(t, "rm -f gt-work-MyRig-furiosa", calls[len(calls)-1])
+		assert.Equal(t, "rm -f deadbeefcafe", calls[len(calls)-1],
+			"the container this Prepare started is removed by its ID, not the polecat's reusable name")
 	})
 }
 
@@ -588,5 +589,65 @@ func TestAgentPathPrefix_AppliesToEveryCommand(t *testing.T) {
 			assert.Equal(t, filepath.Join(mount, "bd"), strings.TrimSpace(lines[1]),
 				"the prefix must apply to the SECOND command too, not just the first")
 		})
+	}
+}
+
+// TestWorkEnv_AddressesItsContainerByID: once Prepare has started a container,
+// stop and removal go to the ID docker printed. The per-polecat name is reused
+// by every later session of that polecat, so a late command by name could hit
+// a container that is not this session's.
+func TestWorkEnv_AddressesItsContainerByID(t *testing.T) {
+	docker, logFile, _ := fakeDocker(t)
+	w, err := NewWorkEnv(testWorkEnvConfig(t, docker))
+	require.NoError(t, err)
+	assert.Empty(t, w.ContainerID())
+
+	require.NoError(t, w.Prepare(context.Background()))
+	assert.Equal(t, "deadbeefcafe", w.ContainerID())
+	require.NoError(t, w.StopWork(context.Background()))
+	require.NoError(t, w.Teardown(context.Background()))
+
+	calls := dockerCalls(t, logFile)
+	assert.Equal(t, "stop -t 30 deadbeefcafe", calls[len(calls)-2])
+	assert.Equal(t, "rm -f deadbeefcafe", calls[len(calls)-1])
+}
+
+// TestWorkEnvPrepare_AbortsWhenTheStaleContainerCannotBeRemoved: a leftover
+// that survives `rm -f` may still be running with the worktree mounted, so no
+// new container is started beside it. A leftover that is simply absent is not
+// a failure, whatever the CLI's exit status says.
+func TestWorkEnvPrepare_AbortsWhenTheStaleContainerCannotBeRemoved(t *testing.T) {
+	docker, logFile := fakeDockerMatching(t, "rm -f")
+	w, err := NewWorkEnv(testWorkEnvConfig(t, docker))
+	require.NoError(t, err)
+	err = w.Prepare(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "remove stale work container")
+	for _, c := range dockerCalls(t, logFile) {
+		assert.False(t, strings.HasPrefix(c, "run "), "no container may be started: %s", c)
+	}
+
+	assert.True(t, noSuchContainer(errors.New("docker rm -f x: exit status 1: Error response from daemon: No such container: x")))
+	assert.False(t, noSuchContainer(errors.New("docker rm -f x: exit status 1: Cannot connect to the Docker daemon")))
+}
+
+// TestContainerRunning_NeedsAPositiveAnswer: only docker's own "false" means
+// not running; a failed or garbled inspect leaves the question open.
+func TestContainerRunning_NeedsAPositiveAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		script  string
+		running bool
+		wantErr bool
+	}{
+		{"echo true", true, false},
+		{"echo false", false, false},
+		{"echo maybe", false, true},
+		{"echo 'No such object' >&2; exit 1", false, true},
+	} {
+		docker := filepath.Join(t.TempDir(), "docker")
+		require.NoError(t, os.WriteFile(docker, []byte("#!/bin/sh\n"+tc.script+"\n"), 0755))
+		running, err := ContainerRunning(context.Background(), docker, "cid")
+		assert.Equal(t, tc.running, running, tc.script)
+		assert.Equal(t, tc.wantErr, err != nil, tc.script)
 	}
 }

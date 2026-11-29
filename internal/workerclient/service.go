@@ -77,6 +77,14 @@ type Config struct {
 	// binaries are installed as received.
 	CodesignIdentity string
 
+	// DetachTimeout is how long an agent may run with no launcher attached
+	// before it is ended (design exec-stream-reattach §4). 0 keeps the agent's
+	// lifetime tied to its exec stream: a dropped stream cancels it.
+	DetachTimeout time.Duration
+	// ExecBuffer is how many bytes of an agent's most recent output the worker
+	// keeps in memory per session (default 1 MiB).
+	ExecBuffer int
+
 	// RestartHook replaces the process exit that applies a pushed worker
 	// binary. nil means os.Exit(0) — the supervisor (launchd KeepAlive,
 	// systemd Restart) brings the new binary up. Tests set it so a test binary
@@ -98,11 +106,21 @@ type session struct {
 	relay       *worker.Relay
 	workEnv     *worker.WorkEnv // nil in native mode
 	worktree    string
-	argvPaths   map[string]string  // orchestrator path -> delivered local copy (agent files)
-	execCancel  context.CancelFunc // cancels an attached exec stream (nil when none)
-	certWanted  bool               // SignCSR is awaiting a cert
-	certTaken   bool               // a cert has been claimed for this session
-	tearingDown bool               // the session is ending (teardown or graceful shutdown): suppress a racing orphan insert and refuse new attaches
+	argvPaths   map[string]string // orchestrator path -> delivered local copy (agent files)
+	exec        *agentExec        // the session's agent (nil when none); see agentexec.go
+	replacing   bool              // a fresh attach is ending the previous exec: refuse other fresh attaches
+	certWanted  bool              // SignCSR is awaiting a cert
+	certTaken   bool              // a cert has been claimed for this session
+	tearingDown bool              // the session is ending (teardown or graceful shutdown): suppress a racing orphan insert and refuse new attaches
+	stopping    bool              // the supervisor is stopping the session (any reason): refuse new attaches. Not tearingDown, which orphanSession reads as "teardown owns the cleanup"
+	gone        bool              // the session has left s.sessions (teardown, orphan, failed bringup)
+
+	// containerName is the work container's name in container mode, held from
+	// session_open on so that no second live session can claim it.
+	containerName string
+	// stop asks the supervisor to end the session for a reason of the
+	// service's own (capacity 1; see stopSession).
+	stop chan worker.StopReason
 
 	done      chan struct{} // closed when the supervisor has finished
 	buildDone chan struct{} // closed when bringUp returns (success or fail)
@@ -119,7 +137,7 @@ type Service struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session // by session id
-	orphans  map[string]sockproto.SessionSummary
+	orphans  map[string]orphan
 
 	// persistMu serializes sessions.json writes so concurrent persists can't
 	// rename out of order and strand a stale snapshot.
@@ -146,6 +164,20 @@ type Service struct {
 	// it takes any lock — a test seam for driving the watchdog-vs-teardown
 	// race deterministically. nil in production.
 	orphanHook func()
+
+	// stopWorkHook, when set, is called with the session id once a stopping
+	// session's agent has been ended, before the supervisor takes the final
+	// checkpoint — a test seam for observing that window. nil in production.
+	stopWorkHook func(session string)
+}
+
+// orphan is the record of a session that stopped itself. ContainerID is the
+// work container it left behind, so that tearing the orphan down removes that
+// container and not whichever one now carries the polecat's name; a record
+// written before the field existed has none.
+type orphan struct {
+	sockproto.SessionSummary
+	ContainerID string `json:"container_id,omitempty"`
 }
 
 // New builds a Service and loads persisted session state: sessions recorded
@@ -182,7 +214,7 @@ func New(cfg Config) (*Service, error) {
 		log:         cfg.Log,
 		restartHook: cfg.RestartHook,
 		sessions:    map[string]*session{},
-		orphans:     map[string]sockproto.SessionSummary{},
+		orphans:     map[string]orphan{},
 	}
 	s.loadPersisted()
 	return s, nil
@@ -457,15 +489,33 @@ func (s *Service) handleSessionOpen(ctx context.Context, c *connState, m *sockpr
 			Msg: fmt.Sprintf("worker is at its session limit (%d)", s.cfg.MaxSessions)})
 		return
 	}
+	// The work container's name is built from rig and polecat with "-", which
+	// is legal in both, so two different session ids can map to one name. A
+	// live session holding it must not have its container replaced; with this
+	// check, whatever holds the name when bringup removes it is stale.
+	containerName := ""
+	if m.ExecMode == "container" {
+		containerName = worker.WorkContainerName(m.Rig, m.Polecat)
+		for _, other := range s.sessions {
+			if other.containerName == containerName {
+				s.mu.Unlock()
+				_ = c.send(&sockproto.Message{Type: sockproto.TypeSessionError, ID: m.ID, Session: m.Session, Code: "container_name",
+					Msg: fmt.Sprintf("work container name %s is held by live session %s", containerName, other.summary.Session)})
+				return
+			}
+		}
+	}
 	sess := &session{
 		summary: sockproto.SessionSummary{
 			Session: m.Session, Rig: m.Rig, Polecat: m.Polecat,
 			State: "starting", StartedAt: time.Now().UTC(),
 			Branch: m.Branch,
 		},
-		certCh:    make(chan *sockproto.Message, 1),
-		done:      make(chan struct{}),
-		buildDone: make(chan struct{}),
+		containerName: containerName,
+		stop:          make(chan worker.StopReason, 1),
+		certCh:        make(chan *sockproto.Message, 1),
+		done:          make(chan struct{}),
+		buildDone:     make(chan struct{}),
 	}
 	s.sessions[m.Session] = sess
 	delete(s.orphans, m.Session) // a re-opened identity replaces its orphan record
@@ -571,6 +621,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		worktree := sess.worktree
 		we := sess.workEnv
 		delete(s.sessions, sess.summary.Session)
+		sess.gone = true
 		s.mu.Unlock()
 		if we != nil {
 			// Deliberately detached from ctx: this teardown runs BECAUSE the
@@ -648,6 +699,18 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 	if err := underRoot(s.cfg.StateDir, worktree); err != nil {
 		fail(replyID, "worktree", err)
 		return
+	}
+	// Container mode: remove whatever still holds this polecat's container
+	// name BEFORE the worktree is replaced. A container left by an earlier
+	// session whose stop failed may still be running with that directory
+	// mounted, and must not write into the new clone. If it cannot be removed
+	// the bringup stops here, with the worktree as it was (sess.worktree is
+	// still unset, so fail does not remove it).
+	if open.ExecMode == "container" {
+		if err := worker.RemoveWorkContainer(buCtx, "", sess.summary.Rig, sess.summary.Polecat); err != nil {
+			fail(replyID, "workenv", err)
+			return
+		}
 	}
 	s.mu.Lock()
 	sess.worktree = worktree
@@ -775,10 +838,9 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		},
 		Interval:   interval,
 		MaxRuntime: maxRuntime,
+		StopWork:   func(ctx context.Context) error { return s.stopWork(ctx, sess) },
+		Stop:       sess.stop,
 		Log:        s.log,
-	}
-	if sess.workEnv != nil {
-		supCfg.StopWork = sess.workEnv.StopWork
 	}
 	sup := worker.NewSupervisor(supCfg)
 	// supCancel is not deferred on purpose: the supervisor outlives this call.
@@ -805,6 +867,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 
 	s.mu.Lock()
 	sess.summary.State = "ready"
+	sess.summary.IdleSince = time.Now().UTC()
 	s.mu.Unlock()
 	s.persist()
 
@@ -846,19 +909,13 @@ func (s *Service) handleShutdown(c *connState, m *sockproto.Message) {
 		_ = c.send(&sockproto.Message{Type: sockproto.TypeError, ID: m.ID, Session: m.Session, Code: "no_session", Msg: "no live session"})
 		return
 	}
-	// An attached agent must stop BEFORE the supervisor's final flush, or the
-	// checkpoint captures a tree the agent is still writing to. Fence exactly
-	// as teardownSession does, in ONE critical section: tearingDown makes
-	// streamExec refuse a reattach for the whole flush (a graceful shutdown
-	// ends the session, so there is nothing left to attach to), and canceling
-	// under the lock means the cancel cannot be a stale handle to an exec that
-	// unregistered in a gap. cancel() only closes a context, so holding s.mu
-	// across it is safe.
+	// The session's agent must stop BEFORE the supervisor's final flush, or the
+	// checkpoint captures a tree the agent is still writing to. That is the
+	// supervisor's StopWork (stopWork), which ends and reaps the agent before
+	// the flush. tearingDown makes an attach refused from here on: a graceful
+	// shutdown ends the session, so there is nothing left to attach to.
 	s.mu.Lock()
 	sess.tearingDown = true
-	if sess.execCancel != nil {
-		sess.execCancel()
-	}
 	s.mu.Unlock()
 	cancel()
 	<-sess.done
@@ -887,11 +944,13 @@ func (s *Service) handleTeardown(c *connState, m *sockproto.Message) {
 			// Tearing down an already-orphaned session: its relay is stopped
 			// and identity shredded, but an orphan KEEPS its worktree and (in
 			// container mode) its stopped work container — the watchdog dropped
-			// the WorkEnv handle. Remove both by their deterministic
-			// name/path so the machine is left clean.
-			if s.cfg.Docker {
+			// the WorkEnv handle. Remove the container by the ID the orphan
+			// record kept — the polecat's container NAME may by now belong to a
+			// later session — and the worktree by its deterministic path. A
+			// record without an ID leaves its container to the next bringup.
+			if orphan.ContainerID != "" {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-				if err := worker.RemoveWorkContainer(ctx, "", orphan.Rig, orphan.Polecat); err != nil {
+				if err := worker.RemoveContainer(ctx, "", orphan.ContainerID); err != nil {
 					s.log.Warn("remove orphaned work container", "session", m.Session, "err", err)
 				}
 				cancel()
@@ -933,11 +992,6 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 	if sess.buildCancel != nil {
 		sess.buildCancel()
 	}
-	// Kill any attached exec first: otherwise a native agent keeps running
-	// while we RemoveAll its worktree out from under it.
-	if sess.execCancel != nil {
-		sess.execCancel()
-	}
 	s.mu.Unlock()
 	<-sess.buildDone
 
@@ -975,6 +1029,9 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 		return
 	}
 
+	// Stopping the supervisor ends the session's agent first (stopWork):
+	// otherwise a native agent keeps running while we RemoveAll its worktree
+	// out from under it.
 	if cancel != nil {
 		cancel()
 		<-sess.done
@@ -996,6 +1053,7 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 
 	s.mu.Lock()
 	delete(s.sessions, sess.summary.Session)
+	sess.gone = true
 	// Also drop any orphan the watchdog's orphanSession inserted while we were
 	// blocked on <-sess.done above: the supervisor goroutine calls
 	// orphanSession BEFORE closing done, so by now its insert (if any) has
@@ -1005,6 +1063,45 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 	s.persist()
 	// A worker binary staged while this session was running can land now.
 	s.applyPendingIfIdle()
+}
+
+// stopWork is every session's StopWork: what the supervisor runs, for any stop
+// reason, before its final checkpoint flush. It fences the session against
+// new attaches, runs the exec's end routine to completion, and in container
+// mode then stops the work container. An error tells the supervisor the
+// worktree may still have a writer, so the flush keeps its debounce.
+func (s *Service) stopWork(ctx context.Context, sess *session) error {
+	s.mu.Lock()
+	sess.stopping = true
+	x := sess.exec
+	workEnv := sess.workEnv
+	s.mu.Unlock()
+
+	var err error
+	if x != nil {
+		// A routine that already failed is not rerun: end returns its error.
+		err = x.end()
+		s.releaseExec(x, err)
+	}
+	if workEnv != nil {
+		// docker stop escalates to KILL, so a stopped container has no writer
+		// whatever the end routine could establish.
+		err = workEnv.StopWork(ctx)
+	}
+	if s.stopWorkHook != nil {
+		s.stopWorkHook(sess.summary.Session)
+	}
+	return err
+}
+
+// stopSession asks the session's supervisor to stop it with reason: StopWork,
+// final flush, then the orphan path. A session that is already stopping is
+// left to it.
+func (s *Service) stopSession(sess *session, reason worker.StopReason) {
+	select {
+	case sess.stop <- reason:
+	default:
+	}
 }
 
 // orphanSession moves a self-stopped session (watchdog) into the orphan set.
@@ -1030,9 +1127,14 @@ func (s *Service) orphanSession(sess *session) {
 	}
 	relay := sess.relay
 	delete(s.sessions, sess.summary.Session)
-	sum := sess.summary
-	sum.State = "orphaned"
-	s.orphans[sum.Session] = sum
+	sess.gone = true
+	o := orphan{SessionSummary: sess.summary}
+	o.State = "orphaned"
+	o.Exec, o.ExecStartedAt = "", time.Time{}
+	if sess.workEnv != nil {
+		o.ContainerID = sess.workEnv.ContainerID()
+	}
+	s.orphans[o.Session] = o
 	s.mu.Unlock()
 
 	// An orphan is dead (re-adoption is a later phase): stop its relay and
@@ -1088,8 +1190,8 @@ func (s *Service) filtered(rig, polecat string) []sockproto.SessionSummary {
 	for _, sess := range s.sessions {
 		add(sess.summary)
 	}
-	for _, sum := range s.orphans {
-		add(sum)
+	for _, o := range s.orphans {
+		add(o.SessionSummary)
 	}
 	return out
 }
@@ -1113,12 +1215,16 @@ func (s *Service) persist() {
 	defer s.persistMu.Unlock()
 
 	s.mu.Lock()
-	all := []sockproto.SessionSummary{} // non-nil → empty marshals as [] not null
+	all := []orphan{} // non-nil → empty marshals as [] not null
 	for _, sess := range s.sessions {
-		all = append(all, sess.summary)
+		o := orphan{SessionSummary: sess.summary}
+		if sess.workEnv != nil {
+			o.ContainerID = sess.workEnv.ContainerID()
+		}
+		all = append(all, o)
 	}
-	for _, sum := range s.orphans {
-		all = append(all, sum)
+	for _, o := range s.orphans {
+		all = append(all, o)
 	}
 	s.mu.Unlock()
 	data, err := json.MarshalIndent(all, "", "  ")
@@ -1142,14 +1248,15 @@ func (s *Service) loadPersisted() {
 	if err != nil {
 		return
 	}
-	var all []sockproto.SessionSummary
+	var all []orphan
 	if err := json.Unmarshal(data, &all); err != nil {
 		s.log.Warn("corrupt sessions.json ignored", "err", err)
 		return
 	}
-	for _, sum := range all {
-		sum.State = "orphaned"
-		s.orphans[sum.Session] = sum
+	for _, o := range all {
+		o.State = "orphaned"
+		o.Exec, o.ExecStartedAt = "", time.Time{}
+		s.orphans[o.Session] = o
 	}
 }
 

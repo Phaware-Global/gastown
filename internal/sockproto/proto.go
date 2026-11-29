@@ -122,6 +122,16 @@ type SessionSummary struct {
 	// Branch is the work branch the session was opened with (session_open's
 	// branch). A worker that predates the field reports none.
 	Branch string `json:"branch,omitempty"`
+	// Exec is the state of the session's agent, when it has one: "attached"
+	// (a launcher is connected), "detached" (running with none) or "exited"
+	// (ended while detached; its exit code is still held).
+	Exec string `json:"exec,omitempty"`
+	// ExecStartedAt is when that agent was started.
+	ExecStartedAt time.Time `json:"exec_started_at,omitzero"`
+	// IdleSince is the time since which no launcher has been attached: set
+	// when the session becomes ready and whenever its last stream ends, zero
+	// while one is attached.
+	IdleSince time.Time `json:"idle_since,omitzero"`
 }
 
 // Message is the single control-connection message shape. Fields are
