@@ -146,6 +146,9 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 	}
 
 	beadsDir := beads.ResolveBeadsDir(workDir)
+	if awaitSignalAgentBead != "" {
+		beadsDir = agentBeadsDir(awaitSignalAgentBead, beadsDir)
+	}
 
 	// Read current idle cycles and backoff window from agent bead (if specified)
 	var idleCycles int

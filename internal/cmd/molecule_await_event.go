@@ -176,7 +176,7 @@ func runMoleculeAwaitEvent(cmd *cobra.Command, args []string) error {
 	if awaitEventAgentBead != "" {
 		workDir, wdErr := findLocalBeadsDir()
 		if wdErr == nil {
-			beadsDir = beads.ResolveBeadsDir(workDir)
+			beadsDir = agentBeadsDir(awaitEventAgentBead, beads.ResolveBeadsDir(workDir))
 			labels, labErr := getAgentLabels(awaitEventAgentBead, beadsDir)
 			if labErr != nil {
 				if !awaitEventQuiet {
