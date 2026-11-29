@@ -961,10 +961,26 @@ func TestEnforceHandoffCooldown(t *testing.T) {
 	})
 }
 
+// stubAgentBinaries puts do-nothing executables for names first on PATH and
+// returns their directory, so that agent resolution does not depend on what the
+// host has installed.
+func stubAgentBinaries(t *testing.T, names ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
 // A respawned refinery or reviewer must not load configuration from the PR
 // checkout it restarts in.
 func TestBuildRestartCommand_PRCheckoutRolesAreIsolated(t *testing.T) {
 	setupHandoffTestRegistry(t)
+	claude := filepath.Join(stubAgentBinaries(t, "claude", "codex"), "claude")
 	townRoot := t.TempDir()
 	rigPath := filepath.Join(townRoot, "gastown")
 	if err := os.MkdirAll(filepath.Join(townRoot, "mayor"), 0o755); err != nil {
@@ -1000,6 +1016,7 @@ func TestBuildRestartCommand_PRCheckoutRolesAreIsolated(t *testing.T) {
 				for _, want := range []string{
 					"cd " + townRoot + "/gastown/" + tt.role + "/rig && ",
 					"GT_ROLE=gastown/" + tt.role + " ",
+					claude + " ",
 					"--settings " + settings,
 					"--setting-sources user",
 					"--strict-mcp-config",
