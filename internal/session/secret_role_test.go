@@ -3,11 +3,13 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/steveyegge/gastown/internal/config"
@@ -15,6 +17,8 @@ import (
 )
 
 var secretRoleFixtures = []string{"ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "UNRELATED_DEPLOY_PASSWORD"}
+
+var secretRoleServers atomic.Int64
 
 // secretRoleServer starts a private tmux server and registers the rig prefix
 // "zz". Fixture variables are unset in this process until a test sets them.
@@ -39,12 +43,20 @@ func secretRoleServer(t *testing.T) (*tmux.Tmux, func(args ...string) string) {
 	SetDefaultRegistry(registry)
 	t.Cleanup(func() { SetDefaultRegistry(old) })
 
-	server := fmt.Sprintf("gt-test-role-%d", os.Getpid())
+	// One socket per test: kill-server returns before the server has exited, and
+	// a new-session that reaches the exiting one fails.
+	server := fmt.Sprintf("gt-test-role-%d-%d", os.Getpid(), secretRoleServers.Add(1))
 	run := func(args ...string) string {
 		t.Helper()
 		out, err := exec.Command("tmux", append([]string{"-L", server}, args...)...).Output()
 		if err != nil {
-			t.Fatalf("tmux %s: %v", args[0], err) // arguments may hold values
+			var stderr []byte
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				stderr = exit.Stderr
+			}
+			// Not args or stdout: either may hold values.
+			t.Fatalf("tmux %s: %v: %s", args[0], err, stderr)
 		}
 		return string(out)
 	}
