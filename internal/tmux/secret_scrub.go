@@ -14,6 +14,19 @@ import (
 // and the rest are removed. Each session is given the ones its role may hold in
 // its own session environment. This guards against accidental printing only;
 // "show-environment -gh" still reads the hidden ones.
+//
+// Which names a role may hold depends on the town's config, so:
+//
+//   - The town is known only from a trusted source: a path the caller takes from
+//     the town's config, or the starting process's own environment (GT_TOWN_ROOT,
+//     then GT_ROOT). The server's global environment is never asked, as any pane
+//     can write it. Every agent session sets both variables itself, so that its
+//     panes do not take the global ones for their own.
+//   - With the town unknown, a role is granted only the built-in names it may
+//     hold, no name is taken from any town, and names no role holds are removed
+//     from the server, not hidden.
+//   - So a crew session started from a plain shell still gets the built-in
+//     credentials its role holds, GH_TOKEN among them.
 
 // sessionRole returns the GT_ROLE of the named session according to gt's own
 // naming. A session's environment is never asked: its agent can write it.
@@ -62,8 +75,7 @@ func isEnvName(s string) bool {
 }
 
 // secretTownRoot returns the town whose config names the secrets: hint, else
-// what this process says. The server's environment is never asked: any pane can
-// write it. Empty means unknown, and then nothing is granted.
+// what this process says. Empty means unknown.
 func secretTownRoot(hint string) string {
 	for _, root := range []string{hint, os.Getenv("GT_TOWN_ROOT"), os.Getenv("GT_ROOT")} {
 		if root != "" {
@@ -77,8 +89,7 @@ func secretTownRoot(hint string) string {
 // of the server, hiding those some role may hold and removing the rest. Each
 // existing session gets, in its own environment, those of the server's secrets
 // its role may hold, so that its next respawn still has them. townRoot may be
-// empty; if the town stays unknown, secrets are hidden and none is removed or
-// granted.
+// empty.
 // Without a running server there is nothing to do.
 //
 // Values are read one name at a time and never logged.
@@ -111,7 +122,7 @@ func (t *Tmux) WithholdGlobalSecrets(townRoot string) {
 	// Hide before granting: grantSecrets reads the hidden variables.
 	holdable := config.AllSessionSecretNames(townRoot)
 	for name, value := range visible {
-		if townRoot == "" || slices.Contains(holdable, name) {
+		if slices.Contains(holdable, name) {
 			_, _ = t.run("set-environment", "-g", "-h", name, value)
 		} else {
 			_, _ = t.run("set-environment", "-g", "-u", name)
@@ -131,9 +142,6 @@ func (t *Tmux) WithholdGlobalSecrets(townRoot string) {
 // that it does not matter who starts the session, else, with fromCaller, this
 // process's own. fromCaller is only for a session this process is creating.
 func (t *Tmux) grantSecrets(session, gtRole, townRoot string, fromCaller bool) {
-	if townRoot == "" {
-		return
-	}
 	configured := config.ConfiguredSecretEnvNames(townRoot)
 	for _, name := range envNames(config.SessionSecretAllowlist(gtRole, townRoot)) {
 		// The allowlist can name variables that are not secrets by name.

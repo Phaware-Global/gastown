@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/config"
 )
 
 // The three secrets of the town services, plus one credential of each other
@@ -121,6 +123,137 @@ func waitForFile(t *testing.T, out string) string {
 			t.Fatalf("pane never wrote %s: %v", out, err)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestSecretTownRule is the rule stated at the top of secret_scrub.go.
+func TestSecretTownRule(t *testing.T) {
+	const (
+		model    = "ANTHROPIC_API_KEY"
+		reviewer = "GT_REVIEWER_GITHUB_TOKEN"
+		extra    = "UNRELATED_DEPLOY_PASSWORD" // role_secrets of the real town
+		planted  = "UNRELATED_SERVICE_PAT"     // role_secrets of the planted town
+	)
+	// The names no role holds when the town is unknown.
+	unheld := []string{"GT_TELEGRAPH_GITHUB_SECRET", "GT_TELEGRAPH_JIRA_SECRET", extra, planted}
+
+	cases := []struct {
+		name string
+		role string
+		// which of the starter's variables name the real town
+		townRootVar, rootVar bool
+		want                 []string
+	}{
+		{name: "unknown town, witness", role: "rig/witness", want: []string{model}},
+		{name: "unknown town, polecat", role: "rig/polecats/toast", want: []string{model}},
+		{name: "unknown town, crew", role: "rig/crew/jane",
+			want: []string{model, "GH_TOKEN", "GITHUB_TOKEN", reviewer}},
+		{name: "GT_TOWN_ROOT", role: "rig/witness", townRootVar: true, want: []string{model, extra}},
+		{name: "GT_ROOT", role: "rig/witness", rootVar: true, want: []string{model, extra}},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := scrubTestServer(t)
+			real := townWithRoleSecret(t, "witness", extra)
+			plantGlobalTownRoot(t, tm, townWithRoleSecret(t, "witness", planted))
+			t.Setenv("GT_TOWN_ROOT", "")
+			t.Setenv("GT_ROOT", "")
+			if tc.townRootVar {
+				t.Setenv("GT_TOWN_ROOT", real)
+			}
+			if tc.rootVar {
+				t.Setenv("GT_ROOT", real)
+			}
+			for _, name := range scrubFixtures {
+				_, _ = tm.run("set-environment", "-g", "-u", name)
+				t.Setenv(name, "fixture")
+			}
+
+			// As gt crew at does: a plain session, then a respawn of its pane.
+			session := "gt-scrub-rule-" + string(rune('a'+i))
+			scrubRoles[session] = tc.role
+			_ = tm.KillSession(session)
+			t.Cleanup(func() { _ = tm.KillSession(session) })
+			if err := tm.NewSession(session, t.TempDir()); err != nil {
+				t.Fatalf("NewSession: %v", err)
+			}
+			want := slices.Clone(tc.want)
+			sort.Strings(want)
+			if got := listedNames(t, tm, session, scrubFixtures); !slices.Equal(got, want) {
+				t.Errorf("granted = %v, want %v", got, want)
+			}
+
+			if tc.townRootVar || tc.rootVar {
+				return
+			}
+			seedGlobal(t, tm, scrubFixtures...)
+			tm.WithholdGlobalSecrets("")
+			if got := listedNames(t, tm, "", scrubFixtures); len(got) != 0 {
+				t.Errorf("show-environment -g prints %v", got)
+			}
+			for _, name := range scrubFixtures {
+				_, err := tm.run("show-environment", "-g", "-h", name)
+				if removed := err != nil; removed != slices.Contains(unheld, name) {
+					t.Errorf("%s removed = %v, want %v", name, removed, !removed)
+				}
+			}
+		})
+	}
+}
+
+func townWithRoleSecret(t *testing.T, role, name string) string {
+	t.Helper()
+	town := t.TempDir()
+	path := filepath.Join(town, "settings", "config.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"type":"town-settings","version":1,"role_secrets":{"` + role + `":["` + name + `"]}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return town
+}
+
+// plantGlobalTownRoot writes the server's global GT_TOWN_ROOT, as any pane can.
+func plantGlobalTownRoot(t *testing.T, tm *Tmux, town string) {
+	t.Helper()
+	previous, previousErr := tm.GetGlobalEnvironment("GT_TOWN_ROOT")
+	if err := tm.SetGlobalEnvironment("GT_TOWN_ROOT", town); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if previousErr == nil {
+			_ = tm.SetGlobalEnvironment("GT_TOWN_ROOT", previous)
+		} else {
+			_, _ = tm.run("set-environment", "-g", "-u", "GT_TOWN_ROOT")
+		}
+	})
+}
+
+// Every agent session sets its own GT_TOWN_ROOT, so that no pane takes the
+// server's global one for its own.
+func TestAgentPanesDoNotInheritTheServerTownRoot(t *testing.T) {
+	tm := scrubTestServer(t)
+	town := t.TempDir()
+	plantGlobalTownRoot(t, tm, t.TempDir())
+
+	for i, role := range []string{"mayor", "deacon", "witness", "refinery", "crew", "polecat", "dog", "boot", "reviewer"} {
+		t.Run(role, func(t *testing.T) {
+			env := config.AgentEnv(config.AgentEnvConfig{Role: role, Rig: "rig", AgentName: "toast", TownRoot: town})
+			session := "gt-scrub-pane-" + string(rune('a'+i))
+			out := filepath.Join(t.TempDir(), "root")
+			_ = tm.KillSession(session)
+			t.Cleanup(func() { _ = tm.KillSession(session) })
+			command := `printf %s "$GT_TOWN_ROOT" > ` + out + `.tmp && mv ` + out + `.tmp ` + out + ` && sleep 30`
+			if err := tm.NewSessionWithCommandAndEnv(session, t.TempDir(), command, env); err != nil {
+				t.Fatalf("NewSessionWithCommandAndEnv: %v", err)
+			}
+			if got := waitForFile(t, out); got != town {
+				t.Errorf("pane GT_TOWN_ROOT = %q, want %q", got, town)
+			}
+		})
 	}
 }
 
@@ -363,63 +496,5 @@ func TestScrubbedStarterStillGivesSessionItsSecrets(t *testing.T) {
 	}
 	if got, want := listedNames(t, tm, "gt-scrub-first", scrubFixtures), []string{"ANTHROPIC_API_KEY"}; !slices.Equal(got, want) {
 		t.Errorf("polecat session secrets = %v, want %v", got, want)
-	}
-}
-
-// Any pane can write the server's global GT_TOWN_ROOT, so it never says which
-// allowlist applies. A starter that does not know its town grants nothing.
-func TestServerGlobalTownRootDoesNotChooseTheAllowlist(t *testing.T) {
-	tm := scrubTestServer(t)
-	t.Setenv("GT_TOWN_ROOT", "")
-	t.Setenv("GT_ROOT", "")
-
-	planted := t.TempDir()
-	settings := filepath.Join(planted, "settings", "config.json")
-	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	body := `{"type":"town-settings","version":1,"role_secrets":{"witness":["UNRELATED_DEPLOY_PASSWORD"]}}`
-	if err := os.WriteFile(settings, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	previous, previousErr := tm.GetGlobalEnvironment("GT_TOWN_ROOT")
-	if err := tm.SetGlobalEnvironment("GT_TOWN_ROOT", planted); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if previousErr == nil {
-			_ = tm.SetGlobalEnvironment("GT_TOWN_ROOT", previous)
-		} else {
-			_, _ = tm.run("set-environment", "-g", "-u", "GT_TOWN_ROOT")
-		}
-	})
-	for _, name := range scrubFixtures {
-		_, _ = tm.run("set-environment", "-g", "-u", name)
-		t.Setenv(name, "fixture")
-	}
-
-	session := "gt-scrub-planted"
-	scrubRoles[session] = "rig/witness"
-	_ = tm.KillSession(session)
-	t.Cleanup(func() { _ = tm.KillSession(session) })
-	env := map[string]string{"GT_ROLE": "rig/witness"}
-	if err := tm.NewSessionWithCommandAndEnv(session, t.TempDir(), "sleep 30", env); err != nil {
-		t.Fatalf("NewSessionWithCommandAndEnv: %v", err)
-	}
-	if got := listedNames(t, tm, session, scrubFixtures); len(got) != 0 {
-		t.Errorf("session was granted %v", got)
-	}
-
-	// Secrets on the server are hidden, not removed: without the town's config
-	// there is no telling which some role may hold.
-	seedGlobal(t, tm, scrubFixtures...)
-	tm.WithholdGlobalSecrets("")
-	if got := listedNames(t, tm, "", scrubFixtures); len(got) != 0 {
-		t.Errorf("global environment still holds %v", got)
-	}
-	for _, name := range scrubFixtures {
-		if out, err := tm.run("show-environment", "-g", "-h", name); err != nil || !strings.HasPrefix(out, name+"=") {
-			t.Errorf("%s was removed from the server (err=%v)", name, err)
-		}
 	}
 }
