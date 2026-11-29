@@ -296,3 +296,56 @@ func TestReviewDispatchStalledGh(t *testing.T) {
 		t.Errorf("granted %+v (err %v)", got, err)
 	}
 }
+
+// The proxy refuses to write a grant, but revoking only removes authority, so a
+// proxied re-dispatch must still end the earlier ones.
+func TestProxiedDispatchRevokes(t *testing.T) {
+	stubReviewPRHead(t, "abc123")
+	t.Setenv("GT_PROXY_IDENTITY", "")
+	town := t.TempDir()
+	for name, bead := range map[string]string{"toast": "gt-fix", "nux": "gt-else"} {
+		if err := recordReviewDispatch(town, "gastown/polecats/"+name, bead, 7, "b"); err != nil {
+			t.Fatalf("record: %v", err)
+		}
+	}
+	t.Setenv("GT_PROXY_IDENTITY", "gastown/max")
+	if err := recordReviewDispatch(town, "gastown/polecats/nux", "gt-fix", 7, "b"); err == nil {
+		t.Error("a proxied caller recorded a dispatch")
+	}
+	for _, name := range []string{"toast", "nux"} {
+		if got, err := readReviewDispatch(town, "gastown", name); err != nil || got != nil {
+			t.Errorf("%s still holds %+v (err %v)", name, got, err)
+		}
+	}
+}
+
+// A proxied dispatch with no grant to write has nothing to warn about.
+func TestProxiedDispatchWithoutGrantIsQuiet(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script bd stub")
+	}
+	town := setupHookedBeadTown(t)
+	writeBDStub(t, filepath.Join(town, "bin"), `#!/bin/sh
+case " $* " in
+  *" show "*) echo '[{"title":"Test issue","status":"open","assignee":"","description":""}]' ;;
+esac
+`, "")
+	t.Setenv("GT_PROXY_IDENTITY", "gastown/max")
+	t.Setenv("GT_TEST_ATTACHED_MOLECULE_LOG", filepath.Join(town, "mol.log"))
+
+	for _, target := range []string{"gastown/crew/max", "mayor/", "gastown/polecats/toast"} {
+		var err error
+		var stderr string
+		stdout := captureStdout(t, func() {
+			stderr = captureStderr(t, func() {
+				err = storeDispatchFields(town, target, "gt-test123", beadFieldUpdates{Dispatcher: "gastown/crew/max"})
+			})
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+		if out := stdout + stderr; strings.Contains(out, "will not be published") {
+			t.Errorf("%s: warned about publishing:\n%s", target, out)
+		}
+	}
+}

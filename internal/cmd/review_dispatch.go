@@ -62,12 +62,9 @@ func storeDispatchFields(townRoot, targetAgent, beadID string, updates beadField
 
 // recordReviewDispatch revokes every earlier grant for the bead and for the
 // target, then records what was dispatched to targetAgent, if it is a polecat.
-// A proxied caller is refused: the record is what the proxied agent must not be
-// able to write.
+// A proxied caller may revoke, which only removes authority, but is refused a
+// new record: that is what the proxied agent must not be able to write.
 func recordReviewDispatch(townRoot, targetAgent, beadID string, pr int, branch string) error {
-	if id := os.Getenv("GT_PROXY_IDENTITY"); id != "" {
-		return fmt.Errorf("a review dispatch cannot be recorded through the proxy (caller %s)", id)
-	}
 	// The bead may be leaving another polecat, in any rig.
 	pattern := filepath.ToSlash(polecat.ReviewDispatchPath("*", "*"))
 	held, _ := fs.Glob(os.DirFS(townRoot), pattern) // fails only on a bad pattern
@@ -89,6 +86,9 @@ func recordReviewDispatch(townRoot, targetAgent, beadID string, pr int, branch s
 	}
 	if pr <= 0 || branch == "" {
 		return nil
+	}
+	if id := os.Getenv("GT_PROXY_IDENTITY"); id != "" {
+		return fmt.Errorf("a review dispatch cannot be recorded through the proxy (caller %s)", id)
 	}
 	head, err := reviewPRHead(rigPath, pr)
 	if err != nil {
