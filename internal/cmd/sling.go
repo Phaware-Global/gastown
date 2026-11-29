@@ -975,13 +975,6 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 		return nil
 	}
 
-	// Stop before the bead is hooked, so the old session never sees the work.
-	if restartInfo != nil {
-		if err := stopPolecatForRestartFn(restartInfo); err != nil {
-			return fmt.Errorf("cannot restart %s with the trusted git hooks, not slinging: %w", targetAgent, err)
-		}
-	}
-
 	// Formula-on-bead mode: instantiate formula and bond to original bead
 	if formulaName != "" {
 		fmt.Printf("  Instantiating formula %s...\n", formulaName)
@@ -1042,6 +1035,23 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	}
 	defer assigneeUnlock()
 	hookDir := beads.ResolveHookDir(townRoot, beadID, hookWorkDir)
+	// Stop before the bead is hooked, so the old session never sees the work,
+	// and only once the steps before that have succeeded.
+	restartPending := false
+	if restartInfo != nil {
+		if err := stopPolecatForRestartFn(restartInfo); err != nil {
+			return fmt.Errorf("cannot restart %s with the trusted git hooks, not slinging: %w", targetAgent, err)
+		}
+		restartPending = true
+		defer func() { // a later failure must not leave the polecat without a session
+			if !restartPending {
+				return
+			}
+			if _, err := startPolecatSessionFn(restartInfo); err != nil {
+				style.PrintWarning("%s was stopped and could not be restarted: %v", targetAgent, err)
+			}
+		}()
+	}
 	if err := hookBeadWithRetryFn(beadID, targetAgent, hookDir); err != nil {
 		rollbackSpawnedPolecat("Hook failed")
 		return err
@@ -1152,10 +1162,11 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 		targetPane = pane
 	}
 	if restartInfo != nil {
+		restartPending = false
 		pane, err := startPolecatSessionFn(restartInfo)
 		if err != nil {
 			undoDispatch()
-			return fmt.Errorf("restarting %s with the trusted git hooks: %w", targetAgent, err)
+			return fmt.Errorf("restarting %s with the trusted git hooks (it is now stopped): %w", targetAgent, err)
 		}
 		targetPane = pane
 		freshlySpawned = true // the new session already got its startup nudge

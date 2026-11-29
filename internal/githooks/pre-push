@@ -1,7 +1,7 @@
 #!/bin/bash
 # Installed and overwritten by gt. Do not edit.
 #
-# Blocks, in a polecat session, a push of a branch HEAD is not on, unless
+# Blocks, in a polecat's worktree, a push of a branch HEAD is not on, unless
 # GT_ALLOW_OFFBRANCH_PUSH=1: it pushes a stale ref or nothing at all, stranding
 # the work. Blocks a push to the default branch that makes an integration branch
 # tip newly reachable, unless GT_INTEGRATION_LAND=1 is set, which only
@@ -18,8 +18,15 @@ fi
 
 zero=0000000000000000000000000000000000000000
 
+# The off-branch guard covers the polecat's own worktree only: gt done retries a
+# push from the bare repo or mayor/rig, whose HEAD is elsewhere by design.
+own=
+[[ -n "$GT_POLECAT" && -n "$GT_POLECAT_PATH" ]] &&
+  own=$(unset GIT_DIR GIT_WORK_TREE; git -C "$GT_POLECAT_PATH" rev-parse --absolute-git-dir 2>/dev/null)
+[[ "$own" == "$(git rev-parse --absolute-git-dir)" ]] || own=
+
 while read -r local_ref local_sha remote_ref remote_sha; do
-  if [[ -n "$GT_POLECAT" && "$GT_ALLOW_OFFBRANCH_PUSH" != "1" &&
+  if [[ -n "$own" && "$GT_ALLOW_OFFBRANCH_PUSH" != "1" &&
     "$local_ref" == refs/heads/* && "$local_sha" != "$zero" ]]; then
     head_branch=$(git symbolic-ref --short -q HEAD)
     if [[ -n "$head_branch" && "$head_branch" != "${local_ref#refs/heads/}" ]]; then

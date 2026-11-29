@@ -514,7 +514,7 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 	// BD_DOLT_AUTO_COMMIT, etc. Layer in polecat-session-specific vars.
 	envVars["GT_POLECAT_PATH"] = workDir
 	maps.Copy(envVars, ReviewFixHooksEnv(beads.New(m.rig.BeadsPath()), townRoot,
-		fmt.Sprintf("%s/polecats/%s", m.rig.Name, polecat), opts.ReviewFix))
+		fmt.Sprintf("%s/polecats/%s", m.rig.Name, polecat), workDir, opts.ReviewFix))
 	envVars["GT_TOWN_ROOT"] = townRoot
 	envVars["GT_RUN"] = runID
 	envVars["POLECAT_SLOT"] = fmt.Sprintf("%d", m.polecatSlot(polecat))

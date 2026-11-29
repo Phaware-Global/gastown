@@ -407,7 +407,7 @@ func (d *Daemon) restartSession(sessionName, identity string) error {
 	config.SanitizeAgentEnv(envVars, map[string]string{})
 	if parsed.RoleType == constants.RolePolecat {
 		maps.Copy(envVars, polecat.ReviewFixHooksEnv(beads.New(rigPath), d.config.TownRoot,
-			fmt.Sprintf("%s/polecats/%s", parsed.RigName, parsed.AgentName), false))
+			fmt.Sprintf("%s/polecats/%s", parsed.RigName, parsed.AgentName), workDir, false))
 	}
 
 	// Create session with command as initial process (replaces EnsureSessionFresh + SendKeys).

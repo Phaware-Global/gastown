@@ -24,7 +24,7 @@ type assignedLister interface {
 // other polecats keep their hooks and get nil. dispatched is true when the
 // caller already knows this is a review-fix. A failed lookup is treated as one,
 // so that an unreadable bead cannot let PR-authored hooks run.
-func ReviewFixHooksEnv(l assignedLister, townRoot, assignee string, dispatched bool) map[string]string {
+func ReviewFixHooksEnv(l assignedLister, townRoot, assignee, workDir string, dispatched bool) map[string]string {
 	if !dispatched {
 		var err error
 		dispatched, err = holdsReviewFix(l, assignee)
@@ -36,7 +36,9 @@ func ReviewFixHooksEnv(l assignedLister, townRoot, assignee string, dispatched b
 	if !dispatched {
 		return nil
 	}
-	return githooks.SessionEnv(townRoot)
+	env := githooks.SessionEnv(townRoot)
+	env["GT_POLECAT_PATH"] = workDir // the worktree the trusted pre-push guards
+	return env
 }
 
 func holdsReviewFix(l assignedLister, assignee string) (bool, error) {

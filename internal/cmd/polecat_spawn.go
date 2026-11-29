@@ -42,6 +42,7 @@ type SpawnedPolecatInfo struct {
 	agent   string
 	// reviewFix marks a session started for a review-fix dispatch.
 	reviewFix bool
+	configDir string
 }
 
 // AgentID returns the agent identifier (e.g., "gastown/polecats/Toast")
@@ -499,7 +500,7 @@ func (s *SpawnedPolecatInfo) StartSession() (string, error) {
 
 	// Resolve account
 	accountsPath := constants.MayorAccountsPath(townRoot)
-	claudeConfigDir, _, err := config.ResolveAccountConfigDir(accountsPath, s.account)
+	claudeConfigDir, err := s.runtimeConfigDir(accountsPath)
 	if err != nil {
 		return "", fmt.Errorf("resolving account: %w", err)
 	}

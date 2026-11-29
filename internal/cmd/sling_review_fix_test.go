@@ -196,7 +196,8 @@ func TestReviewFixToAnExistingPolecatRestartsIt(t *testing.T) {
 		reviewPR                  int
 		self                      bool
 		refuse, stopErr, startErr error
-		storeErr                  error
+		storeErr, hookErr         error
+		formulaFails              bool
 		wantEvents                []string
 		wantErr                   string
 	}{
@@ -206,7 +207,9 @@ func TestReviewFixToAnExistingPolecatRestartsIt(t *testing.T) {
 		{name: "cannot restart", reviewPR: 7, refuse: boom, wantErr: "boom"},
 		{name: "own session", reviewPR: 7, self: true, wantErr: "own session"},
 		{name: "stop fails", reviewPR: 7, stopErr: boom, wantEvents: []string{"stop"}, wantErr: "boom"},
-		{name: "cannot record", reviewPR: 7, storeErr: boom, wantEvents: []string{"stop", "hook", "unhook"}, wantErr: "boom"},
+		{name: "cannot record", reviewPR: 7, storeErr: boom, wantEvents: []string{"stop", "hook", "unhook", "start"}, wantErr: "boom"},
+		{name: "hook fails", reviewPR: 7, hookErr: boom, wantEvents: []string{"stop", "hook", "start"}, wantErr: "boom"},
+		{name: "formula fails", reviewPR: 7, formulaFails: true, wantErr: "formula"},
 		{name: "start fails", reviewPR: 7, startErr: boom, wantEvents: []string{"stop", "hook", "start", "unhook"}, wantErr: "boom"},
 	}
 	for _, tt := range tests {
@@ -232,6 +235,26 @@ func TestReviewFixToAnExistingPolecatRestartsIt(t *testing.T) {
 				return pane, tt.startErr
 			}
 			unhookSlungBeadFn = func(string, string) { town.events = append(town.events, "unhook") }
+			if tt.hookErr != nil {
+				hook := hookBeadWithRetryFn
+				hookBeadWithRetryFn = func(a, b, c string) error {
+					_ = hook(a, b, c)
+					return tt.hookErr
+				}
+			}
+			if tt.formulaFails {
+				slingHookRawBead = false
+				writeBDStub(t, filepath.Join(town.root, "bin"), `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    show) echo '[{"id":"gt-abc123","title":"Test issue","status":"open","assignee":"","description":""}]'; exit 0 ;;
+    list) echo '[]'; exit 0 ;;
+    cook|wisp|formula) echo "no such variable" >&2; exit 1 ;;
+  esac
+done
+exit 0
+`, "")
+			}
 			if tt.storeErr != nil {
 				storeFieldsInBeadFn = func(string, beadFieldUpdates) error { return tt.storeErr }
 			}
@@ -350,5 +373,43 @@ exit 0
 	}
 	if !slices.Equal(forced, []bool{false}) {
 		t.Errorf("force = %v, want only an explicit --force to count", forced)
+	}
+}
+
+// A restart keeps the agent and account the running session has, unless the
+// sling names others.
+func TestReviewFixRestartKeepsAgentAndAccount(t *testing.T) {
+	for name, tc := range map[string]struct {
+		agentFlag, accountFlag   string
+		wantAgent, wantConfigDir string
+	}{
+		"from the running session": {wantAgent: "codex", wantConfigDir: "/accounts/second"},
+		"agent flag":               {agentFlag: "gemini", wantAgent: "gemini", wantConfigDir: "/accounts/second"},
+		"account flag":             {accountFlag: "third", wantAgent: "codex"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			town := newReviewFixTown(t)
+			agent, account, env := slingAgent, slingAccount, polecatSessionEnvFn
+			t.Cleanup(func() { slingAgent, slingAccount, polecatSessionEnvFn = agent, account, env })
+			slingAgent, slingAccount = tc.agentFlag, tc.accountFlag
+			polecatSessionEnvFn = func(_, key string) string {
+				return map[string]string{"GT_AGENT": "codex", "CLAUDE_CONFIG_DIR": "/accounts/second"}[key]
+			}
+			info, err := prepareReviewFixRestartFn(town.root, "gastown/polecats/toast", "gt-abc123", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.agent != tc.wantAgent || info.configDir != tc.wantConfigDir || info.account != tc.accountFlag {
+				t.Errorf("agent = %q, configDir = %q, account = %q", info.agent, info.configDir, info.account)
+			}
+			if tc.wantConfigDir == "" {
+				return
+			}
+			// The kept directory wins over the caller's own account.
+			dir, err := info.runtimeConfigDir(filepath.Join(town.root, "mayor", "accounts.json"))
+			if err != nil || dir != tc.wantConfigDir {
+				t.Errorf("runtime config dir = %q, %v; want %q", dir, err, tc.wantConfigDir)
+			}
+		})
 	}
 }

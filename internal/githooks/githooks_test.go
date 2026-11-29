@@ -197,10 +197,11 @@ func TestPrePushRefusesABranchHeadIsNotOn(t *testing.T) {
 		"override":         {localRef: "refs/heads/polecat/b/theirs", localSHA: sha, env: []string{"GT_ALLOW_OFFBRANCH_PUSH=1"}},
 		"landing override": {localRef: "refs/heads/polecat/b/theirs", localSHA: sha, env: []string{"GT_INTEGRATION_LAND=1"}, blocked: true},
 		"not a polecat":    {localRef: "refs/heads/polecat/b/theirs", localSHA: sha, env: []string{"GT_POLECAT="}},
+		"no own worktree":  {localRef: "refs/heads/polecat/b/theirs", localSHA: sha, env: []string{"GT_POLECAT_PATH="}},
 	} {
 		cmd := exec.Command("bash", filepath.Join(dir, prePushName), "origin", "url")
 		cmd.Dir = repo
-		cmd.Env = append(append(os.Environ(), "GT_POLECAT=toast", "GT_ALLOW_OFFBRANCH_PUSH=", "GT_INTEGRATION_LAND="), tc.env...)
+		cmd.Env = append(append(os.Environ(), "GT_POLECAT=toast", "GT_POLECAT_PATH="+repo, "GT_ALLOW_OFFBRANCH_PUSH=", "GT_INTEGRATION_LAND="), tc.env...)
 		remote := "refs/heads/polecat/b/theirs"
 		cmd.Stdin = strings.NewReader(tc.localRef + " " + tc.localSHA + " " + remote + " " + zero + "\n")
 		out, err := cmd.CombinedOutput()

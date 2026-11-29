@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/tmux"
 )
@@ -20,6 +22,10 @@ var (
 	stopPolecatForRestartFn   = stopPolecatForRestart
 	unhookSlungBeadFn         = unhookSlungBead
 	storeFieldsInBeadFn       = storeFieldsInBead
+	polecatSessionEnvFn       = func(session, key string) string {
+		value, _ := tmux.NewTmux().GetEnvironment(session, key)
+		return value // "" when unset
+	}
 )
 
 // isReviewFixSling reports whether a dispatch has the polecat work on an
@@ -40,14 +46,20 @@ func prepareReviewFixRestart(townRoot, agentID, beadID string, force bool) (*Spa
 	if err := refuseBusyPolecat(beads.New(r.BeadsPath()), agentID, beadID, force); err != nil {
 		return nil, err
 	}
-	return &SpawnedPolecatInfo{
+	info := &SpawnedPolecatInfo{
 		RigName:     rigName,
 		PolecatName: name,
 		SessionName: polecat.NewSessionManager(tmux.NewTmux(), r).SessionName(name),
 		account:     slingAccount,
-		agent:       slingAgent,
 		reviewFix:   true,
-	}, nil
+	}
+	// A restart keeps the running session's agent and account unless the sling
+	// names others.
+	info.agent = cmp.Or(slingAgent, polecatSessionEnvFn(info.SessionName, "GT_AGENT"))
+	if slingAccount == "" {
+		info.configDir = polecatSessionEnvFn(info.SessionName, "CLAUDE_CONFIG_DIR")
+	}
+	return info, nil
 }
 
 // refuseBusyPolecat keeps a restart from discarding the session of a polecat
@@ -84,4 +96,13 @@ func stopPolecatForRestart(s *SpawnedPolecatInfo) error {
 	// A leftover heartbeat would describe the old session to the new one.
 	polecat.RemoveSessionHeartbeat(townRoot, s.SessionName)
 	return nil
+}
+
+// runtimeConfigDir is the account config directory the session starts with.
+func (s *SpawnedPolecatInfo) runtimeConfigDir(accountsPath string) (string, error) {
+	if s.configDir != "" {
+		return s.configDir, nil
+	}
+	dir, _, err := config.ResolveAccountConfigDir(accountsPath, s.account)
+	return dir, err
 }

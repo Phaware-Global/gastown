@@ -209,9 +209,9 @@ the polecat is working on something else (`--force` restarts it anyway).
   same, which turns on `extensions.worktreeConfig` for the rig repository.
 - The daemon's workspace sync runs no hooks.
 - The refinery uses `<town>/.runtime/trusted-hooks`, which gt writes itself and
-  which holds only a `pre-push`: the integration-branch landing guard and, for
-  polecats, a refusal to push a branch HEAD is not on. The other checks in a
-  repository's own hooks do not run.
+  which holds only a `pre-push`: the integration-branch landing guard and, in a
+  polecat's worktree, a refusal to push a branch HEAD is not on. The other
+  checks in a repository's own hooks do not run.
 - gt refuses that directory if it is not a real directory, is owned by another
   user, or is group or world writable. The refinery then does not start, and git
   fails in any session built without the guard. Fix the ownership or mode, or

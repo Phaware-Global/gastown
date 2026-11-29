@@ -42,12 +42,15 @@ func TestReviewFixHooksEnv(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("GIT_CONFIG_COUNT", "0")
 			town := t.TempDir()
-			env := ReviewFixHooksEnv(tt.assigned, town, "rig/polecats/a", tt.dispatched)
+			env := ReviewFixHooksEnv(tt.assigned, town, "rig/polecats/a", "/work/a", tt.dispatched)
 			if !tt.trusted {
 				if len(env) != 0 {
 					t.Fatalf("env = %v, want the polecat to keep its hooks", env)
 				}
 				return
+			}
+			if env["GT_POLECAT_PATH"] != "/work/a" {
+				t.Errorf("env = %v, want the worktree the pre-push guard applies to", env)
 			}
 			if env["GIT_CONFIG_KEY_0"] != "core.hooksPath" || env["GIT_CONFIG_VALUE_0"] != githooks.Dir(town) {
 				t.Errorf("env = %v, want hooks from %s", env, githooks.Dir(town))
