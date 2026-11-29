@@ -21,6 +21,7 @@ import (
 	"github.com/steveyegge/gastown/internal/events"
 	"github.com/steveyegge/gastown/internal/git"
 	"github.com/steveyegge/gastown/internal/githooks"
+	"github.com/steveyegge/gastown/internal/hooks"
 	"github.com/steveyegge/gastown/internal/mail"
 	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/style"
@@ -806,7 +807,7 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 	}
 
 	// Parse the session name to get the identity (used for GT_ROLE and beacon)
-	identity, err := session.ParseSessionName(sessionName)
+	identity, err := parseRestartSession(sessionName)
 	if err != nil {
 		return "", fmt.Errorf("cannot parse session name %q: %w", sessionName, err)
 	}
@@ -855,33 +856,33 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 	// 4. run claude with the startup beacon (triggers immediate context loading)
 	// Use exec to ensure clean process replacement.
 	//
-	// Check if current session is using a non-default agent (GT_AGENT env var).
-	// If so, preserve it across handoff by using the override variant.
-	// Fall back to tmux session environment if process env doesn't have it,
-	// since exec env vars may not propagate through all agent runtimes.
-	currentAgent, agentInEnv := os.LookupEnv("GT_AGENT")
-	if !agentInEnv {
-		// GT_AGENT not in process env at all — try tmux session environment
-		// as fallback, since exec env vars may not propagate through all runtimes.
-		t := tmux.NewTmux()
-		if val, err := t.GetEnvironment(sessionName, "GT_AGENT"); err == nil && val != "" {
-			currentAgent = val
+	// Preserve the session's agent (GT_AGENT) across the restart.
+	currentAgent := restartTargetEnv(sessionName, "GT_AGENT")
+
+	var runtimeConfig *config.RuntimeConfig
+	if config.RunsInPRCheckout(simpleRole) {
+		runtimeConfig, err = config.PRCheckoutRuntimeConfig(simpleRole, rigPath, currentAgent)
+		if err != nil {
+			return "", err
 		}
-	}
-	var runtimeCmd string
-	if currentAgent != "" {
-		var err error
-		runtimeCmd, err = config.GetRuntimeCommandWithPromptAndAgentOverride(rigPath, beacon, currentAgent)
+		if identity.Role == session.RoleReviewer {
+			// The settings carry the reviewer's tool guards and the previous
+			// session could have edited them. reviewer.Manager.Start renders
+			// them on every start; a respawn has to as well.
+			settingsFile := config.RoleSettingsFile(runtimeConfig, simpleRole, rigPath)
+			if err := hooks.RenderClaudeSettings(settingsFile, identity.Rig+"/"+simpleRole, simpleRole); err != nil {
+				return "", fmt.Errorf("rendering reviewer settings: %w", err)
+			}
+		}
+	} else {
+		// Role-aware resolution keeps the role_agents model selection and the
+		// role's --settings flag, with or without an agent override.
+		runtimeConfig, err = config.ResolveRoleAgentConfigWithOverride(simpleRole, townRoot, rigPath, currentAgent)
 		if err != nil {
 			return "", fmt.Errorf("resolving agent config: %w", err)
 		}
-	} else if simpleRole != "" {
-		// Preserve role_agents model selection across self-handoff by resolving
-		// runtime command via role-aware config (instead of default-agent lookup).
-		runtimeCmd = config.ResolveRoleAgentConfig(simpleRole, townRoot, rigPath).BuildCommandWithPrompt(beacon)
-	} else {
-		runtimeCmd = config.GetRuntimeCommandWithPrompt(rigPath, beacon)
 	}
+	runtimeCmd := runtimeConfig.BuildCommandWithPrompt(beacon)
 
 	// Add --continue flag to resume the most recent session.
 	// Note: runtimeCmd starts with the command name (e.g., "claude --settings ..."),
@@ -901,22 +902,6 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 	envMap := make(map[string]string)
 	var agentEnv map[string]string // agent config Env (rc.toml [agents.X.env])
 	if gtRole != "" {
-		// When GT_AGENT is set, resolve config with the override so we pick up
-		// the active agent's env (e.g., NODE_OPTIONS from [agents.X.env]).
-		// Otherwise, fall back to role-based resolution.
-		var runtimeConfig *config.RuntimeConfig
-		if currentAgent != "" {
-			rc, _, err := config.ResolveAgentConfigWithOverride(townRoot, rigPath, currentAgent)
-			if err == nil {
-				runtimeConfig = rc
-			} else {
-				runtimeConfig = config.ResolveRoleAgentConfig(simpleRole, townRoot, rigPath)
-			}
-		} else if simpleRole != "" {
-			runtimeConfig = config.ResolveRoleAgentConfig(simpleRole, townRoot, rigPath)
-		} else {
-			runtimeConfig = config.ResolveAgentConfig(townRoot, rigPath)
-		}
 		agentEnv = runtimeConfig.Env
 		envMap["GT_ROLE"] = gtRole
 		envMap["BD_ACTOR"] = gtRole
@@ -946,7 +931,7 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 	// Without this, custom agents that shadow built-in presets (e.g., custom
 	// "codex" running "opencode") would revert to GT_AGENT-based lookup after
 	// handoff, causing false liveness failures.
-	if processNames := os.Getenv("GT_PROCESS_NAMES"); processNames != "" {
+	if processNames := restartTargetEnv(sessionName, "GT_PROCESS_NAMES"); processNames != "" {
 		envMap["GT_PROCESS_NAMES"] = processNames
 	} else if currentAgent != "" {
 		resolved := config.ResolveProcessNames(currentAgent, "")
@@ -999,23 +984,37 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 	return cdPrefix + envCmd, nil
 }
 
+// tmuxSessionEnv reads a variable from a tmux session's environment.
+var tmuxSessionEnv = func(sessionName, key string) (string, error) {
+	return tmux.NewTmux().GetEnvironment(sessionName, key)
+}
+
+// restartTargetEnv returns key as the session being restarted has it. The
+// process environment describes that session only when the caller runs in it;
+// for any other session it describes the caller and is ignored.
+func restartTargetEnv(sessionName, key string) string {
+	if current, err := getCurrentTmuxSession(); err == nil && current == sessionName {
+		if val, ok := os.LookupEnv(key); ok {
+			return val
+		}
+	}
+	val, err := tmuxSessionEnv(sessionName, key)
+	if err != nil {
+		return ""
+	}
+	return val
+}
+
 // updateSessionEnvForHandoff updates the tmux session environment with the
 // agent name and process names for liveness detection. IsAgentAlive reads
 // GT_PROCESS_NAMES from the tmux session env (via tmux show-environment), not
 // from shell exports in the pane. Without this, post-handoff liveness checks
 // would use stale values from the previous agent.
 func updateSessionEnvForHandoff(t *tmux.Tmux, sessionName, agentOverride string) {
-	// Resolve current agent using the same priority as buildRestartCommandWithAgent
-	var currentAgent string
-	if agentOverride != "" {
-		currentAgent = agentOverride
-	} else {
-		currentAgent = os.Getenv("GT_AGENT")
-		if currentAgent == "" {
-			if val, err := t.GetEnvironment(sessionName, "GT_AGENT"); err == nil && val != "" {
-				currentAgent = val
-			}
-		}
+	// Resolve the agent as buildRestartCommandWithOpts does.
+	currentAgent := agentOverride
+	if currentAgent == "" {
+		currentAgent = restartTargetEnv(sessionName, "GT_AGENT")
 	}
 
 	if currentAgent == "" {
@@ -1046,7 +1045,7 @@ func updateSessionEnvForHandoff(t *tmux.Tmux, sessionName, agentOverride string)
 	}
 	if processNames == "" {
 		// Preserve existing value or compute from current agent
-		if pn := os.Getenv("GT_PROCESS_NAMES"); pn != "" {
+		if pn := restartTargetEnv(sessionName, "GT_PROCESS_NAMES"); pn != "" {
 			processNames = pn
 		} else {
 			resolved := config.ResolveProcessNames(currentAgent, "")
@@ -1090,7 +1089,7 @@ func sessionWorkDir(sessionName, townRoot string) (string, error) {
 
 	default:
 		// Parse session name to determine role and resolve paths
-		identity, err := session.ParseSessionName(sessionName)
+		identity, err := parseRestartSession(sessionName)
 		if err != nil {
 			return "", fmt.Errorf("unknown session type: %s (%w)", sessionName, err)
 		}
@@ -1107,6 +1106,8 @@ func sessionWorkDir(sessionName, townRoot string) (string, error) {
 			return fmt.Sprintf("%s/%s/witness", townRoot, identity.Rig), nil
 		case session.RoleRefinery:
 			return fmt.Sprintf("%s/%s/refinery/rig", townRoot, identity.Rig), nil
+		case session.RoleReviewer:
+			return fmt.Sprintf("%s/%s/reviewer/rig", townRoot, identity.Rig), nil
 		case session.RolePolecat:
 			return fmt.Sprintf("%s/%s/polecats/%s", townRoot, identity.Rig, identity.Name), nil
 		case session.RoleDog:
@@ -1117,10 +1118,20 @@ func sessionWorkDir(sessionName, townRoot string) (string, error) {
 	}
 }
 
-// sessionToGTRole converts a session name to a GT_ROLE value.
-// Uses session.ParseSessionName for consistent parsing across the codebase.
-func sessionToGTRole(sessionName string) string {
+// parseRestartSession parses a session name for handoff and respawn.
+// session.ParseSessionName reads "<prefix>-reviewer" as a polecat named
+// "reviewer", which has no directory to restart in.
+func parseRestartSession(sessionName string) (*session.AgentIdentity, error) {
 	identity, err := session.ParseSessionName(sessionName)
+	if err == nil && identity.Role == session.RolePolecat && identity.Name == constants.RoleReviewer {
+		identity.Role, identity.Name = session.RoleReviewer, ""
+	}
+	return identity, err
+}
+
+// sessionToGTRole converts a session name to a GT_ROLE value.
+func sessionToGTRole(sessionName string) string {
+	identity, err := parseRestartSession(sessionName)
 	if err != nil {
 		return ""
 	}

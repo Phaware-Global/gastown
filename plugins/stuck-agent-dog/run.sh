@@ -193,10 +193,14 @@ bead_restartable() {
 #     spawning/working and a new hook no longer matches, so this holds exactly
 #     until the polecat is given other work.
 #
-# Anything else, including a missing or unreadable agent bead, keeps the polecat
-# reportable.
-polecat_agent_description() {
-  local rig="$1" prefix="$2" pcat="$3" id=""
+# Anything else, including a missing agent bead, keeps the polecat reportable.
+
+# Prints the polecat's agent bead as a JSON array, "[]" when there is none. Fails
+# when it cannot be read: the bead may carry the restart hold, so the caller
+# leaves the polecat alone. bd gives a missing bead and a failed read the same
+# stdout, so they are told apart by stderr.
+polecat_agent_json() {
+  local rig="$1" prefix="$2" pcat="$3" id="" out="" errfile="" rc=0
 
   if [ "$rig" = "$prefix" ]; then
     id="$prefix-polecat-$pcat"
@@ -204,10 +208,26 @@ polecat_agent_description() {
     id="$prefix-$rig-polecat-$pcat"
   fi
 
+  errfile=$(mktemp) || return 1
   # Agent beads live in the town DB, not the rig's: a lookup from the rig
   # workdir finds no issue.
-  ( cd "$TOWN_ROOT" 2>/dev/null && bd show "$id" --json 2>/dev/null ) \
-    | jq -r '.[0].description // empty' 2>/dev/null || true
+  if out=$(cd "$TOWN_ROOT" 2>/dev/null && bd show "$id" --json 2>"$errfile"); then
+    printf '%s' "$out" | jq -se 'length == 1 and (.[0] | type) == "array"' >/dev/null 2>&1 || rc=1
+  elif grep -qF "no issue found matching \"$id\"" "$errfile"; then
+    out='[]'
+  else
+    rc=1
+  fi
+  rm -f "$errfile"
+  [ "$rc" -eq 0 ] || return 1
+  printf '%s' "$out"
+}
+
+# A polecat whose agent bead carries the restart-hold label is not restarted,
+# and its session is left as it is. Arguments: session agent_bead_json.
+polecat_restart_held() {
+  printf '%s' "$2" | jq -e '.[0].labels // [] | index("restart-hold")' >/dev/null 2>&1 || return 1
+  log "  SKIP $1: on restart hold"
 }
 
 # Prints the value of a "key: value" line of an agent bead description. Keys are
@@ -224,11 +244,11 @@ agent_field() {
 }
 
 # Succeeds, after logging a SKIP, when the polecat exited cleanly and is only
-# waiting on review. Arguments: session rig prefix polecat hook_bead.
+# waiting on review. Arguments: session agent_bead_json hook_bead.
 polecat_awaiting_review() {
-  local session="$1" hook_bead="$5" desc="" exit_type="" state="" source=""
+  local session="$1" hook_bead="$3" desc="" exit_type="" state="" source=""
 
-  desc=$(polecat_agent_description "$2" "$3" "$4")
+  desc=$(printf '%s' "$2" | jq -r '.[0].description // empty' 2>/dev/null || true)
 
   # A failed push or MR leaves the same markers as a clean exit (exit_type
   # COMPLETED, agent_state idle, last_source_issue set) but the work may exist
@@ -294,10 +314,14 @@ while IFS='|' read -r RIG PREFIX; do
       HOOK_LOC="${HOOK_ROW%%$'\t'*}"
       HOOK_BEAD="${HOOK_ROW#*$'\t'}"
 
-      if [ -n "$HOOK_ROW" ] && bead_restartable "$SESSION_NAME" "$HOOK_LOC" "$HOOK_BEAD" \
-        && ! polecat_awaiting_review "$SESSION_NAME" "$RIG" "$PREFIX" "$PCAT_NAME" "$HOOK_BEAD"; then
-        CRASHED+=("$SESSION_NAME|$RIG|$PCAT_NAME|$HOOK_BEAD")
-        log "  CRASHED: $SESSION_NAME (hook=$HOOK_BEAD)"
+      if [ -n "$HOOK_ROW" ] && bead_restartable "$SESSION_NAME" "$HOOK_LOC" "$HOOK_BEAD"; then
+        if ! AGENT_JSON=$(polecat_agent_json "$RIG" "$PREFIX" "$PCAT_NAME"); then
+          log "  SKIP $SESSION_NAME: hold unreadable (agent bead read failed)"
+        elif ! polecat_restart_held "$SESSION_NAME" "$AGENT_JSON" \
+          && ! polecat_awaiting_review "$SESSION_NAME" "$AGENT_JSON" "$HOOK_BEAD"; then
+          CRASHED+=("$SESSION_NAME|$RIG|$PCAT_NAME|$HOOK_BEAD")
+          log "  CRASHED: $SESSION_NAME (hook=$HOOK_BEAD)"
+        fi
       fi
     else
       # Session alive — check process
@@ -310,8 +334,12 @@ while IFS='|' read -r RIG PREFIX; do
           HOOK_LOC="${HOOK_ROW%%$'\t'*}"
           HOOK_BEAD="${HOOK_ROW#*$'\t'}"
           if [ -n "$HOOK_ROW" ] && bead_restartable "$SESSION_NAME" "$HOOK_LOC" "$HOOK_BEAD"; then
-            STUCK+=("$SESSION_NAME|$RIG|$PCAT_NAME|$HOOK_BEAD|agent_dead")
-            log "  ZOMBIE: $SESSION_NAME (pid=$PANE_PID dead, hook=$HOOK_BEAD)"
+            if ! AGENT_JSON=$(polecat_agent_json "$RIG" "$PREFIX" "$PCAT_NAME"); then
+              log "  SKIP $SESSION_NAME: hold unreadable (agent bead read failed)"
+            elif ! polecat_restart_held "$SESSION_NAME" "$AGENT_JSON"; then
+              STUCK+=("$SESSION_NAME|$RIG|$PCAT_NAME|$HOOK_BEAD|agent_dead")
+              log "  ZOMBIE: $SESSION_NAME (pid=$PANE_PID dead, hook=$HOOK_BEAD)"
+            fi
           fi
         else
           HEALTHY=$((HEALTHY + 1))

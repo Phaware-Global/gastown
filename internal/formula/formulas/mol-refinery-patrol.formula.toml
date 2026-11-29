@@ -108,7 +108,7 @@ When `await-event` outputs `EFFORT: full`, run all steps thoroughly (normal mode
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-refinery-patrol"
-version = 17
+version = 18
 
 [vars]
 [vars.wisp_type]
@@ -1873,9 +1873,9 @@ End of patrol cycle decision. Use the signals from context-check to decide.
 
 Resolve your agent bead ID for this patrol cycle. You MUST replace `<YOUR_RIG>` below with your actual rig name (e.g., `beads`, `town`) before running:
 ```bash
-bd list --label=gt:agent --include-infra --limit=0 --json | jq -r --arg rig "<YOUR_RIG>" 'def says($l): (.description // "") | split("\\n") | any(gsub("^\\\\s+|\\\\s+$"; "") == $l); [.[] | select(.status != "closed") | ((.metadata | objects) // {}) as $m | select(($m.role_type == "refinery" and $m.rig == $rig) or (says("role_type: refinery") and says("rig: " + $rig))) | .id] | if length == 1 then .[0] else error("expected 1 refinery agent bead for rig \\($rig), found \\(length): \\(join(", "))") end'
+(BEADS_DIR="${GT_ROOT:?}/.beads" bd list --label=gt:agent --include-infra --limit=0 --json && bd list --label=gt:agent --include-infra --limit=0 --json) | jq -rs --arg rig "<YOUR_RIG>" 'def says($l): (.description // "") | split("\\n") | any(gsub("^\\\\s+|\\\\s+$"; "") == $l); def found: [.[] | select(.status != "closed") | ((.metadata | objects) // {}) as $m | select(($m.role_type == "refinery" and $m.rig == $rig) or (says("role_type: refinery") and says("rig: " + $rig))) | .id]; (.[0] | found) as $town | if ($town | length) > 0 then $town else (.[1] | found) end | if length == 1 then .[0] else error("expected 1 refinery agent bead for rig \\($rig), found \\(length): \\(join(", "))") end'
 ```
-The lookup matches the role in bead metadata or in the structured description. It must print exactly one bead ID. Otherwise it fails with an error giving the count and the matching IDs: STOP, and escalate with that error. Do not pick one of the IDs yourself. If it reports 0 beads, first verify you substituted `<YOUR_RIG>` correctly. Use the single resolved bead ID as YOUR_AGENT_BEAD in the commands below.
+The lookup reads the town database, where agent beads live, and then the rig database, which some rigs still use; a town match wins. It matches the role in bead metadata or in the structured description. It must print exactly one bead ID. Otherwise it fails with an error giving the count and the matching IDs: STOP, and escalate with that error. Do not pick one of the IDs yourself. If it reports 0 beads, first verify you substituted `<YOUR_RIG>` correctly. Use the single resolved bead ID as YOUR_AGENT_BEAD in the commands below.
 
 Then use await-event to subscribe to the refinery event channel with exponential backoff:
 
