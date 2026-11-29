@@ -129,8 +129,9 @@ It tracks consecutive failures and determines when force-kill is warranted.
 
 The detection protocol:
 1. Send HEALTH_CHECK nudge to the agent
-2. Wait for agent to update their bead (configurable timeout, default 30s)
-3. If no activity update, increment failure counter
+2. Wait for agent to update their bead, or to print output later than the
+   nudge's own echo (configurable timeout, default 30s)
+3. If neither happens, increment failure counter
 4. After N consecutive failures (default 3), recommend force-kill
 
 Exit codes:
@@ -896,8 +897,11 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("sending health check nudge: %w", err)
 	}
 
-	// Get baseline times AFTER sending nudge to avoid false positives.
-	// By sampling after the nudge, we only detect activity caused by our check.
+	// Typing the nudge is itself output, so only output after this counts.
+	echoedBy := time.Now().Add(healthCheckEchoSettle)
+
+	// Get the baseline AFTER sending the nudge, so that only updates made in
+	// response to it count.
 	baselineTime, err := getAgentBeadUpdateTime(townRoot, beadID)
 	if err != nil {
 		// Bead might not exist yet - use current time as baseline
@@ -910,8 +914,6 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 	// after our nudge, the agent is alive and processing — even if it hasn't
 	// updated its bead (e.g., witness agents that respond in prose rather than
 	// via a structured bead-update channel).
-	baselineActivity, activityErr := t.GetSessionActivity(sessionName)
-
 	fmt.Printf("%s Sent HEALTH_CHECK to %s, waiting %s...\n",
 		style.Bold.Render("→"), agent, healthCheckTimeout)
 
@@ -920,38 +922,14 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), healthCheckTimeout)
 	defer cancel()
 
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-
-	responded := false
-
-	for {
-		select {
-		case <-ctx.Done():
-			goto Done
-		case <-ticker.C:
-			// Primary signal: bead update (structured response channel)
+	responded := awaitHealthResponse(ctx, 2*time.Second,
+		func() bool {
 			newTime, err := getAgentBeadUpdateTime(townRoot, beadID)
-			if err == nil && newTime.After(baselineTime) {
-				responded = true
-				goto Done
-			}
+			return err == nil && newTime.After(baselineTime)
+		},
+		func() (time.Time, error) { return t.GetSessionActivity(sessionName) },
+		echoedBy)
 
-			// Secondary signal: tmux session activity (prose/command response)
-			// Agents like the Witness respond to HEALTH_CHECK by running commands
-			// in their session, producing output, but may not update their bead.
-			// Session activity is a reliable liveness signal for these agents.
-			if activityErr == nil {
-				newActivity, err := t.GetSessionActivity(sessionName)
-				if err == nil && newActivity.After(baselineActivity) {
-					responded = true
-					goto Done
-				}
-			}
-		}
-	}
-
-Done:
 	// Record result
 	if responded {
 		agentState.RecordResponse()
@@ -979,6 +957,33 @@ Done:
 	}
 
 	return nil
+}
+
+// healthCheckEchoSettle is how long after a nudge is delivered its echo may
+// still be drawing.
+const healthCheckEchoSettle = 5 * time.Second
+
+// awaitHealthResponse reports whether the agent answers before ctx is done, by
+// either of two signals checked every interval:
+//   - an update of its bead;
+//   - output after echoedBy. Agents such as the Witness respond in prose or by
+//     running commands, without touching their bead.
+func awaitHealthResponse(ctx context.Context, interval time.Duration, beadUpdated func() bool, lastOutput func() (time.Time, error), echoedBy time.Time) bool {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+			if beadUpdated() {
+				return true
+			}
+			if at, err := lastOutput(); err == nil && at.After(echoedBy) {
+				return true
+			}
+		}
+	}
 }
 
 // runDeaconForceKill implements the force-kill command.
