@@ -1641,7 +1641,7 @@ func withRoleSettingsFlag(rc *RuntimeConfig, role, rigPath string) *RuntimeConfi
 		return rc
 	}
 
-	if runsInPRCheckout(role) {
+	if RunsInPRCheckout(role) {
 		rc.Args = addCheckoutIsolationFlags(rc.Args, settingsFile)
 		pinCheckoutTools(rc, role, rigPath)
 		return rc
@@ -2446,7 +2446,7 @@ func BuildStartupCommand(envVars map[string]string, rigPath, prompt string) stri
 	if len(rc.ExecWrapper) == 0 {
 		rc.ExecWrapper = resolveExecWrapper(rigPath)
 	}
-	if runsInPRCheckout(role) {
+	if RunsInPRCheckout(role) {
 		rc.ExecWrapper = pinExecWrapper(rc.ExecWrapper)
 	}
 
@@ -2703,7 +2703,7 @@ func BuildStartupCommandWithAgentOverride(envVars map[string]string, rigPath, pr
 	if len(rc.ExecWrapper) == 0 {
 		rc.ExecWrapper = resolveExecWrapper(rigPath)
 	}
-	if runsInPRCheckout(role) {
+	if RunsInPRCheckout(role) {
 		rc.ExecWrapper = pinExecWrapper(rc.ExecWrapper)
 	}
 
@@ -2740,7 +2740,7 @@ func BuildStartupCommandWithAgentOverride(envVars map[string]string, rigPath, pr
 
 	SanitizeAgentEnv(resolvedEnv, envVars)
 
-	if runsInPRCheckout(role) {
+	if RunsInPRCheckout(role) {
 		if rigPath == "" {
 			return "", fmt.Errorf("refusing to start in a PR checkout: no rig path to locate the %s settings", role)
 		}
