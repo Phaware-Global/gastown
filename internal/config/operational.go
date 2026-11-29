@@ -50,6 +50,7 @@ const (
 	DefaultBootIdleSuppression             = 15 * time.Minute
 	DefaultDeaconGracePeriod               = 5 * time.Minute
 	DefaultRefineryHungThreshold           = 30 * time.Minute
+	DefaultRefineryCommandHungThreshold    = time.Hour
 
 	// Pressure check defaults — fully opt-in. All zero = disabled.
 	// Configure in settings/config.json under operational.daemon to enable.
@@ -413,6 +414,15 @@ func (d *DaemonThresholds) RefineryHungThresholdD() time.Duration {
 		return ParseDurationOrDefault(d.RefineryHungThreshold, DefaultRefineryHungThreshold)
 	}
 	return DefaultRefineryHungThreshold
+}
+
+// RefineryCommandHungThresholdD returns the configured or default silence limit
+// for a refinery that is running a shell command.
+func (d *DaemonThresholds) RefineryCommandHungThresholdD() time.Duration {
+	if d != nil {
+		return ParseDurationOrDefault(d.RefineryCommandHungThreshold, DefaultRefineryCommandHungThreshold)
+	}
+	return DefaultRefineryCommandHungThreshold
 }
 
 // PressureCPUThresholdV returns the configured or default CPU pressure threshold (load per core).

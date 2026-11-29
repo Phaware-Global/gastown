@@ -1113,7 +1113,7 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 			restorePinnedBead(townRoot, beadID, originalAssignee)
 		}
 	}
-	if err := storeFieldsInBeadFn(beadID, fieldUpdates); err != nil {
+	if err := storeDispatchFields(townRoot, targetAgent, beadID, fieldUpdates); err != nil {
 		// A restart reads the review-fix off the bead: unrecorded, it would run
 		// the checkout's hooks.
 		if reviewFix && isPolecatTarget(targetAgent) {

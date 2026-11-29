@@ -383,7 +383,7 @@ func executeSling(params SlingParams) (*SlingResult, error) {
 		ReviewBranch:     params.ReviewBranch,
 	}
 	// Use beadToHook for the update target (may differ from beadID when formula-on-bead)
-	if err := storeFieldsInBeadFn(beadToHook, fieldUpdates); err != nil {
+	if err := storeDispatchFields(townRoot, targetAgent, beadToHook, fieldUpdates); err != nil {
 		// As in runSling: an unrecorded review-fix loses its hooks on restart.
 		if reviewFix {
 			rollbackSlingArtifactsFn(spawnInfo, beadToHook, hookWorkDir, convoyID)

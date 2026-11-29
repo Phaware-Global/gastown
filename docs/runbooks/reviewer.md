@@ -249,9 +249,10 @@ gt reviewer prompt adversarial --pr <N> --sha <head-sha> --round 1 > prompt-adve
 gt reviewer prompt security    --pr <N> --sha <head-sha> --round 1 > prompt-security.txt
 #   → launch one subagent per prompt IN PARALLEL; each returns a PerspectiveResult JSON
 #     saved to perspective-<name>.json
-gt reviewer consolidate perspective-*.json --sha <head-sha> --out findings.json
+gt reviewer consolidate perspective-*.json --sha <head-sha> [--edits edits.json] --out findings.json
 # Findings outside the PR diff are demoted to non-blocking. The diff base is
-# derived automatically; --base-sha <merge-base> overrides it.
+# derived automatically; --base-sha <merge-base> overrides it, and needs
+# --base-reason (shown in the review) when it differs from the derived one.
 gt reviewer post --pr <N> --findings findings.json # the ONLY sanctioned posting path
 gt reviewer done                                    # clear state + self-terminate the session
 ```
@@ -285,6 +286,15 @@ PR, commit, prompt and result hashes, start and end times) to
 result's sha256. A failed pass leaves neither. The review
 sequence above does not depend on this command, and nothing checks the receipts.
 
+The coordinator never edits raw results. Changes go in `consolidate --edits
+<file>` (`gt reviewer consolidate --help` shows the shape): drop with a reason,
+merge, reword, add a note, re-anchor, shorten a verdict, drop an opportunity.
+A merge stays within one file, and edits that would lower a kept finding's
+severity are refused. Each enabled perspective supplies exactly one result. HTML
+in your text posts as literal text.
+Every consolidated finding names its raw ids. The body lists dropped findings
+with reasons, and labels reworded and added text as the reviewer's.
+
 ### Findings JSON shape (consumed by `gt reviewer post`)
 
 ```json
@@ -297,7 +307,8 @@ sequence above does not depend on this command, and nothing checks the receipts.
       "priority": "high", "perspective": "adversarial",
       "title": "one-line summary",
       "body": "explanation with codegraph evidence",
-      "suggestion": "concrete change"
+      "suggestion": "concrete change",
+      "sources": ["adversarial:1"]
     }
   ]
 }
@@ -375,6 +386,17 @@ Code, or if the agent's command or arguments would let the checkout back in
 
 A session already running keeps the arguments it started with: stop it with
 `gt reviewer stop` after upgrading.
+
+The refinery runs in a checkout that can hold a PR branch while it rebases, so
+it is launched with the same flags (its settings file is
+`<rig>/refinery/.claude/settings.json`) and refuses to start for the same
+reasons. Handoff, quota rotation and daemon restarts apply them too; a role
+`start_command` is ignored for both roles.
+
+Polecats are **not** isolated: they use the repository's skills and settings, and
+the branch they check out is normally their own. A polecat that takes over
+another author's branch to fix review comments loads that branch's settings and
+MCP servers. This is an accepted risk for now.
 
 **Known limit:** these flags do not make `CLAUDE.md` or `AGENTS.md` in the
 checkout safe. The reviewer may read them as instructions, and must treat all PR
