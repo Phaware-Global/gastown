@@ -1479,6 +1479,20 @@ func ResolveRoleAgentConfig(role, townRoot, rigPath string) *RuntimeConfig {
 	return withRoleSettingsFlag(rc, role, rigPath)
 }
 
+// ResolveRoleAgentConfigWithOverride is ResolveRoleAgentConfig for a session of
+// role that runs agentOverride instead of the role's configured agent. An empty
+// agentOverride means the configured agent.
+func ResolveRoleAgentConfigWithOverride(role, townRoot, rigPath, agentOverride string) (*RuntimeConfig, error) {
+	if agentOverride == "" {
+		return ResolveRoleAgentConfig(role, townRoot, rigPath), nil
+	}
+	rc, _, err := ResolveAgentConfigWithOverride(townRoot, rigPath, agentOverride)
+	if err != nil {
+		return nil, err
+	}
+	return withRoleSettingsFlag(rc, role, rigPath), nil
+}
+
 // tryResolveNamedAgent attempts to resolve a named agent through the custom agent
 // and standard lookup pipelines. Returns the resolved config with ResolvedAgent set,
 // or nil if validation fails. The warnPrefix is used in the fallback warning message
@@ -1626,12 +1640,23 @@ func isClaudeAgent(rc *RuntimeConfig) bool {
 // settings directory differs from the session working directory. Claude Code
 // resolves project-level settings from its working directory only; the --settings
 // flag tells it where to find them when they live in a parent directory.
+// Roles that run in a PR checkout also get the isolation flags.
 func withRoleSettingsFlag(rc *RuntimeConfig, role, rigPath string) *RuntimeConfig {
 	if rc == nil || rigPath == "" {
 		return rc
 	}
 
 	if !isClaudeAgent(rc) {
+		return rc
+	}
+
+	settingsFile := RoleSettingsFile(rc, role, rigPath)
+	if settingsFile == "" {
+		return rc
+	}
+
+	if RunsInPRCheckout(role) {
+		rc.Args = addCheckoutIsolationFlags(rc.Args, settingsFile)
 		return rc
 	}
 
@@ -1642,14 +1667,21 @@ func withRoleSettingsFlag(rc *RuntimeConfig, role, rigPath string) *RuntimeConfi
 		}
 	}
 
+	rc.Args = append(rc.Args, "--settings", settingsFile)
+	return rc
+}
+
+// RoleSettingsFile returns the settings file a role's session is launched with,
+// or "" for roles that load it from their working directory.
+func RoleSettingsFile(rc *RuntimeConfig, role, rigPath string) string {
 	settingsDir := RoleSettingsDir(role, rigPath)
 	if settingsDir == "" {
-		return rc
+		return ""
 	}
 
 	hooksDir := ".claude"
 	settingsFile := "settings.json"
-	if rc.Hooks != nil {
+	if rc != nil && rc.Hooks != nil {
 		if rc.Hooks.Dir != "" {
 			hooksDir = rc.Hooks.Dir
 		}
@@ -1658,8 +1690,7 @@ func withRoleSettingsFlag(rc *RuntimeConfig, role, rigPath string) *RuntimeConfi
 		}
 	}
 
-	rc.Args = append(rc.Args, "--settings", filepath.Join(settingsDir, hooksDir, settingsFile))
-	return rc
+	return filepath.Join(settingsDir, hooksDir, settingsFile)
 }
 
 // RoleSettingsDir returns the shared settings directory for roles whose session
@@ -1667,7 +1698,7 @@ func withRoleSettingsFlag(rc *RuntimeConfig, role, rigPath string) *RuntimeConfi
 // roles where settings and session directory are the same (mayor, deacon).
 func RoleSettingsDir(role, rigPath string) string {
 	switch role {
-	case constants.RoleCrew, constants.RoleWitness, constants.RoleRefinery:
+	case constants.RoleCrew, constants.RoleWitness, constants.RoleRefinery, constants.RoleReviewer:
 		return filepath.Join(rigPath, role)
 	case constants.RolePolecat:
 		return filepath.Join(rigPath, "polecats")
@@ -2274,43 +2305,6 @@ func GetRuntimeCommandWithAgentOverride(rigPath, agentOverride string) (string, 
 	return rc.BuildCommand(), nil
 }
 
-// GetRuntimeCommandWithPrompt returns the full command with an initial prompt.
-func GetRuntimeCommandWithPrompt(rigPath, prompt string) string {
-	if rigPath == "" {
-		// Try to detect town root from cwd for town-level agents (mayor, deacon)
-		townRoot, err := findTownRootFromCwd()
-		if err != nil {
-			return DefaultRuntimeConfig().BuildCommandWithPrompt(prompt)
-		}
-		return ResolveAgentConfig(townRoot, "").BuildCommandWithPrompt(prompt)
-	}
-	townRoot := filepath.Dir(rigPath)
-	return ResolveAgentConfig(townRoot, rigPath).BuildCommandWithPrompt(prompt)
-}
-
-// GetRuntimeCommandWithPromptAndAgentOverride returns the full command with an initial prompt,
-// using agentOverride if non-empty.
-func GetRuntimeCommandWithPromptAndAgentOverride(rigPath, prompt, agentOverride string) (string, error) {
-	if rigPath == "" {
-		townRoot, err := findTownRootFromCwd()
-		if err != nil {
-			return DefaultRuntimeConfig().BuildCommandWithPrompt(prompt), nil
-		}
-		rc, _, resolveErr := ResolveAgentConfigWithOverride(townRoot, "", agentOverride)
-		if resolveErr != nil {
-			return "", resolveErr
-		}
-		return rc.BuildCommandWithPrompt(prompt), nil
-	}
-
-	townRoot := filepath.Dir(rigPath)
-	rc, _, err := ResolveAgentConfigWithOverride(townRoot, rigPath, agentOverride)
-	if err != nil {
-		return "", err
-	}
-	return rc.BuildCommandWithPrompt(prompt), nil
-}
-
 // findTownRootFromCwd locates the town root by walking up from cwd.
 // It looks for the mayor/town.json marker file.
 // Returns empty string and no error if not found (caller should use defaults).
@@ -2715,6 +2709,15 @@ func BuildStartupCommandWithAgentOverride(envVars map[string]string, rigPath, pr
 	}
 
 	SanitizeAgentEnv(resolvedEnv, envVars)
+
+	if RunsInPRCheckout(role) {
+		if rigPath == "" {
+			return "", fmt.Errorf("refusing to start in a PR checkout: no rig path to locate the %s settings", role)
+		}
+		if err := verifyCheckoutIsolation(rc, resolvedEnv, RoleSettingsFile(rc, role, rigPath)); err != nil {
+			return "", err
+		}
+	}
 
 	var cmd string
 	if runtime.GOOS == "windows" {
