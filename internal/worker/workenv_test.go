@@ -651,3 +651,32 @@ func TestContainerRunning_NeedsAPositiveAnswer(t *testing.T) {
 		assert.Equal(t, tc.wantErr, err != nil, tc.script)
 	}
 }
+
+// TestWorkEnv_ContainerIDIsSafeToReadDuringPrepare: the service publishes a
+// session's WorkEnv before Prepare runs and persists every session's container
+// ID on any session's events, so the ID is read while Prepare is writing it.
+// Run under -race.
+func TestWorkEnv_ContainerIDIsSafeToReadDuringPrepare(t *testing.T) {
+	docker, _, _ := fakeDocker(t)
+	w, err := NewWorkEnv(testWorkEnvConfig(t, docker))
+	require.NoError(t, err)
+
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	readers.Add(1)
+	go func() {
+		defer readers.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = w.ContainerID()
+			}
+		}
+	}()
+	require.NoError(t, w.Prepare(context.Background()))
+	close(stop)
+	readers.Wait()
+	assert.Equal(t, "deadbeefcafe", w.ContainerID())
+}

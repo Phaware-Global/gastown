@@ -396,3 +396,65 @@ func TestExec_EndSweepsTheProcessGroupWhereTheLeaderIsHeld(t *testing.T) {
 	require.Eventually(t, func() bool { return !pidAlive(child) }, 10*time.Second, 20*time.Millisecond,
 		"a process the agent left in its group must be killed when the exec ends")
 }
+
+// TestEnd_DoesNotWaitOnAStalledLauncher: with detach timeout 0 the ring makes
+// the agent wait for its attached launcher. A launcher that has stopped
+// reading holds its frame write for up to frameWriteTimeout, the pump stops
+// draining the terminal, and an agent flooding a pty cannot finish exiting
+// while its output sits unread. The end routine must free the pump, or it
+// gives up before the agent can die and leaves an unreaped process behind a
+// failure it then repeats forever.
+func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
+	svc, err := New(Config{
+		WorkerID:   "test-worker",
+		Token:      "t0k",
+		StateDir:   filepath.Join(t.TempDir(), "state"),
+		ProxyURL:   "http://127.0.0.1:1", // never dialed
+		ExecBuffer: 4096,
+	})
+	require.NoError(t, err)
+
+	// A launcher that never reads: net.Pipe has no buffer, so the stream's
+	// first frame write parks until its deadline.
+	launcher, wk := net.Pipe()
+	t.Cleanup(func() { _ = launcher.Close(); _ = wk.Close() })
+	c := &connState{codec: sockproto.NewCodec(wk), nc: wk}
+	sess := &session{}
+	go func() {
+		_ = svc.streamExec(context.Background(), c, sess,
+			&sockproto.Message{Session: "s", Argv: []string{"sh", "-c", "while :; do echo 0123456789012345678901234567890123456789; done"},
+				TTY: true, Cols: 80, Rows: 24}, t.TempDir(), "", "")
+	}()
+	var x *agentExec
+	require.Eventually(t, func() bool {
+		svc.mu.Lock()
+		x = sess.exec
+		svc.mu.Unlock()
+		return x != nil && isClosed(x.startDone)
+	}, 10*time.Second, 10*time.Millisecond)
+	pid := x.cmd.Process.Pid
+	// The ring is full and the pump is waiting on the stalled reader.
+	require.Eventually(t, func() bool {
+		a := x.ring.produced()
+		time.Sleep(200 * time.Millisecond)
+		return a > 0 && a == x.ring.produced()
+	}, 10*time.Second, 10*time.Millisecond, "the agent's output never backed up behind the launcher")
+
+	done := make(chan error, 1)
+	go func() { done <- x.end() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err, "the end routine must not fail because a launcher has stalled")
+	case <-time.After(execWaitDelay + ptyWaitGrace + 20*time.Second):
+		t.Fatal("the end routine never returned")
+	}
+	assert.False(t, pidAlive(pid), "the agent must be gone and reaped")
+}
+
+// A negative detach timeout means what 0 means, everywhere.
+func TestNew_NegativeDetachTimeoutIsZero(t *testing.T) {
+	svc, err := New(Config{StateDir: filepath.Join(t.TempDir(), "state"), ProxyURL: "http://127.0.0.1:1",
+		DetachTimeout: -time.Second})
+	require.NoError(t, err)
+	assert.Zero(t, svc.cfg.DetachTimeout)
+}

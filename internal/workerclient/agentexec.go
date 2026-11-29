@@ -437,6 +437,10 @@ func (x *agentExec) end() error {
 		x.s.mu.Lock()
 		x.ending = true
 		x.s.mu.Unlock()
+		// From here the output pumps must never wait for a launcher: one that
+		// has stalled holds its write for up to frameWriteTimeout, longer than
+		// the routine waits for the agent to go.
+		x.ring.release()
 		if x.container != "" {
 			close(x.endReq)
 			<-x.queueDone
@@ -547,7 +551,10 @@ func (x *agentExec) containerKill(sig string) error {
 	if err == nil && bytes.Contains(out, []byte(nonce)) {
 		return nil
 	}
-	if running, ierr := worker.ContainerRunning(ctx, "", x.container); ierr == nil && !running {
+	// Its own deadline: the one above is spent when the exec timed out.
+	ictx, icancel := context.WithTimeout(context.Background(), containerCmdTimeout)
+	defer icancel()
+	if running, ierr := worker.ContainerRunning(ictx, "", x.container); ierr == nil && !running {
 		return nil
 	}
 	return fmt.Errorf("kill -%s in work container %s: outcome unknown: %v: %s", sig, x.container, err, strings.TrimSpace(string(out)))

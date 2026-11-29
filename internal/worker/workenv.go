@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // WorkEnv prepares and supervises the polecat's CONTAINER-mode execution
@@ -27,6 +28,10 @@ import (
 type WorkEnv struct {
 	cfg  WorkEnvConfig
 	name string
+
+	// idMu guards id: Prepare sets it while other goroutines may already be
+	// asking for it (the service persists every session, ready or not).
+	idMu sync.Mutex
 	id   string // container ID, once Prepare has started one
 }
 
@@ -167,14 +172,18 @@ func (w *WorkEnv) ContainerName() string { return w.name }
 // session of the polecat reuses, the ID addresses this container only: a late
 // command for a container that has since been replaced fails on it and
 // reaches nothing.
-func (w *WorkEnv) ContainerID() string { return w.id }
+func (w *WorkEnv) ContainerID() string {
+	w.idMu.Lock()
+	defer w.idMu.Unlock()
+	return w.id
+}
 
 // ref is how this WorkEnv addresses its container: by ID once it has started
 // one. Before that there is no container of its own, and the name can only
 // be a leftover that Prepare would replace anyway.
 func (w *WorkEnv) ref() string {
-	if w.id != "" {
-		return w.id
+	if id := w.ContainerID(); id != "" {
+		return id
 	}
 	return w.name
 }
@@ -314,7 +323,9 @@ while :; do sleep 60 & wait $!; done
 	if id == "" {
 		return fmt.Errorf("start idle work container: docker printed no container id")
 	}
+	w.idMu.Lock()
 	w.id = id
+	w.idMu.Unlock()
 
 	if err := w.preflight(ctx); err != nil {
 		// Fail fast BEFORE any agent launch (§6.3), and don't leave the

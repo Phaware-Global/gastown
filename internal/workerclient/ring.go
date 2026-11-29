@@ -127,6 +127,16 @@ func (r *outRing) detachReader() {
 	r.mu.Unlock()
 }
 
+// release stops append waiting for a reader, for good. An exec that is being
+// ended must have its terminal drained whatever its launcher is doing: a pty
+// child cannot finish exiting while its output sits unread.
+func (r *outRing) release() {
+	r.mu.Lock()
+	r.hold = false
+	r.cond.Broadcast()
+	r.mu.Unlock()
+}
+
 // close marks the end of the output. Idempotent.
 func (r *outRing) close() {
 	r.mu.Lock()

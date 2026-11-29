@@ -385,3 +385,31 @@ func TestContainerExec_DroppedStreamStillTermsTheAgent(t *testing.T) {
 	require.Eventually(t, func() bool { return sessionExec(svc) == nil }, 10*time.Second, 20*time.Millisecond)
 	assert.Equal(t, -1, indexOf(fakeDockerLog(t, dockerDir), "stop -t 30"), "ending the agent leaves the container running")
 }
+
+// TestContainerKill_InspectHasItsOwnDeadline: when the in-container kill hangs
+// to its deadline, docker may still be able to say that the container is not
+// running — which is positive evidence that there is nothing to kill. The
+// question must not be asked on the deadline the hung command already spent.
+func TestContainerKill_InspectHasItsOwnDeadline(t *testing.T) {
+	prev := containerCmdTimeout
+	containerCmdTimeout = 2 * time.Second
+	t.Cleanup(func() { containerCmdTimeout = prev })
+
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$1" in
+  exec) exec sleep 30 ;;
+  inspect) echo ` + "`cat " + dir + "/running`" + ` ;;
+esac
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	x := &agentExec{container: "cid1"}
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "running"), []byte("false\n"), 0644))
+	assert.NoError(t, x.containerKill("KILL"), "a container docker reports as not running has nothing to kill")
+
+	// Still running: a command that timed out is an unknown outcome.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "running"), []byte("true\n"), 0644))
+	assert.Error(t, x.containerKill("KILL"))
+}

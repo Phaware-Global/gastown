@@ -199,6 +199,9 @@ func New(cfg Config) (*Service, error) {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 1
 	}
+	if cfg.DetachTimeout < 0 {
+		cfg.DetachTimeout = 0
+	}
 	if len(cfg.ExecModes) == 0 {
 		cfg.ExecModes = []string{"native"}
 	}
