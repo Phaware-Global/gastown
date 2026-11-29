@@ -936,10 +936,16 @@ Polecat: furiosa
 Patrol-Cycle: hq-wisp-ku6
 ```
 
-After running the litmus test against the body and revising as needed, build and create:
+After running the litmus test against the body and revising as needed, build and create.
+
+Run the whole block below as ONE Bash call. The temp directory is shared by every agent on
+the host, and a refused tool call writes nothing: `mktemp` gives a path no other write has
+used, and the non-empty check stops before a missing body is published. Never write the body
+to a fixed or generic file name. If the block stops with an error, rerun all of it.
 
 ```bash
-cat > /tmp/pr-body-<issue-id>.md <<'EOF'
+BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/pr-body-<issue-id>.XXXXXX") || { echo "ERROR: mktemp failed; PR not created" >&2; exit 1; }
+cat > "$BODY_FILE" <<'EOF' || { echo "ERROR: writing $BODY_FILE failed; PR not created" >&2; exit 1; }
 ## Problem
 
 <plain-English description of the user/operator-visible problem this PR addresses. Concrete enough that a reviewer outside this town understands what's broken or missing.>
@@ -958,12 +964,13 @@ Design-Ref: <G-number if this PR closes a design-ledger entry; omit if none>
 Polecat: <polecat name>
 Patrol-Cycle: <patrol cycle ID, e.g. hq-wisp-ku6>
 EOF
+[ -s "$BODY_FILE" ] || { echo "ERROR: PR body file $BODY_FILE is empty; PR not created" >&2; exit 1; }
 
 PR_JSON=$({{ cmd }} refinery pr create \
   --branch <polecat-branch> \
   --base <merge-target> \
   --title "<issue-title> (<issue-id>)" \
-  --body-file /tmp/pr-body-<issue-id>.md \
+  --body-file "$BODY_FILE" \
   --mr $MR \
   --json)
 PR=$(echo "$PR_JSON" | jq -r .number)

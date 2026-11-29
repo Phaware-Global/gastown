@@ -740,11 +740,13 @@ func printCommandSubstitutionBlock(match commandSubstitutionMatch, command strin
 		fmt.Fprintln(os.Stderr, "║  No file/stdin variant exists yet for the other text flags             ║")
 		fmt.Fprintln(os.Stderr, "║  (--append-notes, --notes, --acceptance, --title, ...) — rewrite the   ║")
 		fmt.Fprintln(os.Stderr, "║  text without the backtick/$(...) construct instead.                   ║")
+		printUniqueTextFileAdvice()
 	} else {
 		fmt.Fprintln(os.Stderr, "║  Safe form: use the Write tool to save the text to a real file, then   ║")
 		fmt.Fprintln(os.Stderr, "║  redirect it into --stdin — preferred because it does not depend on    ║")
 		fmt.Fprintln(os.Stderr, "║  how this command line gets parsed:                                    ║")
 		fmt.Fprintln(os.Stderr, "║    gt <command> ... --stdin < <path>                                   ║")
+		printUniqueTextFileAdvice()
 	}
 	if match.flag == positionalArgLabel {
 		fmt.Fprintln(os.Stderr, "║                                                                        ║")
@@ -757,4 +759,11 @@ func printCommandSubstitutionBlock(match commandSubstitutionMatch, command strin
 	}
 	fmt.Fprintln(os.Stderr, "╚════════════════════════════════════════════════════════════════════════╝")
 	fmt.Fprintln(os.Stderr, "")
+}
+
+// printUniqueTextFileAdvice warns that a refused write leaves whatever another
+// agent last stored at a shared path, which the next command would then publish.
+func printUniqueTextFileAdvice() {
+	fmt.Fprintln(os.Stderr, "║  Use a new file name for each write (include the bead ID), never a     ║")
+	fmt.Fprintln(os.Stderr, "║  shared one. If the write is refused, do not pass that path on.        ║")
 }

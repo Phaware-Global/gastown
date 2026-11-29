@@ -98,7 +98,7 @@ Examples:
     --title "Add widget (gt-abc)" --body "Closes gt-abc"
 
   gt refinery pr create --branch polecat/nux --base main \
-    --title "Add widget (gt-abc)" --body-file /tmp/pr-body.md --mr gt-mr-xyz --json`,
+    --title "Add widget (gt-abc)" --body-file "$BODY_FILE" --mr gt-mr-xyz --json`,
 	RunE: runRefineryPrCreate,
 }
 

@@ -342,6 +342,12 @@ bd update <issue-id> --design "<structured findings>"
 
 If your session dies before persisting, the work is lost forever.
 
+**Text files for `--design-file`, `--body-file` or a PR body:** the temp directory is
+shared by every agent on the host. Give each write a new path (`mktemp`, or a name holding
+the bead ID and a fresh suffix), never a generic one. A refused tool call writes nothing, so
+check the file is non-empty and holds the text you just wrote before passing it on; if not,
+stop and write it again under a new path.
+
 **Report-only tasks** (audits, reviews, research): your findings ARE the
 deliverable. No code to commit. You MUST persist findings to the bead.
 Use `gt done --cleanup-status clean` when completing with no code changes.
