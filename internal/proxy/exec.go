@@ -80,6 +80,14 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	argv := append([]string(nil), req.Argv...)
 	envOverride := []string(nil)
 	argv, envOverride = s.rewriteBDCreateRepo(argv)
+	// Checked after the rewrite, which consumes a --repo that names a rig: any
+	// --repo still present is a host path.
+	if cmd0 == "bd" {
+		if err := checkBDArgv(argv); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+	}
 	// Use the resolved absolute binary path to prevent PATH hijacking after startup.
 	if resolved, ok := s.resolvedPaths[cmd0]; ok {
 		argv[0] = resolved

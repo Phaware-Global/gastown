@@ -2147,6 +2147,94 @@ func TestGetSessionActivity_NonexistentSession(t *testing.T) {
 	}
 }
 
+// A detached session's own activity time stays at its creation, so the output
+// of every window has to count.
+func TestGetSessionActivity_FollowsOutput(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-activity-output"
+	_ = tm.KillSession(sessionName)
+	if err := tm.NewSessionWithCommand(sessionName, "", "cat"); err != nil {
+		t.Fatalf("NewSessionWithCommand: %v", err)
+	}
+	defer func() { _ = tm.KillSession(sessionName) }()
+	created, err := tm.GetSessionCreatedUnix(sessionName)
+	if err != nil {
+		t.Fatalf("GetSessionCreatedUnix: %v", err)
+	}
+	// The window with the output below is not the current one.
+	if _, err := tm.run("new-window", "-t", sessionName, "sleep 60"); err != nil {
+		t.Fatalf("new-window: %v", err)
+	}
+	// tmux reports whole seconds.
+	time.Sleep(2100 * time.Millisecond)
+	if _, err := tm.run("send-keys", "-t", sessionName+":^", "output", "Enter"); err != nil {
+		t.Fatalf("send-keys: %v", err)
+	}
+
+	var activity time.Time
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if activity, err = tm.GetSessionActivity(sessionName); err != nil {
+			t.Fatalf("GetSessionActivity: %v", err)
+		}
+		if activity.Unix() >= created+2 {
+			return
+		}
+	}
+	t.Errorf("activity = %d, want at least 2s after creation (%d)", activity.Unix(), created)
+}
+
+func TestGetSessionActivity_IgnoresSideWindows(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-activity-side"
+	_ = tm.KillSession(sessionName)
+	if err := tm.NewSessionWithCommand(sessionName, "", "cat"); err != nil {
+		t.Fatalf("NewSessionWithCommand: %v", err)
+	}
+	defer func() { _ = tm.KillSessionWithProcesses(sessionName) }()
+	// The agent window runs cat and says nothing.
+	if err := tm.SetEnvironment(sessionName, "GT_PROCESS_NAMES", "cat"); err != nil {
+		t.Fatalf("SetEnvironment: %v", err)
+	}
+	// A side window, current like one an operator just opened, keeps printing.
+	if _, err := tm.run("new-window", "-t", sessionName, "while :; do echo feed; sleep 0.2; done"); err != nil {
+		t.Fatalf("new-window: %v", err)
+	}
+	// tmux reports whole seconds.
+	time.Sleep(4 * time.Second)
+
+	if got := tm.CheckSessionHealth(sessionName, 2*time.Second); got != AgentHung {
+		t.Errorf("CheckSessionHealth = %v, want %v", got, AgentHung)
+	}
+}
+
+func TestHasRunningShellCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("reads the process tree with pgrep and ps")
+	}
+	tm := newTestTmux(t)
+	tests := []struct {
+		name, command string
+		want          bool
+	}{
+		{"agent running a command", `sh -c 'sleep 60; :' /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh; :`, true},
+		{"agent with only helper processes", `sh -c 'sleep 60; :' mcp-server; :`, false},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sessionName := fmt.Sprintf("gt-test-shellcmd-%d", i)
+			_ = tm.KillSession(sessionName)
+			if err := tm.NewSessionWithCommand(sessionName, "", tt.command); err != nil {
+				t.Fatalf("NewSessionWithCommand: %v", err)
+			}
+			defer func() { _ = tm.KillSessionWithProcesses(sessionName) }()
+			time.Sleep(500 * time.Millisecond) // let the children start
+			if got := tm.HasRunningShellCommand(sessionName); got != tt.want {
+				t.Errorf("HasRunningShellCommand = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestNewSessionSet(t *testing.T) {
 	// Test creating SessionSet from names
 	names := []string{"session-a", "session-b", "session-c"}

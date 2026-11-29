@@ -289,7 +289,7 @@ func runSlingFormula(ctx context.Context, args []string) error {
 		AttachedFormula: formulaName,
 		FormulaVars:     strings.Join(slingVars, "\n"),
 	}
-	if err := storeFieldsInBead(wispRootID, fieldUpdates); err != nil {
+	if err := storeDispatchFields(townRoot, targetAgent, wispRootID, fieldUpdates); err != nil {
 		fmt.Printf("%s Could not store fields in bead: %v\n", style.Dim.Render("Warning:"), err)
 	} else if slingArgs != "" {
 		fmt.Printf("%s Args stored in bead (durable)\n", style.Bold.Render("✓"))

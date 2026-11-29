@@ -1479,6 +1479,20 @@ func ResolveRoleAgentConfig(role, townRoot, rigPath string) *RuntimeConfig {
 	return withRoleSettingsFlag(rc, role, rigPath)
 }
 
+// ResolveRoleAgentConfigWithOverride is ResolveRoleAgentConfig for a session of
+// role that runs agentOverride instead of the role's configured agent. An empty
+// agentOverride means the configured agent.
+func ResolveRoleAgentConfigWithOverride(role, townRoot, rigPath, agentOverride string) (*RuntimeConfig, error) {
+	if agentOverride == "" {
+		return ResolveRoleAgentConfig(role, townRoot, rigPath), nil
+	}
+	rc, _, err := ResolveAgentConfigWithOverride(townRoot, rigPath, agentOverride)
+	if err != nil {
+		return nil, err
+	}
+	return withRoleSettingsFlag(rc, role, rigPath), nil
+}
+
 // tryResolveNamedAgent attempts to resolve a named agent through the custom agent
 // and standard lookup pipelines. Returns the resolved config with ResolvedAgent set,
 // or nil if validation fails. The warnPrefix is used in the fallback warning message
@@ -2290,43 +2304,6 @@ func GetRuntimeCommandWithAgentOverride(rigPath, agentOverride string) (string, 
 		return "", err
 	}
 	return rc.BuildCommand(), nil
-}
-
-// GetRuntimeCommandWithPrompt returns the full command with an initial prompt.
-func GetRuntimeCommandWithPrompt(rigPath, prompt string) string {
-	if rigPath == "" {
-		// Try to detect town root from cwd for town-level agents (mayor, deacon)
-		townRoot, err := findTownRootFromCwd()
-		if err != nil {
-			return DefaultRuntimeConfig().BuildCommandWithPrompt(prompt)
-		}
-		return ResolveAgentConfig(townRoot, "").BuildCommandWithPrompt(prompt)
-	}
-	townRoot := filepath.Dir(rigPath)
-	return ResolveAgentConfig(townRoot, rigPath).BuildCommandWithPrompt(prompt)
-}
-
-// GetRuntimeCommandWithPromptAndAgentOverride returns the full command with an initial prompt,
-// using agentOverride if non-empty.
-func GetRuntimeCommandWithPromptAndAgentOverride(rigPath, prompt, agentOverride string) (string, error) {
-	if rigPath == "" {
-		townRoot, err := findTownRootFromCwd()
-		if err != nil {
-			return DefaultRuntimeConfig().BuildCommandWithPrompt(prompt), nil
-		}
-		rc, _, resolveErr := ResolveAgentConfigWithOverride(townRoot, "", agentOverride)
-		if resolveErr != nil {
-			return "", resolveErr
-		}
-		return rc.BuildCommandWithPrompt(prompt), nil
-	}
-
-	townRoot := filepath.Dir(rigPath)
-	rc, _, err := ResolveAgentConfigWithOverride(townRoot, rigPath, agentOverride)
-	if err != nil {
-		return "", err
-	}
-	return rc.BuildCommandWithPrompt(prompt), nil
 }
 
 // findTownRootFromCwd locates the town root by walking up from cwd.

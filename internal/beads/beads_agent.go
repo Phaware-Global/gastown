@@ -265,6 +265,10 @@ func (b *Beads) CreateAgentBead(id, title string, fields *AgentFields) (*Issue, 
 	return &issue, nil
 }
 
+// LabelRestartHold on a polecat's agent bead puts it on restart hold: no patrol,
+// plugin or command starts or restarts its session until the label is removed.
+const LabelRestartHold = "restart-hold"
+
 // sessionStateLabelKeys are the label keys that describe one agent session and
 // must not carry over to the next.
 var sessionStateLabelKeys = []string{"backoff-until", "done-cp", "done-intent", "heartbeat", "idle"}

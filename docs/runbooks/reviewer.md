@@ -238,9 +238,10 @@ gt reviewer prompt adversarial --pr <N> --sha <head-sha> --round 1 > prompt-adve
 gt reviewer prompt security    --pr <N> --sha <head-sha> --round 1 > prompt-security.txt
 #   → launch one subagent per prompt IN PARALLEL; each returns a PerspectiveResult JSON
 #     saved to perspective-<name>.json
-gt reviewer consolidate perspective-*.json --sha <head-sha> --out findings.json
+gt reviewer consolidate perspective-*.json --sha <head-sha> [--edits edits.json] --out findings.json
 # Findings outside the PR diff are demoted to non-blocking. The diff base is
-# derived automatically; --base-sha <merge-base> overrides it.
+# derived automatically; --base-sha <merge-base> overrides it, and needs
+# --base-reason (shown in the review) when it differs from the derived one.
 gt reviewer post --pr <N> --findings findings.json # the ONLY sanctioned posting path
 gt reviewer done                                    # clear state + self-terminate the session
 ```
@@ -274,6 +275,15 @@ PR, commit, prompt and result hashes, start and end times) to
 result's sha256. A failed pass leaves neither. The review
 sequence above does not depend on this command, and nothing checks the receipts.
 
+The coordinator never edits raw results. Changes go in `consolidate --edits
+<file>` (`gt reviewer consolidate --help` shows the shape): drop with a reason,
+merge, reword, add a note, re-anchor, shorten a verdict, drop an opportunity.
+A merge stays within one file, and edits that would lower a kept finding's
+severity are refused. Each enabled perspective supplies exactly one result. HTML
+in your text posts as literal text.
+Every consolidated finding names its raw ids. The body lists dropped findings
+with reasons, and labels reworded and added text as the reviewer's.
+
 ### Findings JSON shape (consumed by `gt reviewer post`)
 
 ```json
@@ -286,7 +296,8 @@ sequence above does not depend on this command, and nothing checks the receipts.
       "priority": "high", "perspective": "adversarial",
       "title": "one-line summary",
       "body": "explanation with codegraph evidence",
-      "suggestion": "concrete change"
+      "suggestion": "concrete change",
+      "sources": ["adversarial:1"]
     }
   ]
 }

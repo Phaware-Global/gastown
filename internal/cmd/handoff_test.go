@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -229,6 +230,7 @@ func TestBuildRestartCommand_MergesAgentPresetEnv(t *testing.T) {
 		t.Fatalf("SaveRigSettings: %v", err)
 	}
 
+	t.Setenv("GT_ROLE", "gastown/witness") // restarting itself
 	_ = os.Setenv("GT_AGENT", "claude-proxy")
 	_ = os.Setenv("GT_TOWN_ROOT", "")
 	_ = os.Setenv("GT_ROOT", "")
@@ -718,6 +720,7 @@ func TestHandoffProcessNames(t *testing.T) {
 		os.WriteFile(filepath.Join(mayorDir, "town.json"), []byte(`{"name":"test"}`), 0644)
 
 		t.Setenv("GT_ROOT", tmpTown)
+		t.Setenv("GT_ROLE", "gastown/crew/propane") // restarting itself
 		t.Setenv("GT_AGENT", "claude")
 		t.Setenv("GT_PROCESS_NAMES", "node,claude")
 		origCwd, _ := os.Getwd()
@@ -743,6 +746,7 @@ func TestHandoffProcessNames(t *testing.T) {
 		os.WriteFile(filepath.Join(mayorDir, "town.json"), []byte(`{"name":"test"}`), 0644)
 
 		t.Setenv("GT_ROOT", tmpTown)
+		t.Setenv("GT_ROLE", "gastown/crew/propane") // restarting itself
 		t.Setenv("GT_AGENT", "claude")
 		// Explicitly clear GT_PROCESS_NAMES to simulate first boot
 		t.Setenv("GT_PROCESS_NAMES", "")
@@ -1007,6 +1011,7 @@ func TestBuildRestartCommand_PRCheckoutRolesAreIsolated(t *testing.T) {
 		// GT_AGENT is set in running sessions and selects the override path.
 		for _, agent := range []string{"", "claude"} {
 			t.Run(tt.role+"/agent="+agent, func(t *testing.T) {
+				t.Setenv("GT_ROLE", "gastown/"+tt.role)
 				t.Setenv("GT_AGENT", agent)
 				cmd, err := buildRestartCommand(tt.session)
 				if err != nil {
@@ -1028,6 +1033,7 @@ func TestBuildRestartCommand_PRCheckoutRolesAreIsolated(t *testing.T) {
 			})
 		}
 		t.Run(tt.role+"/not claude", func(t *testing.T) {
+			t.Setenv("GT_ROLE", "gastown/"+tt.role)
 			t.Setenv("GT_AGENT", "codex")
 			if cmd, err := buildRestartCommand(tt.session); err == nil {
 				t.Errorf("want a refusal, got %s", cmd)
@@ -1047,5 +1053,137 @@ func TestBuildRestartCommand_PRCheckoutRolesAreIsolated(t *testing.T) {
 	}
 	if data, err := os.ReadFile(settings); err != nil || strings.Contains(string(data), "edited") {
 		t.Errorf("reviewer settings not rendered again: %s (%v)", data, err)
+	}
+}
+
+// restartTestTown writes a town whose roles use claude-sonnet, plus a
+// claude-opus agent that stands in for another session's.
+func restartTestTown(t *testing.T) (townRoot, rigPath string) {
+	t.Helper()
+	setupHandoffTestRegistry(t)
+	townRoot = t.TempDir()
+	rigPath = filepath.Join(townRoot, "gastown")
+	if err := os.MkdirAll(filepath.Join(townRoot, "mayor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(townRoot, "mayor", "town.json"), []byte(`{"name":"gastown"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	town := config.NewTownSettings()
+	town.Agents = map[string]*config.RuntimeConfig{}
+	for _, model := range []string{"sonnet", "opus", "haiku"} {
+		town.Agents["claude-"+model] = &config.RuntimeConfig{Provider: "claude", Command: "claude", Args: []string{"--model", model}}
+	}
+	town.RoleAgents = map[string]string{"witness": "claude-sonnet", "crew": "claude-sonnet", "polecat": "claude-sonnet"}
+	if err := config.SaveTownSettings(config.TownSettingsPath(townRoot), town); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRigSettings(config.RigSettingsPath(rigPath), config.NewRigSettings()); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(townRoot)
+	for _, name := range []string{"GT_TOWN_ROOT", "GT_ROOT", "GT_ROLE", "GT_AGENT", "GT_PROCESS_NAMES", "TMUX_PANE"} {
+		t.Setenv(name, "")
+	}
+	stubTmuxSessionEnv(t, nil)
+	return townRoot, rigPath
+}
+
+// stubTmuxSessionEnv replaces tmux session environment reads with env, keyed
+// "session/NAME".
+func stubTmuxSessionEnv(t *testing.T, env map[string]string) {
+	t.Helper()
+	orig := tmuxSessionEnv
+	t.Cleanup(func() { tmuxSessionEnv = orig })
+	tmuxSessionEnv = func(sessionName, key string) (string, error) {
+		if val, ok := env[sessionName+"/"+key]; ok {
+			return val, nil
+		}
+		return "", errors.New("unset")
+	}
+}
+
+func TestBuildRestartCommand_AgentFromEnvKeepsRoleSettings(t *testing.T) {
+	_, rigPath := restartTestTown(t)
+	tests := []struct{ session, gtRole, settingsDir string }{
+		{"gt-witness", "gastown/witness", "witness"},
+		{"gt-crew-max", "gastown/crew/max", "crew"},
+		{"gt-toast", "gastown/polecats/toast", "polecats"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.settingsDir, func(t *testing.T) {
+			t.Setenv("GT_ROLE", tt.gtRole)
+			t.Setenv("GT_AGENT", "claude-opus")
+			cmd, err := buildRestartCommand(tt.session)
+			if err != nil {
+				t.Fatalf("buildRestartCommand: %v", err)
+			}
+			want := "--settings " + filepath.Join(rigPath, tt.settingsDir, ".claude", "settings.json")
+			if !strings.Contains(cmd, want) || !strings.Contains(cmd, "--model opus") {
+				t.Errorf("want %q and the session's agent, got: %s", want, cmd)
+			}
+		})
+	}
+}
+
+// Restarting another session must not apply the caller's agent to it.
+func TestBuildRestartCommand_OtherSessionIgnoresCallerAgent(t *testing.T) {
+	restartTestTown(t)
+	t.Setenv("GT_ROLE", "mayor")
+	t.Setenv("GT_AGENT", "claude-opus")
+	t.Setenv("GT_PROCESS_NAMES", "caller-process")
+
+	cmd, err := buildRestartCommand("gt-witness")
+	if err != nil {
+		t.Fatalf("buildRestartCommand: %v", err)
+	}
+	if !strings.Contains(cmd, "--model sonnet") {
+		t.Errorf("want the witness's role agent, got: %s", cmd)
+	}
+	for _, leaked := range []string{"claude-opus", "--model opus", "caller-process"} {
+		if strings.Contains(cmd, leaked) {
+			t.Errorf("caller's %q applied to the witness: %s", leaked, cmd)
+		}
+	}
+}
+
+// Another session keeps the agent recorded in its own tmux environment.
+func TestBuildRestartCommand_OtherSessionKeepsItsAgent(t *testing.T) {
+	restartTestTown(t)
+	stubTmuxSessionEnv(t, map[string]string{
+		"gt-witness/GT_AGENT":         "claude-haiku",
+		"gt-witness/GT_PROCESS_NAMES": "target-process",
+	})
+	t.Setenv("GT_ROLE", "mayor")
+	t.Setenv("GT_AGENT", "claude-opus")
+	t.Setenv("GT_PROCESS_NAMES", "caller-process")
+
+	cmd, err := buildRestartCommand("gt-witness")
+	if err != nil {
+		t.Fatalf("buildRestartCommand: %v", err)
+	}
+	for _, want := range []string{"--model haiku", "GT_AGENT=claude-haiku", "GT_PROCESS_NAMES=target-process"} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("restart command lacks %q: %s", want, cmd)
+		}
+	}
+}
+
+// A session restarting itself trusts its process environment over tmux, since
+// exported variables may not be in the session table.
+func TestRestartTargetEnv(t *testing.T) {
+	restartTestTown(t)
+	stubTmuxSessionEnv(t, map[string]string{"gt-witness/GT_AGENT": "from-tmux"})
+	t.Setenv("GT_AGENT", "from-process")
+
+	for _, tt := range []struct{ gtRole, want string }{
+		{"gastown/witness", "from-process"},
+		{"mayor", "from-tmux"},
+		{"", "from-tmux"},
+	} {
+		t.Setenv("GT_ROLE", tt.gtRole)
+		if got := restartTargetEnv("gt-witness", "GT_AGENT"); got != tt.want {
+			t.Errorf("GT_ROLE=%q: got %q, want %q", tt.gtRole, got, tt.want)
+		}
 	}
 }

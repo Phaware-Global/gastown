@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/daemon"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/style"
 	"github.com/steveyegge/gastown/internal/workspace"
@@ -576,6 +577,17 @@ func runDoltStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	config := doltserver.DefaultConfig(townRoot)
+
+	// Everything else status reports comes from the town's files and server.
+	if port, forced := doltport.Forced(); forced {
+		reachable := "not reachable"
+		if running {
+			reachable = "reachable"
+		}
+		fmt.Printf("Dolt server on forced port %d is %s (%s)\n", port, style.Bold.Render(reachable), config.HostPort())
+		fmt.Printf("  %s is set: the town's server is out of scope and was not checked\n", doltport.ForceEnv)
+		return nil
+	}
 
 	if config.IsRemote() {
 		if running {

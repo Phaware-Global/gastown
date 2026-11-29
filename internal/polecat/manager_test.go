@@ -3808,3 +3808,37 @@ func TestIsDoltConfigError_NonRefusedBdDialError(t *testing.T) {
 		})
 	}
 }
+
+// A review-dispatch record is for one life of a polecat name: nuking it, or
+// giving the name or the idle polecat new work, drops the record.
+func TestReviewDispatchRecordDroppedWithPolecat(t *testing.T) {
+	mgr, mayorRig := setupCanonicalBranchManagerTest(t)
+	useBareOrigin(t, mayorRig)
+	record := filepath.Join(mgr.rig.Path, ".runtime", "review-dispatch", "toast.json")
+
+	for _, step := range []struct {
+		name string
+		run  func() error
+	}{
+		{"a new polecat takes the name", func() error { _, err := mgr.AddWithOptions("toast", AddOptions{}); return err }},
+		{"the idle polecat is reused", func() error {
+			_ = git.NewGit(mgr.clonePath("toast")).CleanForce()
+			_, err := mgr.ReuseIdlePolecat("toast", AddOptions{HookBead: "gt-next"})
+			return err
+		}},
+		{"the polecat is nuked", func() error { return mgr.RemoveWithOptions("toast", true, true, false) }},
+	} {
+		if err := os.MkdirAll(filepath.Dir(record), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(record, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := step.run(); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Errorf("%s: the record is still there (stat err %v)", step.name, err)
+		}
+	}
+}

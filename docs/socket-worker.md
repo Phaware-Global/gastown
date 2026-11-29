@@ -328,6 +328,23 @@ checking it out:
   every commit the ref points at. The branch on origin is then the record of
   the work. If anything fails, or the worker pushed more in the meantime, the
   work ref is kept.
+- A review fix is published to the PR's head branch, whether or not that is the
+  polecat's own, because the worker cannot push to it. The PR and branch come
+  from a record `gt sling --review-pr --review-branch` writes on the host
+  (`<rig>/.runtime/review-dispatch/`), not from the bead, which the agent can
+  edit. It is refused when there is no record for the bead, the bead's
+  `review_pr` disagrees with it, the bead is not assigned to the polecat, or
+  GitHub does not report that PR open with that head branch. Only a
+  fast-forward is made, never to a fork, a protected or the default branch. A
+  refused fix stays in the work ref: rebase it onto the PR branch on the worker
+  and run `gt done` again.
+- The record authorizes one publish, for that bead, polecat and PR head, for 24
+  hours; the publish, a later dispatch of the bead or to the polecat, and its
+  removal drop it. After that, dispatch again. A retry needs none when the open or merged PR's head
+  already is the work: nothing is pushed.
+- If the host worktree is detached, the branch comes from the polecat's own
+  work refs: the one named for the bead, else the dispatched review branch,
+  else, for a review fix, the only one. An ambiguous choice is refused.
 
 A polecat that keeps working on the same branch afterwards, for a review fix,
 must start from a newly provisioned session: that session takes the branch's

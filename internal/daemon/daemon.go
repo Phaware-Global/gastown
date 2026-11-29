@@ -209,6 +209,12 @@ type Daemon struct {
 	// diskGuard holds the disk-free check's escalation-throttling state.
 	diskGuard *diskGuard
 
+	// lastGoTmpSweep is touched only by the heartbeat goroutine.
+	// goTmpSweepRunning keeps one background sweep at a time. Shutdown does not
+	// wait for it: an interrupted removal is finished by a later sweep.
+	lastGoTmpSweep    time.Time
+	goTmpSweepRunning atomic.Bool
+
 	// lastDoctorMolTime tracks when the last mol-dog-doctor molecule was poured.
 	// Option B throttling: only pour when anomaly detected AND cooldown elapsed.
 	// Only accessed from heartbeat loop goroutine - no sync needed.
@@ -1057,6 +1063,9 @@ func (d *Daemon) heartbeat(state *State) {
 	// is independent of every later phase: it only stats a path.
 	if d.isPatrolActive("disk_guard") {
 		d.checkDiskFree()
+	}
+	if d.isPatrolActive("go_tmp_sweep") {
+		d.maybeSweepGoTmp()
 	}
 
 	// 0a. Reload prefix registry so new/changed rigs get correct session names.
@@ -2144,24 +2153,38 @@ func (d *Daemon) ensureRefineryRunning(rigName string) {
 		// refinery is correctly idle. Two mechanical signals catch a real wedge
 		// without flapping idle sessions:
 		//   1. A fresh, unconsumed wake event past the hung threshold — the
-		//      refinery was told to act NOW but has gone silent. A healthy refinery
-		//      consumes its events, so none pend; only a wedged one lets them pile.
+		//      refinery was told to act NOW but has gone silent with nothing running.
+		//      Events pend while it works, since it consumes them between cycles, and
+		//      a long test run in the background prints nothing, so a running shell
+		//      command holds this signal off, up to a longer silence limit: the
+		//      command may itself be hung.
 		//   2. Silence past a much longer wedge backstop WITH work queued — catches
 		//      a refinery that consumed its event and then froze mid-merge (which
 		//      emits no new event, so signal 1 misses it; gt-cza's 39h stall). An
 		//      empty queue is never reaped: idle is legitimate.
-		hung := d.loadOperationalConfig().GetDaemonConfig().RefineryHungThresholdD()
+		thresholds := d.loadOperationalConfig().GetDaemonConfig()
+		hung := thresholds.RefineryHungThresholdD()
 		if mgr.IsHealthy(hung) == tmux.AgentHung {
 			wedgeBackstop := time.Duration(refineryWedgeBackstopMultiplier) * hung
 			var reapReason string
+			pending := d.hasPendingEvents("refinery", rigName)
+			running := pending && d.tmux.HasRunningShellCommand(mgr.SessionName())
+			commandLimit := thresholds.RefineryCommandHungThresholdD()
 			switch {
-			case d.hasPendingEvents("refinery", rigName):
+			case pending && !running:
 				reapReason = fmt.Sprintf("pending events, no activity for >%v", hung)
+			case running && mgr.IsHealthy(commandLimit) == tmux.AgentHung:
+				reapReason = fmt.Sprintf("pending events, running a command with no activity for >%v", commandLimit)
 			case mgr.IsHealthy(wedgeBackstop) == tmux.AgentHung && d.refineryHasWork(mgr, rigName):
 				reapReason = fmt.Sprintf("work queued, no activity for >%v (wedge backstop)", wedgeBackstop)
 			}
 			if reapReason == "" {
-				d.logger.Printf("Refinery for %s is idle (no pending events, within wedge backstop); leaving silent session running (not reaping)", rigName)
+				why := "idle (no pending events"
+				limit := "wedge backstop"
+				if running {
+					why, limit = "running a command (events pending", "command silence limit"
+				}
+				d.logger.Printf("Refinery for %s is %s, within %s); leaving silent session running (not reaping)", rigName, why, limit)
 				return
 			}
 			d.logger.Printf("Refinery for %s is stuck (%s), reaping for respawn", rigName, reapReason)
