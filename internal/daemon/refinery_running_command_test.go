@@ -34,20 +34,39 @@ func startPaneWithRunningCommand(t *testing.T) int {
 	return pane.Process.Pid
 }
 
+func writeRefineryCommandLimit(t *testing.T, townRoot, limit string) {
+	t.Helper()
+	dir := filepath.Join(townRoot, "settings")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("create settings dir: %v", err)
+	}
+	settings := fmt.Sprintf(`{"type":"town-settings","version":1,"operational":{"daemon":{"refinery_command_hung_threshold":%q}}}`, limit)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(settings), 0o644); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+}
+
 // A refinery waiting on a long command prints nothing, so a pending event must
-// not get it reaped. The wedge backstop still does, in case the command hangs.
+// not get it reaped. The hold-off is bounded, in case the command hangs.
 func TestEnsureRefineryRunning_RunningCommand(t *testing.T) {
 	tests := []struct {
 		name      string
 		silentFor time.Duration
+		limit     string // refinery_command_hung_threshold, empty for the default
 		wantReap  bool
 	}{
-		{"past the hung threshold", time.Hour, false},
-		{"past the wedge backstop", 5 * time.Hour, true},
+		{"still producing output", 0, "", false},
+		{"silent past the hung threshold", 45 * time.Minute, "", false},
+		{"silent past the command limit", 90 * time.Minute, "", true},
+		{"silent past a configured limit", 45 * time.Minute, "40m", true},
+		{"silent within a configured limit", 90 * time.Minute, "2h", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			townRoot := setupRefineryZombieTest(t) // leaves a pending event
+			if tt.limit != "" {
+				writeRefineryCommandLimit(t, townRoot, tt.limit)
+			}
 			fakeBinDir := t.TempDir()
 			tmuxLog := filepath.Join(t.TempDir(), "tmux.log")
 			writeFakeSilentRefineryTmux(t, fakeBinDir, tmuxLog, tt.silentFor)

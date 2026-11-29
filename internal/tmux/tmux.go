@@ -2683,27 +2683,25 @@ func (t *Tmux) GetPanePID(target string) (string, error) {
 	return result, nil
 }
 
-// GetSessionActivity returns when any window of the session last had output.
-// It does not use #{session_activity}, which follows client input only and so
-// stays at the creation time of a detached session.
+// GetSessionActivity returns when the session's agent window last had output.
+// A session name reads its first window (:^), the one it was created with, so
+// that a side window such as a feed cannot hide a silent agent; a pane ID reads
+// that pane's window. It does not use #{session_activity}, which follows client
+// input only and so stays at the creation time of a detached session.
 func (t *Tmux) GetSessionActivity(session string) (time.Time, error) {
-	out, err := t.run("list-windows", "-t", session, "-F", "#{window_activity}")
+	target := session
+	if !strings.HasPrefix(session, "%") {
+		target = session + ":^"
+	}
+	out, err := t.run("display-message", "-t", target, "-p", "#{window_activity}")
 	if err != nil {
 		return time.Time{}, err
 	}
-
-	var latest int64
-	for _, field := range strings.Fields(out) {
-		timestamp, err := strconv.ParseInt(field, 10, 64)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("parsing session activity: %w", err)
-		}
-		latest = max(latest, timestamp)
+	timestamp, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parsing activity of session %s: %w", session, err)
 	}
-	if latest == 0 {
-		return time.Time{}, fmt.Errorf("no activity time for session %s", session)
-	}
-	return time.Unix(latest, 0), nil
+	return time.Unix(timestamp, 0), nil
 }
 
 // shellSnapshotPath is in the command line of every shell Claude Code starts to

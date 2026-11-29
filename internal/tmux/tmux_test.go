@@ -2183,6 +2183,30 @@ func TestGetSessionActivity_FollowsOutput(t *testing.T) {
 	t.Errorf("activity = %d, want at least 2s after creation (%d)", activity.Unix(), created)
 }
 
+func TestGetSessionActivity_IgnoresSideWindows(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-activity-side"
+	_ = tm.KillSession(sessionName)
+	if err := tm.NewSessionWithCommand(sessionName, "", "cat"); err != nil {
+		t.Fatalf("NewSessionWithCommand: %v", err)
+	}
+	defer func() { _ = tm.KillSessionWithProcesses(sessionName) }()
+	// The agent window runs cat and says nothing.
+	if err := tm.SetEnvironment(sessionName, "GT_PROCESS_NAMES", "cat"); err != nil {
+		t.Fatalf("SetEnvironment: %v", err)
+	}
+	// A side window, current like one an operator just opened, keeps printing.
+	if _, err := tm.run("new-window", "-t", sessionName, "while :; do echo feed; sleep 0.2; done"); err != nil {
+		t.Fatalf("new-window: %v", err)
+	}
+	// tmux reports whole seconds.
+	time.Sleep(4 * time.Second)
+
+	if got := tm.CheckSessionHealth(sessionName, 2*time.Second); got != AgentHung {
+		t.Errorf("CheckSessionHealth = %v, want %v", got, AgentHung)
+	}
+}
+
 func TestHasRunningShellCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("reads the process tree with pgrep and ps")

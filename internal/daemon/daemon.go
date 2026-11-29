@@ -2147,29 +2147,35 @@ func (d *Daemon) ensureRefineryRunning(rigName string) {
 		//      refinery was told to act NOW but has gone silent with nothing running.
 		//      Events pend while it works, since it consumes them between cycles, and
 		//      a long test run in the background prints nothing, so a running shell
-		//      command holds this signal off.
+		//      command holds this signal off, up to a longer silence limit: the
+		//      command may itself be hung.
 		//   2. Silence past a much longer wedge backstop WITH work queued — catches
 		//      a refinery that consumed its event and then froze mid-merge (which
 		//      emits no new event, so signal 1 misses it; gt-cza's 39h stall). An
 		//      empty queue is never reaped: idle is legitimate.
-		hung := d.loadOperationalConfig().GetDaemonConfig().RefineryHungThresholdD()
+		thresholds := d.loadOperationalConfig().GetDaemonConfig()
+		hung := thresholds.RefineryHungThresholdD()
 		if mgr.IsHealthy(hung) == tmux.AgentHung {
 			wedgeBackstop := time.Duration(refineryWedgeBackstopMultiplier) * hung
 			var reapReason string
 			pending := d.hasPendingEvents("refinery", rigName)
-			busy := pending && d.tmux.HasRunningShellCommand(mgr.SessionName())
+			running := pending && d.tmux.HasRunningShellCommand(mgr.SessionName())
+			commandLimit := thresholds.RefineryCommandHungThresholdD()
 			switch {
-			case pending && !busy:
+			case pending && !running:
 				reapReason = fmt.Sprintf("pending events, no activity for >%v", hung)
+			case running && mgr.IsHealthy(commandLimit) == tmux.AgentHung:
+				reapReason = fmt.Sprintf("pending events, running a command with no activity for >%v", commandLimit)
 			case mgr.IsHealthy(wedgeBackstop) == tmux.AgentHung && d.refineryHasWork(mgr, rigName):
 				reapReason = fmt.Sprintf("work queued, no activity for >%v (wedge backstop)", wedgeBackstop)
 			}
 			if reapReason == "" {
 				why := "idle (no pending events"
-				if busy {
-					why = "running a command (events pending"
+				limit := "wedge backstop"
+				if running {
+					why, limit = "running a command (events pending", "command silence limit"
 				}
-				d.logger.Printf("Refinery for %s is %s, within wedge backstop); leaving silent session running (not reaping)", rigName, why)
+				d.logger.Printf("Refinery for %s is %s, within %s); leaving silent session running (not reaping)", rigName, why, limit)
 				return
 			}
 			d.logger.Printf("Refinery for %s is stuck (%s), reaping for respawn", rigName, reapReason)
