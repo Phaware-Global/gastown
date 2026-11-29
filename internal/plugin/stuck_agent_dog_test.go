@@ -174,6 +174,7 @@ type dogFixture struct {
 	town  string
 	data  string
 	calls string
+	tmux  string // replaces the default stub, in which every session is dead
 }
 
 const dogBdStub = `#!/usr/bin/env bash
@@ -192,7 +193,12 @@ case "$1" in
   show)
     case "$2" in
       *-polecat-*)
-        if [ -f "$DATA/agent.$loc.$2.json" ]; then cat "$DATA/agent.$loc.$2.json"
+        # fail.<bead> makes the read fail the way bd reports it: the cause on
+        # stderr, and the same stdout object a missing bead gives.
+        if [ -f "$DATA/fail.$2" ]; then
+          echo "Error fetching $2: $(cat "$DATA/fail.$2")" >&2
+          echo '{"error": "no issues found matching the provided IDs"}'; exit 1
+        elif [ -f "$DATA/agent.$loc.$2.json" ]; then cat "$DATA/agent.$loc.$2.json"
         else echo "Error fetching $2: no issue found matching \"$2\"" >&2; exit 1; fi ;;
       *) emit "$DATA/show.$2.json" ;;
     esac ;;
@@ -276,8 +282,12 @@ func (f *dogFixture) agentBead(prefix, rig, name, description string) {
 func (f *dogFixture) run() (out, calls string) {
 	f.t.Helper()
 	stubs := f.t.TempDir()
+	tmux := f.tmux
+	if tmux == "" {
+		tmux = "#!/usr/bin/env bash\necho \"tmux $*\" >> \"$CALLS\"\ncase \"$1\" in has-session) exit 1 ;; esac\nexit 0\n"
+	}
 	for name, body := range map[string]string{
-		"tmux": "#!/usr/bin/env bash\necho \"tmux $*\" >> \"$CALLS\"\ncase \"$1\" in has-session) exit 1 ;; esac\nexit 0\n",
+		"tmux": tmux,
 		"bd":   dogBdStub,
 		"gt":   "#!/usr/bin/env bash\necho \"gt $*\" >> \"$CALLS\"\ncase \"$1 $2\" in \"mail send\") cat > /dev/null ;; esac\nexit 0\n",
 	} {
@@ -538,5 +548,129 @@ func TestStuckAgentDogSkipsWhenFailureFlagsAreFalse(t *testing.T) {
 	out, calls := f.run()
 	if n := restartMails(calls, "alpha"); n != 0 {
 		t.Errorf("restart mails = %d, want 0\n%s", n, out)
+	}
+}
+
+// A polecat whose agent bead carries the restart-hold label is left alone, even
+// with hooked work and a dead session.
+func TestStuckAgentDogHonorsRestartHold(t *testing.T) {
+	for _, bin := range []string{"bash", "jq", "awk"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s not available", bin)
+		}
+	}
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%v", held), func(t *testing.T) {
+			labels := `[]`
+			if held {
+				labels = `["restart-hold"]`
+			}
+			town, stubs, tmp := t.TempDir(), t.TempDir(), t.TempDir()
+			for _, dir := range []string{filepath.Join(town, "mayor"), filepath.Join(town, "alpha", "polecats", "toast")} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			files := map[string]string{
+				filepath.Join(town, "mayor", "rigs.json"): `{"rigs":{"alpha":{"beads":{"prefix":"al"}}}}`,
+				filepath.Join(tmp, "hooked.json"):         `[{"id":"al-1","status":"hooked","assignee":"alpha/polecats/toast"}]`,
+				filepath.Join(stubs, "tmux"):              stuckAgentDogStubs["tmux"],
+				filepath.Join(stubs, "gt"):                stuckAgentDogStubs["gt"],
+				filepath.Join(stubs, "bd"): `#!/usr/bin/env bash
+case "$1 $2" in
+  "list "*) case "$*" in *--status=hooked*) cat "$HOOKED_JSON" ;; *) echo '[]' ;; esac ;;
+  "show al-alpha-polecat-toast") echo '[{"description":"","labels":` + labels + `}]' ;;
+  "show "*) echo '[{"status":"hooked"}]' ;;
+  "create "*) echo "wisp-1" ;;
+esac
+exit 0
+`,
+			}
+			for path, body := range files {
+				if err := os.WriteFile(path, []byte(body), 0o755); err != nil { //nolint:gosec // G306: test stubs must be executable
+					t.Fatal(err)
+				}
+			}
+			script, err := filepath.Abs("../../plugins/stuck-agent-dog/run.sh")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", script)
+			cmd.Env = append(os.Environ(),
+				"PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"GT_TOWN_ROOT="+town,
+				"CALLS="+filepath.Join(tmp, "calls.log"),
+				"HOOKED_JSON="+filepath.Join(tmp, "hooked.json"),
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run.sh failed: %v\n%s", err, out)
+			}
+			if requested := strings.Contains(string(out), "Requesting restart"); requested == held {
+				t.Errorf("restart requested = %v with held=%v\n%s", requested, held, out)
+			}
+		})
+	}
+}
+
+// An agent bead that cannot be read may carry the restart hold, so the polecat
+// is left alone for the cycle. Only a bead that does not exist counts as not
+// held.
+func TestStuckAgentDogSkipsUnreadableAgentBead(t *testing.T) {
+	// A session that exists, whose pane process is gone.
+	const deadAgentTmux = "#!/usr/bin/env bash\necho \"tmux $*\" >> \"$CALLS\"\ncase \"$1\" in list-panes) echo 99999999 ;; esac\nexit 0\n"
+	const id = "al-alpha-polecat-toast"
+	for _, session := range []struct{ name, tmux string }{
+		{name: "dead session"},
+		{name: "dead agent in session", tmux: deadAgentTmux},
+	} {
+		for _, tt := range []struct {
+			name     string
+			setup    func(f *dogFixture)
+			wantSkip bool
+		}{
+			{name: "read", setup: func(f *dogFixture) { f.agentBead("al", "alpha", "toast", "") }},
+			{name: "no agent bead", setup: func(*dogFixture) {}},
+			{name: "read fails", wantSkip: true, setup: func(f *dogFixture) {
+				f.write(filepath.Join(f.data, "fail."+id), "i/o timeout")
+			}},
+			{name: "database not found", wantSkip: true, setup: func(f *dogFixture) {
+				f.write(filepath.Join(f.data, "fail."+id), "database not found: al")
+			}},
+			{name: "empty answer", wantSkip: true, setup: func(f *dogFixture) {
+				f.write(filepath.Join(f.data, "agent.town."+id+".json"), "")
+			}},
+			{name: "garbled answer", wantSkip: true, setup: func(f *dogFixture) {
+				f.write(filepath.Join(f.data, "agent.town."+id+".json"), `{"error":"boom"}`)
+			}},
+		} {
+			t.Run(session.name+"/"+tt.name, func(t *testing.T) {
+				f := newDogFixture(t, map[string]string{"alpha": "al"})
+				f.tmux = session.tmux
+				f.polecat("alpha", "toast")
+				f.listRows("alpha", "hooked", map[string]string{"id": "al-1", "status": "hooked", "assignee": "alpha/polecats/toast"})
+				f.beadStatus("al-1", "hooked")
+				tt.setup(f)
+
+				out, calls := f.run()
+
+				wantMails := 1
+				if tt.wantSkip {
+					wantMails = 0
+				}
+				if n := restartMails(calls, "alpha"); n != wantMails {
+					t.Errorf("restart mails = %d, want %d\n%s", n, wantMails, out)
+				}
+				killed := strings.Contains(calls, "tmux kill-session")
+				if want := session.tmux != "" && !tt.wantSkip; killed != want {
+					t.Errorf("session killed = %v, want %v\n%s", killed, want, out)
+				}
+				if logged := strings.Contains(out, "SKIP al-toast: hold unreadable"); logged != tt.wantSkip {
+					t.Errorf("unreadable skip logged = %v, want %v\n%s", logged, tt.wantSkip, out)
+				}
+			})
+		}
 	}
 }

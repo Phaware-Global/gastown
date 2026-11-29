@@ -741,6 +741,7 @@ func (m *Manager) addWithOptionsLocked(name string, opts AddOptions, polecatDir 
 		return nil, fmt.Errorf("%w: %s", ErrDiskSpaceLow, msg)
 	}
 
+	m.dropReviewDispatch(name)
 	clonePath := filepath.Join(polecatDir, m.rig.Name)
 	branchName := m.buildBranchName(name, opts.HookBead)
 	if opts.ResumeBranch != "" {
@@ -902,6 +903,7 @@ func (m *Manager) AddWithOptions(name string, opts AddOptions) (_ *Polecat, retE
 	if m.exists(name) {
 		return nil, ErrPolecatExists
 	}
+	m.dropReviewDispatch(name)
 
 	// Pre-check: Verify sufficient disk space before creating worktree.
 	// Spawning a polecat creates a git worktree, copies overlay files, and writes
@@ -1372,6 +1374,7 @@ func (m *Manager) RemoveWith(name string, opts RemoveOptions) (retErr error) {
 		return err
 	}
 
+	m.dropReviewDispatch(name)
 	// Reset agent bead FIRST, before any filesystem operations.
 	// This prevents a race where a concurrent sling allocates the same name,
 	// sets hook_bead, and then has it cleared by this cleanup. By resetting
@@ -2222,6 +2225,7 @@ func (m *Manager) ReuseIdlePolecat(name string, opts AddOptions) (*Polecat, erro
 	if _, err := os.Stat(clonePath); err != nil {
 		return nil, fmt.Errorf("idle polecat worktree not found at %s: %w", clonePath, err)
 	}
+	m.dropReviewDispatch(name)
 
 	// hq-x0v7v: per-bead target/ clean hook.
 	// Rust polecats accumulate huge target/ dirs (30-50 GB each) when reused

@@ -196,6 +196,10 @@ func (d *Daemon) executeLifecycleAction(request *LifecycleRequest) error {
 		return nil
 
 	case ActionCycle, ActionRestart:
+		// Before the kill below: a held polecat keeps the session it has.
+		if err := d.checkRestartHold(request.From); err != nil {
+			return err
+		}
 		if running {
 			// Kill the session first - use KillSessionWithProcesses to prevent orphan processes.
 			if err := d.tmux.KillSessionWithProcesses(sessionName); err != nil {
@@ -217,6 +221,23 @@ func (d *Daemon) executeLifecycleAction(request *LifecycleRequest) error {
 	default:
 		return fmt.Errorf("unknown action: %s", request.Action)
 	}
+}
+
+// checkRestartHold refuses to restart a polecat on restart hold, or one whose
+// hold cannot be read.
+func (d *Daemon) checkRestartHold(identity string) error {
+	parsed, err := parseIdentity(identity)
+	if err != nil || parsed.RoleType != constants.RolePolecat {
+		return nil
+	}
+	held, err := polecat.RestartHeld(d.config.TownRoot, parsed.RigName, parsed.AgentName)
+	if err != nil {
+		return fmt.Errorf("not restarting %s: %w", identity, err)
+	}
+	if held {
+		return fmt.Errorf("not restarting %s: it is on restart hold (label %q)", identity, beads.LabelRestartHold)
+	}
+	return nil
 }
 
 // ParsedIdentity holds the components extracted from an agent identity string.

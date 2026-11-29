@@ -266,6 +266,10 @@ func runSessionStart(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("%s", suggest.FormatSuggestion("Polecat", polecatName, suggestions, hint))
 	}
 
+	if err := checkPolecatRestart(filepath.Dir(r.Path), rigName, polecatName); err != nil {
+		return err
+	}
+
 	opts := polecat.SessionStartOptions{
 		Issue: sessionIssue,
 	}
@@ -510,8 +514,13 @@ func runSessionRestart(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	polecatMgr, _, err := getSessionManager(rigName)
+	polecatMgr, r, err := getSessionManager(rigName)
 	if err != nil {
+		return err
+	}
+
+	// Before the stop below: a refused restart leaves the session as it is.
+	if err := checkPolecatRestart(filepath.Dir(r.Path), rigName, polecatName); err != nil {
 		return err
 	}
 
