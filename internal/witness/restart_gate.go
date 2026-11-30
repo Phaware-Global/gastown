@@ -50,10 +50,12 @@ func HasAssignedWork(townRoot, rigName, polecatName string) (bool, error) {
 }
 
 // stopPolecatSession kills a polecat's session, keeping its worktree and branch.
+// On a remote rig the worktree is on the worker, where the witness cannot see
+// whether it holds unsaved work, so the worker session is always kept.
 // A var so tests can observe whether a stop was attempted.
 var stopPolecatSession = func(workDir, rigName, polecatName string) error {
 	address := fmt.Sprintf("%s/%s", rigName, polecatName)
-	if err := util.ExecRun(workDir, "gt", "session", "stop", address, "--force"); err != nil {
+	if err := util.ExecRun(workDir, "gt", "session", "stop", address, "--force", "--keep-worker"); err != nil {
 		return fmt.Errorf("session stop failed: %w", err)
 	}
 	return nil

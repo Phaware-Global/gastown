@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/execution"
@@ -19,6 +20,20 @@ type slotBackend struct {
 	tearDownBackend
 	held        map[string]bool
 	teardownErr error
+	endsItself  bool   // the session is gone by the time Teardown arrives
+	onProvision func() // runs inside Start, before its pane exists
+}
+
+func (b *slotBackend) Provision(_ context.Context, spec execution.PolecatSpec) (execution.Endpoint, error) {
+	b.held[spec.Polecat] = true
+	if b.onProvision != nil {
+		b.onProvision()
+	}
+	return execution.Endpoint{ID: spec.Polecat}, nil
+}
+
+func (b *slotBackend) WrapCommand(execution.Endpoint, []string, map[string]string) ([]string, error) {
+	return []string{"sleep", "60"}, nil
 }
 
 func (b *slotBackend) Discover(_ context.Context, f execution.IdentityTags) ([]execution.Endpoint, error) {
@@ -29,6 +44,10 @@ func (b *slotBackend) Discover(_ context.Context, f execution.IdentityTags) ([]e
 }
 
 func (b *slotBackend) Teardown(_ context.Context, ep execution.Endpoint) error {
+	if b.endsItself {
+		delete(b.held, ep.ID)
+		return errors.New("no such session on the worker")
+	}
 	if b.teardownErr != nil {
 		return b.teardownErr
 	}
@@ -118,5 +137,47 @@ func TestStop_KeepsTheWorkerSession(t *testing.T) {
 	_ = m.Stop("slotcat", true)
 	if !slots.held["slotcat"] {
 		t.Error("Stop released the worker session")
+	}
+}
+
+func TestStopAndRelease_SessionEndedBeforeTeardownCountsAsReleased(t *testing.T) {
+	requireTmux(t)
+	m := remoteSlotManager(t)
+	slots.endsItself = true
+
+	if err := m.StopAndRelease("slotcat", false); err != nil {
+		t.Fatalf("StopAndRelease = %v, want nil", err)
+	}
+}
+
+// A stop that arrives while Start is provisioning must wait for the pane, not
+// release the session that the pane is about to attach to.
+func TestStopAndRelease_WaitsForAConcurrentStart(t *testing.T) {
+	requireTmux(t)
+	m := remoteSlotManager(t)
+	delete(slots.held, "slotcat")
+	if err := os.MkdirAll(filepath.Join(m.rig.Path, "polecats", "slotcat"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.tmux.KillServer() })
+
+	stopped := make(chan error, 1)
+	slots.onProvision = func() {
+		go func() { stopped <- m.StopAndRelease("slotcat", true) }()
+		select {
+		case err := <-stopped:
+			t.Errorf("StopAndRelease returned %v while Start was provisioning", err)
+			stopped <- err
+		case <-time.After(time.Second):
+		}
+	}
+
+	// Start's own result depends on how far it got before the stop.
+	_ = m.Start("slotcat", SessionStartOptions{})
+	if err := <-stopped; err != nil {
+		t.Fatalf("StopAndRelease: %v", err)
+	}
+	if running, _ := m.tmux.HasSession(m.SessionName("slotcat")); running {
+		t.Error("host session left running without its worker session")
 	}
 }

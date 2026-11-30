@@ -26,6 +26,7 @@ import (
 var (
 	sessionIssue      string
 	sessionForce      bool
+	sessionKeepWorker bool
 	sessionLines      int
 	sessionMessage    string
 	sessionFile       string
@@ -75,7 +76,11 @@ Use --force to skip graceful shutdown.
 On a rig with remote execution this also ends the polecat's session on the
 worker, freeing its session slot, even if the host session has already died.
 The worker takes a final checkpoint and then removes its worktree, so the next
-start does not reattach: use "gt session restart" to keep the worker session.`,
+start does not reattach: use "gt session restart" to keep the worker session.
+The checkpoint does not hold untracked files, so use --keep-worker to stop only
+the host session when the worker worktree may hold unsaved work. The daemon
+still releases a session left without a host pane for
+polecat_idle_session_timeout.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runSessionStop,
 }
@@ -179,6 +184,7 @@ func init() {
 
 	// Stop flags
 	sessionStopCmd.Flags().BoolVarP(&sessionForce, "force", "f", false, "Force immediate shutdown")
+	sessionStopCmd.Flags().BoolVar(&sessionKeepWorker, "keep-worker", false, "Leave the remote worker session and its worktree in place")
 
 	// List flags
 	sessionListCmd.Flags().StringVar(&sessionRigFilter, "rig", "", "Filter by rig name")
@@ -314,7 +320,11 @@ func runSessionStop(cmd *cobra.Command, args []string) error {
 	} else {
 		fmt.Printf("Stopping session for %s/%s...\n", rigName, polecatName)
 	}
-	if err := polecatMgr.StopAndRelease(polecatName, sessionForce); err != nil {
+	stop := polecatMgr.StopAndRelease
+	if sessionKeepWorker {
+		stop = polecatMgr.Stop
+	}
+	if err := stop(polecatName, sessionForce); err != nil {
 		return fmt.Errorf("stopping session: %w", err)
 	}
 

@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/execution"
+	"github.com/steveyegge/gastown/internal/lock"
 
 	// Register the execution providers. LocalBackend self-registers inside
 	// internal/execution; remote providers live in their own packages and
@@ -138,6 +141,23 @@ func remoteSessionBranch(branch string) string {
 	return branch
 }
 
+// lockWorkerSession serializes, across processes on this host, creating and
+// releasing a polecat's worker session. Start provisions the worker before the
+// pane exists, so without it a concurrent StopAndRelease would end the session
+// that the pane is about to attach to.
+func (m *SessionManager) lockWorkerSession(polecatName string) (func(), error) {
+	dir := filepath.Join(m.rig.Path, ".runtime", "locks")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating lock dir: %w", err)
+	}
+	name := strings.ReplaceAll(polecatName, "/", "_")
+	unlock, err := lock.FlockAcquire(filepath.Join(dir, "worker-session-"+name+".lock"))
+	if err != nil {
+		return nil, fmt.Errorf("locking the worker session of %s: %w", polecatName, err)
+	}
+	return unlock, nil
+}
+
 // releaseWorker ends the polecat's sessions on the rig's remote worker, which
 // frees their slots, and reports how many it ended. A local rig has none.
 //
@@ -154,20 +174,29 @@ func (m *SessionManager) releaseWorker(polecatName string) (int, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), releaseWorkerTimeout)
 	defer cancel()
-	eps, err := backend.Discover(ctx, execution.IdentityTags{Rig: m.rig.Name, Polecat: polecatName})
+	tags := execution.IdentityTags{Rig: m.rig.Name, Polecat: polecatName}
+	eps, err := backend.Discover(ctx, tags)
 	if err != nil {
 		return 0, fmt.Errorf("finding the worker session: %w", err)
 	}
 	released := 0
 	var errs []error
 	for _, ep := range eps {
-		if err := backend.Teardown(ctx, ep); err != nil {
+		// The session can end by itself or through the daemon after Discover,
+		// so a failed teardown of a session no longer listed has its slot free.
+		if err := backend.Teardown(ctx, ep); err != nil && !sessionGone(ctx, backend, tags, ep.ID) {
 			errs = append(errs, fmt.Errorf("releasing worker session %s: %w", ep.ID, err))
 			continue
 		}
 		released++
 	}
 	return released, errors.Join(errs...)
+}
+
+// sessionGone reports whether the worker answers and no longer lists id.
+func sessionGone(ctx context.Context, backend execution.Backend, tags execution.IdentityTags, id string) bool {
+	eps, err := backend.Discover(ctx, tags)
+	return err == nil && !slices.ContainsFunc(eps, func(ep execution.Endpoint) bool { return ep.ID == id })
 }
 
 // StopAndRelease is Stop for a polecat that is not about to be restarted: it
@@ -179,6 +208,15 @@ func (m *SessionManager) releaseWorker(polecatName string) (int, error) {
 // returns ErrSessionNotFound if there was not. An error releasing the worker
 // is returned even though the host session is already stopped.
 func (m *SessionManager) StopAndRelease(polecatName string, force bool) error {
+	if rigExecutionConfig(m.rig.Path).IsRemote() {
+		// Held across the pane stop too, so a Start in progress finishes
+		// creating its pane before this looks for one.
+		unlock, err := m.lockWorkerSession(polecatName)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	stopErr := m.Stop(polecatName, force)
 	if stopErr != nil && !errors.Is(stopErr, ErrSessionNotFound) {
 		return stopErr // the pane may still be up: leave its worker session alone
