@@ -12,6 +12,7 @@ import (
 	"github.com/steveyegge/gastown/internal/acp"
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/templates"
 	"github.com/steveyegge/gastown/internal/tmux"
@@ -225,6 +226,7 @@ func (m *Manager) StartACP(ctx context.Context, agentOverride, rigName string) e
 			os.Setenv(k, v)
 		}
 	}
+	doltport.Setenv()
 
 	mayorDir := m.mayorDir()
 	if err := os.Chdir(mayorDir); err != nil {
