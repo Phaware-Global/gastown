@@ -47,6 +47,10 @@ type Checkpointer struct {
 	// (used by the final shutdown flush, which must capture what's there).
 	Debounce time.Duration
 
+	// GitTimeout bounds each local git command (default 2m). Push and
+	// ls-remote are bounded only by the caller's context.
+	GitTimeout time.Duration
+
 	lastTree string // tree hash of the last checkpoint taken (skip no-ops)
 }
 
@@ -71,7 +75,12 @@ func (c *Checkpointer) open(ctx context.Context) (*HostGit, error) {
 	if err := ValidateRemoteURL(c.RemoteURL); err != nil {
 		return nil, err
 	}
-	return OpenHostGit(ctx, c.GitDir, c.Worktree)
+	git, err := OpenHostGit(ctx, c.GitDir, c.Worktree)
+	if err != nil {
+		return nil, err
+	}
+	git.timeout = c.GitTimeout
+	return git, nil
 }
 
 // buildTree snapshots the tracked worktree state (current HEAD's tree plus
@@ -191,7 +200,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 		return false, localFailure(err)
 	}
 
-	if _, err := git.Run(ctx, nil, "push", "--force", "--no-verify", "--",
+	if _, err := git.runRemote(ctx, nil, "push", "--force", "--no-verify", "--",
 		c.RemoteURL, c.Ref+":"+c.Ref); err != nil {
 		// lastTree is deliberately NOT recorded on a failed push: the same
 		// tree must be retried next tick until it actually lands remotely
@@ -215,11 +224,11 @@ func (c *Checkpointer) Probe(ctx context.Context) error {
 		return fmt.Errorf("probe dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	git := &HostGit{gitDir: filepath.Join(dir, "probe.git")}
+	git := &HostGit{gitDir: filepath.Join(dir, "probe.git"), timeout: c.GitTimeout}
 	if err := git.init(ctx); err != nil {
 		return err
 	}
-	_, err = git.Run(ctx, nil, "ls-remote", "--heads", "--", c.RemoteURL)
+	_, err = git.runRemote(ctx, nil, "ls-remote", "--heads", "--", c.RemoteURL)
 	return err
 }
 

@@ -30,7 +30,10 @@ type HostGit struct {
 	gitDir   string
 	worktree string
 	head     string
+	timeout  time.Duration // per local command; 0 means defaultGitTimeout
 }
+
+const defaultGitTimeout = 2 * time.Minute
 
 // maxRefFile bounds what is read from the agent's ref files.
 const maxRefFile = 16 << 20
@@ -117,7 +120,7 @@ func (g *HostGit) init(ctx context.Context) error {
 		format = "sha256"
 	}
 	// --template= keeps a system template from seeding hooks or config.
-	building := &HostGit{gitDir: tmp}
+	building := &HostGit{gitDir: tmp, timeout: g.timeout}
 	if _, err := building.Run(ctx, nil, "init", "--quiet", "--bare", "--template=", "--object-format="+format); err != nil {
 		return err
 	}
@@ -150,13 +153,31 @@ func (g *HostGit) Command(ctx context.Context, extraEnv []string, args ...string
 	return cmd
 }
 
-// Run runs Command and returns its trimmed stdout.
+// Run runs a local git command and returns its trimmed stdout. It is bounded
+// by a per-command timeout: the agent owns the worktree, and a FIFO at a path
+// git opens (.gitattributes, say) blocks it until something writes.
 func (g *HostGit) Run(ctx context.Context, extraEnv []string, args ...string) (string, error) {
+	timeout := g.timeout
+	if timeout <= 0 {
+		timeout = defaultGitTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return g.runRemote(ctx, extraEnv, args...)
+}
+
+// runRemote is Run for commands that talk to a remote, bounded only by ctx: a
+// transfer on a slow link may need the caller's whole deadline, and a killed
+// push keeps nothing.
+func (g *HostGit) runRemote(ctx context.Context, extraEnv []string, args ...string) (string, error) {
 	cmd := g.Command(ctx, extraEnv, args...)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = fmt.Errorf("%w (%w)", ctxErr, err)
+		}
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil
