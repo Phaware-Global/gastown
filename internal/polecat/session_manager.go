@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -532,6 +533,7 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 	// final command construction to the backend, which lands the agent argv
 	// and session env in the remote process (§7.4). Local rigs keep the
 	// exec-env-prefix command built above, unchanged.
+	releaseSessionLock := func() {}
 	if execCfg := rigExecutionConfig(m.rig.Path); execCfg.IsRemote() {
 		if opts.Command != "" {
 			return fmt.Errorf("explicit command override is not supported with remote execution backend %q", execCfg.BackendName())
@@ -541,6 +543,13 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 		if err != nil {
 			return fmt.Errorf("remote execution: %w", err)
 		}
+		// Held until the pane exists (see lockWorkerSession).
+		unlock, err := m.lockWorkerSession(polecat)
+		if err != nil {
+			return err
+		}
+		releaseSessionLock = sync.OnceFunc(unlock)
+		defer releaseSessionLock()
 		prov, err := buildRemoteArgv(context.Background(), execCfg,
 			execution.PolecatSpec{Rig: m.rig.Name, Polecat: polecat, Session: sessionID, Branch: remoteSessionBranch(polecatGitBranch), Files: agentFiles, Config: execCfg},
 			agentArgv, envVars)
@@ -572,6 +581,7 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 	if err := m.tmux.NewSessionWithCommandAndEnv(sessionID, workDir, command, envVars); err != nil {
 		return fmt.Errorf("creating session: %w", err)
 	}
+	releaseSessionLock()
 
 	// Record agent's pane_id for ZFC-compliant liveness checks (gt-qmsx).
 	// Declared pane identity replaces process-tree inference in IsRuntimeRunning

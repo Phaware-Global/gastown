@@ -33,6 +33,7 @@ import (
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/deacon"
 	"github.com/steveyegge/gastown/internal/deps"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/estop"
 	"github.com/steveyegge/gastown/internal/events"
@@ -345,6 +346,12 @@ var cleanupLegacySocketsForDaemon = func(townRoot string) (int, int) {
 
 // New creates a new daemon instance.
 func New(config *Config) (*Daemon, error) {
+	// A town has one daemon, which spawns its agents and exports its backups
+	// with the environment it started in.
+	if err := doltport.Refuse("starting the daemon"); err != nil {
+		return nil, err
+	}
+
 	// Ensure daemon directory exists
 	daemonDir := filepath.Dir(config.LogFile)
 	if err := os.MkdirAll(daemonDir, 0755); err != nil {
@@ -468,7 +475,6 @@ func New(config *Config) (*Daemon, error) {
 			logger.Printf("Set BEADS_DOLT_SERVER_HOST=%s from Dolt config", doltCfg.Host)
 		}
 	}
-
 	// PATCH-006: Resolve binary paths at startup.
 	gtPath, err := exec.LookPath("gt")
 	if err != nil {
@@ -3013,6 +3019,10 @@ func isRunningFromPID(townRoot string) (bool, int, error) {
 // Note: The file lock in Run() prevents multiple daemons per town, so we only
 // need to kill the process from the PID file.
 func StopDaemon(townRoot string) error {
+	// The daemon stops the town's Dolt server on its way out.
+	if err := doltport.Refuse("stopping the daemon"); err != nil {
+		return err
+	}
 	running, pid, err := IsRunning(townRoot)
 	if err != nil {
 		return err
