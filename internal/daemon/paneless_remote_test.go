@@ -3,7 +3,10 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +31,7 @@ func (b *panelessBackend) Discover(_ context.Context, filter execution.IdentityT
 	return eps, nil
 }
 
-func (b *panelessBackend) Teardown(_ context.Context, ep execution.Endpoint) error {
+func (b *panelessBackend) Release(_ context.Context, ep execution.Endpoint) error {
 	if b.teardownErr != nil {
 		return b.teardownErr
 	}
@@ -125,5 +128,34 @@ func TestReapPanelessRemoteSessions_ErrorsAndVanishedSessions(t *testing.T) {
 	}
 	if _, kept := d.panelessSince["other/r-cat"]; !kept {
 		t.Errorf("another rig's record was dropped")
+	}
+}
+
+// A session whose worktree holds unsaved work is kept, and reported once: to
+// the log and to the rig's witness.
+func TestReapPanelessRemoteSessions_KeepsAndReportsUnsavedWork(t *testing.T) {
+	d, logBuf := panelessTestDaemon()
+	town := t.TempDir()
+	mails := filepath.Join(town, "mails")
+	gt := filepath.Join(town, "gt")
+	if err := os.WriteFile(gt, []byte("#!/bin/sh\necho \"$3\" >> "+mails+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d.gtPath, d.config = gt, &Config{TownRoot: town}
+	b := &panelessBackend{sessions: []string{"r-cat"}, teardownErr: fmt.Errorf("%w: 1 untracked file", execution.ErrUnsavedWork)}
+	t0 := time.Now()
+	for i := 0; i < 4; i++ {
+		d.reapPanelessRemoteSessions("myr", b, sessionsAlive(), t0.Add(time.Duration(i)*time.Minute), time.Minute)
+	}
+
+	if n := strings.Count(logBuf.String(), "1 untracked file"); n != 1 {
+		t.Errorf("kept session logged %d times, want once: %q", n, logBuf.String())
+	}
+	got, err := os.ReadFile(mails)
+	if err != nil || string(got) != "myr/witness\n" {
+		t.Errorf("witness mails = %q, %v; want one to myr/witness", got, err)
+	}
+	if _, kept := d.panelessSince["myr/r-cat"]; !kept {
+		t.Errorf("kept session must be checked again")
 	}
 }

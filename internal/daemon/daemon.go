@@ -3576,7 +3576,7 @@ func (d *Daemon) reapPanelessRemoteSessions(rigName string, backend execution.Ba
 		}
 		d.logger.Printf("Releasing remote worker session %s of %s: no host session for %v (threshold %v)",
 			sessionName, rigName, gone.Truncate(time.Second), timeout)
-		if err := backend.Teardown(ctx, ep); err != nil {
+		if err := backend.Release(ctx, ep); err != nil {
 			// The entry stays, so the next pass retries.
 			d.logger.Printf("Warning: tearing down paneless remote session %s of %s: %v", sessionName, rigName, err)
 			continue

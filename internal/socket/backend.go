@@ -405,6 +405,11 @@ func (b *SocketBackend) Teardown(ctx context.Context, ep execution.Endpoint) err
 	return teardownOn(ctx, c, ep.ID)
 }
 
+// Release ends an abandoned session (see execution.Backend).
+func (b *SocketBackend) Release(ctx context.Context, ep execution.Endpoint) error {
+	return b.Teardown(ctx, ep)
+}
+
 // errNoReply marks a request the worker never answered: the connection
 // dropped or timed out, as opposed to a refusal.
 var errNoReply = errors.New("no reply from the worker")

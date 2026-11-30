@@ -7,6 +7,7 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -86,11 +87,22 @@ type Backend interface {
 	// max_runtime expiry, or on explicit nuke.
 	Teardown(ctx context.Context, ep Endpoint) error
 
+	// Release tears down an environment the daemon found abandoned, but only
+	// when nothing would be lost. It returns an error wrapping ErrUnsavedWork,
+	// leaving the environment as it was, when it holds untracked files,
+	// uncommitted changes or unpushed commits. Any other error also leaves the
+	// caller free to retry: a backend that cannot tell must not destroy.
+	Release(ctx context.Context, ep Endpoint) error
+
 	// Discover re-finds live endpoints from provider-side state by identity,
 	// so the daemon can reattach after a restart and the reaper can sweep
 	// orphans. Empty filter fields match everything.
 	Discover(ctx context.Context, filter IdentityTags) ([]Endpoint, error)
 }
+
+// ErrUnsavedWork marks a Release refused because tearing the environment down
+// would destroy work.
+var ErrUnsavedWork = errors.New("environment holds unsaved work")
 
 // Factory constructs a backend from a rig's execution config (which includes
 // the provider's opaque extension via cfg.ProviderExtension()).
