@@ -676,6 +676,232 @@ func TestReapIdlePolecat_ReapsIdleNoHook(t *testing.T) {
 	}
 }
 
+// writeFakeTmuxWithPane creates a fake tmux for a live session whose pane runs
+// paneCommand and shows paneText. processNames, when set, is the session's
+// GT_PROCESS_NAMES, as a remote backend sets it to its launcher.
+func writeFakeTmuxWithPane(t *testing.T, dir, paneCommand, processNames, paneText string) {
+	t.Helper()
+	script := fmt.Sprintf("#!/bin/sh\n"+
+		"case \"$*\" in\n"+
+		"  *has-session*) exit 0;;\n"+
+		"  *show-environment*GT_PROCESS_NAMES) [ -n '%[2]s' ] || exit 1; echo 'GT_PROCESS_NAMES=%[2]s';;\n"+
+		"  *display-message*) echo '%[1]s';;\n"+
+		"  *capture-pane*) printf '%%s\\n' '%[3]s';;\n"+
+		"  *kill-session*) exit 0;;\n"+
+		"  *) exit 1;;\n"+
+		"esac\n", paneCommand, processNames, paneText)
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0755); err != nil {
+		t.Fatalf("writing fake tmux: %v", err)
+	}
+}
+
+// idleReapFixture is a daemon with one live polecat session, myr-mycat, whose
+// heartbeat says "working" and went stale 20 minutes ago.
+func idleReapFixture(t *testing.T, binDir, bdPath string) (d *Daemon, logBuf *strings.Builder, heartbeat time.Time) {
+	t.Helper()
+	old := session.DefaultRegistry()
+	reg := session.NewPrefixRegistry()
+	reg.Register("myr", "myr")
+	session.SetDefaultRegistry(reg)
+	t.Cleanup(func() { session.SetDefaultRegistry(old) })
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	townRoot := t.TempDir()
+	logBuf = &strings.Builder{}
+	d = &Daemon{
+		config: &Config{TownRoot: townRoot},
+		logger: log.New(logBuf, "", 0),
+		tmux:   tmux.NewTmuxWithSocket(""),
+		bdPath: bdPath,
+	}
+
+	heartbeat = time.Now().UTC().Add(-20 * time.Minute)
+	hbPath := filepath.Join(townRoot, ".runtime", "heartbeats", "myr-mycat.json")
+	if err := os.MkdirAll(filepath.Dir(hbPath), 0755); err != nil {
+		t.Fatalf("creating heartbeat dir: %v", err)
+	}
+	data, err := json.Marshal(polecat.SessionHeartbeat{Timestamp: heartbeat, State: polecat.HeartbeatWorking})
+	if err != nil {
+		t.Fatalf("marshaling heartbeat: %v", err)
+	}
+	if err := os.WriteFile(hbPath, data, 0644); err != nil {
+		t.Fatalf("writing heartbeat: %v", err)
+	}
+	return d, logBuf, heartbeat
+}
+
+const (
+	testIdlePane = "❯ \n  ⏵⏵ bypass permissions on"
+	testBusyPane = "✻ Working… (esc to interrupt)\n❯ \n  ⏵⏵ bypass permissions on"
+)
+
+// A polecat with no assigned work and a stale heartbeat is reaped once its
+// pane has sat at the idle prompt for the timeout, although its pane process
+// is alive: the agent for a local polecat, the backend's launcher for a remote
+// one. A pane that shows the agent working is left alone (GH#3342), and so is
+// one whose idle prompt has not been watched for the whole timeout.
+func TestReapIdlePolecat_LiveProcessAtIdlePrompt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mocks for tmux and bd")
+	}
+	tests := []struct {
+		name         string
+		paneCommand  string
+		processNames string
+		paneText     string
+		idleSeenFor  time.Duration // 0: this pass is the first to see the pane
+		hbChanged    bool          // the heartbeat was written after the idle run began
+		wantReap     bool
+	}{
+		{"remote launcher, idle prompt", "launcher", "launcher", testIdlePane, 15 * time.Minute, false, true},
+		{"remote launcher, agent working", "launcher", "launcher", testBusyPane, 15 * time.Minute, false, false},
+		{"local agent, idle prompt", "claude", "", testIdlePane, 15 * time.Minute, false, true},
+		{"local agent, working", "claude", "", testBusyPane, 15 * time.Minute, false, false},
+		{"idle prompt first seen this pass", "claude", "", testIdlePane, 0, false, false},
+		{"idle prompt seen for less than the timeout", "claude", "", testIdlePane, 12 * time.Minute, false, false},
+		{"heartbeat written since the idle run began", "claude", "", testIdlePane, 15 * time.Minute, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			writeFakeTmuxWithPane(t, binDir, tt.paneCommand, tt.processNames, tt.paneText)
+			bdPath := writeFakeTestBD(t, binDir, "working", "working", "", time.Now().UTC().Format(time.RFC3339))
+			d, logBuf, heartbeat := idleReapFixture(t, binDir, bdPath)
+			if !d.tmux.IsAgentAlive("myr-mycat") {
+				t.Fatalf("fixture: pane process %q must count as alive", tt.paneCommand)
+			}
+			if tt.idleSeenFor > 0 {
+				if tt.hbChanged {
+					heartbeat = heartbeat.Add(-time.Minute)
+				}
+				d.notePromptIdle("myr-mycat", heartbeat, true, time.Now().Add(-tt.idleSeenFor))
+			}
+
+			d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 0)
+
+			if got := strings.Contains(logBuf.String(), "working-no-hook"); got != tt.wantReap {
+				t.Errorf("reaped = %v, want %v (log: %q)", got, tt.wantReap, logBuf.String())
+			}
+		})
+	}
+}
+
+// One pass that sees the pane busy starts the idle run over, so a pane that
+// alternates between busy and idle frames never accumulates the timeout.
+func TestNotePromptIdle_BusyFrameRestartsRun(t *testing.T) {
+	d := &Daemon{}
+	hb := time.Now().Add(-time.Hour)
+	t0 := time.Now()
+	for i, idle := range []bool{true, false, true, false, true} {
+		if got := d.notePromptIdle("s", hb, idle, t0.Add(time.Duration(i)*10*time.Minute)); got != 0 {
+			t.Fatalf("pass %d: idle for %v across a busy frame, want 0", i, got)
+		}
+	}
+	if got := d.notePromptIdle("s", hb, true, t0.Add(50*time.Minute)); got != 10*time.Minute {
+		t.Errorf("unbroken run = %v, want 10m", got)
+	}
+	d.forgetPromptIdle("s")
+	if got := d.notePromptIdle("s", hb, true, t0.Add(60*time.Minute)); got != 0 {
+		t.Errorf("run survived forgetPromptIdle: %v", got)
+	}
+}
+
+// A failing bd list leaves "has this polecat work?" unknown. The polecat must
+// not be reaped on it, whether or not the agent bead lookup succeeded.
+func TestReapIdlePolecat_SkipsWhenWorkLookupFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mocks for tmux and bd")
+	}
+	agentJSON := `[{"id":"gt-myr-polecat-mycat","issue_type":"agent","labels":["gt:agent"],"description":"agent_state: working","hook_bead":"","agent_state":"working","updated_at":"` + time.Now().UTC().Format(time.RFC3339) + `"}]`
+	tests := []struct {
+		name string
+		show string
+	}{
+		{"agent bead readable", "echo '" + agentJSON + "'"},
+		{"agent bead lookup fails too", "exit 1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			// Idle shell, no agent process: every other condition for a reap holds.
+			writeFakeTmuxWithPane(t, binDir, "bash", "", testIdlePane)
+			bdPath := filepath.Join(binDir, "bd")
+			script := "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then echo 'database is locked' >&2; exit 1; fi\n" + tt.show + "\n"
+			if err := os.WriteFile(bdPath, []byte(script), 0755); err != nil {
+				t.Fatalf("writing fake bd: %v", err)
+			}
+			d, logBuf, heartbeat := idleReapFixture(t, binDir, bdPath)
+			d.notePromptIdle("myr-mycat", heartbeat, true, time.Now().Add(-time.Hour))
+
+			d.reapIdlePolecat("myr", "mycat", 5*time.Minute, 0)
+
+			if strings.Contains(logBuf.String(), "Reaping idle polecat") {
+				t.Errorf("reaped a polecat whose assigned work could not be read: %q", logBuf.String())
+			}
+		})
+	}
+}
+
+// bd list answers "no matches" in more than one way, and may put warnings on
+// stdout. None of that is a failed lookup.
+func TestBDListHasRows(t *testing.T) {
+	tests := []struct {
+		name    string
+		output  string
+		want    bool
+		wantErr bool
+	}{
+		{"empty array", "[]\n", false, false},
+		{"no output", "", false, false},
+		{"plain text for no matches", "No issues found.\n", false, false},
+		{"warning then empty array", "warning: beads.role not configured\n[]\n", false, false},
+		{"warning then nothing", "warning: beads.role not configured\n", false, false},
+		{"rows", `[{"id":"gt-1"}]`, true, false},
+		{"warning then rows", "warning: beads.role not configured\n[{\"id\":\"gt-1\"}]\n", true, false},
+		{"truncated JSON", `[{"id":"gt-1"`, false, true},
+		{"JSON object, not a list", `{"error":"database is locked"}`, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := bdListHasRows([]byte(tt.output))
+			if got != tt.want || (err != nil) != tt.wantErr {
+				t.Errorf("bdListHasRows(%q) = %v, %v; want %v, error=%v", tt.output, got, err, tt.want, tt.wantErr)
+			}
+		})
+	}
+}
+
+// A work-free polecat is still reaped when bd list says "no matches" as text,
+// as nothing at all, or behind a stdout warning.
+func TestReapIdlePolecat_ReapsWhenWorkListIsEmptyAsText(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mocks for tmux and bd")
+	}
+	agentJSON := `[{"id":"gt-myr-polecat-mycat","issue_type":"agent","labels":["gt:agent"],"description":"agent_state: working","hook_bead":"","agent_state":"working","updated_at":"` + time.Now().UTC().Format(time.RFC3339) + `"}]`
+	for name, list := range map[string]string{
+		"plain text":         "echo 'No issues found.'",
+		"no output":          ":",
+		"warning then array": "echo 'warning: beads.role not configured'; echo '[]'",
+	} {
+		t.Run(name, func(t *testing.T) {
+			binDir := t.TempDir()
+			writeFakeTmuxWithPane(t, binDir, "bash", "", testIdlePane)
+			bdPath := filepath.Join(binDir, "bd")
+			script := "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then " + list + "; exit 0; fi\necho '" + agentJSON + "'\n"
+			if err := os.WriteFile(bdPath, []byte(script), 0755); err != nil {
+				t.Fatalf("writing fake bd: %v", err)
+			}
+			d, logBuf, _ := idleReapFixture(t, binDir, bdPath)
+
+			d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 0)
+
+			if !strings.Contains(logBuf.String(), "working-no-hook") {
+				t.Errorf("expected the work-free polecat to be reaped, got: %q", logBuf.String())
+			}
+		})
+	}
+}
+
 // A legacy hook_bead left on an agent bead says nothing about current work.
 func TestReapIdlePolecat_IgnoresLegacyHookBead(t *testing.T) {
 	if runtime.GOOS == "windows" {

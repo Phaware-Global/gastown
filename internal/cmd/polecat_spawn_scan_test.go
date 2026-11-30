@@ -61,6 +61,12 @@ func (f *fakeSpawnManager) Get(name string) (*polecat.Polecat, error) {
 
 func (f *fakeSpawnManager) Remove(string, bool) error { return nil }
 
+func (f *fakeSpawnManager) ReuseDecisionForPolecat(string, polecat.State) polecat.SlotReuseDecision {
+	return polecat.SlotReuseDecision{Reusable: true}
+}
+
+func (f *fakeSpawnManager) ReleaseUnstartedReuse(string) error { return nil }
+
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
