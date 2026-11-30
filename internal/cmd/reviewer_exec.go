@@ -4,14 +4,16 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/reviewer"
+	"github.com/steveyegge/gastown/internal/workspace"
 )
 
 var reviewerExecCmd = &cobra.Command{
 	Use:   "exec -- <command> [args...]",
-	Short: "Run PR code away from the town's tmux and Dolt servers",
+	Short: "Run PR code without the town's secrets or services",
 	Long: `Run a command that executes code from a pull request checkout, such as its
-tests or build scripts, away from the town's services.
+tests or build scripts, without the town's secrets or services.
 
 The Reviewer does not run PR code: that stays forbidden to it, and its guard
 blocks this command.
@@ -20,20 +22,24 @@ The command starts in a private temporary directory, not in the checkout, so
 name the checkout: it is in GT_PR_CHECKOUT, and "$PWD" in your own shell.
 
   gt reviewer exec -- go -C "$PWD" test ./...
-  gt reviewer exec -- make -C "$PWD" test
-  gt reviewer exec -- env -C "$PWD/web" npm test
+  gt reviewer exec -- sh -c 'cd "$GT_PR_CHECKOUT" && go vet ./...'
 
-It also starts without the variables that lead to the town's tmux server, town
-directory or beads store, with a private TMUX_TMPDIR, and with the Dolt port of
-gt and bd forced to one nothing listens on. Everything else is inherited.
+It inherits only the variables builds and tests need (PATH, locale, TMPDIR, Go
+and cgo settings), so no tokens, SSH agent or askpass program. HOME and
+GH_CONFIG_DIR are empty private directories, removed afterwards. The Go path and
+caches stay where they are. TMUX_TMPDIR is private, and the Dolt port of gt and
+bd is forced to one nothing listens on.
 
-This guards against accidents, not hostile code: the command can still read and
-write files, including the town's, and can reach the town's servers by name.
+This guards against accidents and casual reads, not hostile code: the command
+runs as the same user, so it can still read credentials by absolute path or from
+the OS keychain, read other processes' environments, write files (the town's and
+the Go caches included) and reach the town's servers by name.
 
 The exit code is the command's.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		code, err := reviewer.RunPRCommand(args, os.Stdin, os.Stdout, os.Stderr)
+		townRoot, _ := workspace.FindFromCwd() // outside a town there are no configured names
+		code, err := reviewer.RunPRCommand(args, config.ConfiguredSecretEnvNames(townRoot), os.Stdin, os.Stdout, os.Stderr)
 		if err != nil {
 			return err
 		}

@@ -21,7 +21,7 @@ func TestRunPRCommandStopsTmuxServersTheCommandLeft(t *testing.T) {
 	}
 	var out bytes.Buffer
 	code, err := RunPRCommand([]string{"sh", "-c",
-		`tmux -L left new-session -d -s s "sleep 60" && tmux -L left display-message -p '#{pid}'`}, nil, &out, &out)
+		`tmux -L left new-session -d -s s "sleep 60" && tmux -L left display-message -p '#{pid}'`}, nil, nil, &out, &out)
 	if err != nil || code != 0 {
 		t.Fatalf("code=%d err=%v output=%s", code, err, out.String())
 	}

@@ -5,6 +5,7 @@ package reviewer
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -28,12 +29,15 @@ func envSeenByPRCommand(t *testing.T) map[string]string {
 	for _, name := range slices.Concat([]string{"TMUX_TMPDIR", "BEADS_DOLT_AUTO_START"}, forcedVars, townVars) {
 		t.Setenv(name, "inherited")
 	}
-	t.Setenv("PR_CODE_NEEDS_THIS", "kept")
+	t.Setenv("GH_TOKEN", "inherited")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("LC_ALL", "C")
 	var out bytes.Buffer
-	script := `for n in TMUX_TMPDIR BEADS_DOLT_AUTO_START PR_CODE_NEEDS_THIS GT_PR_CHECKOUT PWD ` +
+	script := `for n in TMUX_TMPDIR BEADS_DOLT_AUTO_START GH_TOKEN LC_ALL HOME GOMODCACHE GT_PR_CHECKOUT PWD ` +
 		strings.Join(slices.Concat(forcedVars, townVars), " ") + `; do eval "if [ -n \"\${$n+x}\" ]; then echo $n=\$$n; fi"; done
-		test -d "$TMUX_TMPDIR" && echo DIR_EXISTS=yes`
-	code, err := RunPRCommand([]string{"sh", "-c", script}, nil, &out, &out)
+		test -d "$TMUX_TMPDIR" && echo DIR_EXISTS=yes
+		for d in "$HOME" "$GH_CONFIG_DIR"; do test -d "$d" && test -z "$(ls -A "$d")" && echo EMPTY_DIRS=${d##*/}; done`
+	code, err := RunPRCommand([]string{"sh", "-c", script}, nil, nil, &out, &out)
 	if err != nil || code != 0 {
 		t.Fatalf("code=%d err=%v output=%s", code, err, out.String())
 	}
@@ -60,8 +64,19 @@ func TestRunPRCommandKeepsTheTownOutOfReach(t *testing.T) {
 	if env["BEADS_DOLT_AUTO_START"] != "0" {
 		t.Errorf("BEADS_DOLT_AUTO_START = %q, want 0", env["BEADS_DOLT_AUTO_START"])
 	}
-	if env["PR_CODE_NEEDS_THIS"] != "kept" {
-		t.Error("an unrelated variable was removed")
+	if _, set := env["GH_TOKEN"]; set {
+		t.Error("GH_TOKEN reaches the command")
+	}
+	if env["LC_ALL"] != "C" {
+		t.Error("the locale was removed")
+	}
+	// Both directories were found empty; gh's, listed last, wins the map entry.
+	if env["EMPTY_DIRS"] != privateGHConfig || env["HOME"] == os.Getenv("HOME") {
+		t.Errorf("HOME = %q, want it and GH_CONFIG_DIR private and empty", env["HOME"])
+	}
+	// Moving HOME must not move Go's module cache.
+	if _, err := exec.LookPath("go"); err == nil && (env["GOMODCACHE"] == "" || strings.HasPrefix(env["GOMODCACHE"], env["HOME"])) {
+		t.Errorf("GOMODCACHE = %q, want the one in use before", env["GOMODCACHE"])
 	}
 }
 
@@ -80,11 +95,11 @@ func TestRunPRCommandUsesAPrivateTmuxDirAndRemovesIt(t *testing.T) {
 }
 
 func TestRunPRCommandReportsTheExitCode(t *testing.T) {
-	code, err := RunPRCommand([]string{"sh", "-c", "exit 7"}, nil, nil, nil)
+	code, err := RunPRCommand([]string{"sh", "-c", "exit 7"}, nil, nil, nil, nil)
 	if err != nil || code != 7 {
 		t.Errorf("code=%d err=%v, want 7", code, err)
 	}
-	if _, err := RunPRCommand([]string{"gt-no-such-command"}, nil, nil, nil); err == nil {
+	if _, err := RunPRCommand([]string{"gt-no-such-command"}, nil, nil, nil, nil); err == nil {
 		t.Error("a command that cannot start reported no error")
 	}
 }
@@ -104,7 +119,7 @@ func TestRunPRCommandStartsOutsideTheCheckout(t *testing.T) {
 		t.Errorf("PWD = %q, want the private directory %q", env["PWD"], env["TMUX_TMPDIR"])
 	}
 	var out bytes.Buffer
-	code, err := RunPRCommand([]string{"pwd", "-P"}, nil, &out, &out)
+	code, err := RunPRCommand([]string{"pwd", "-P"}, nil, nil, &out, &out)
 	if err != nil || code != 0 {
 		t.Fatalf("code=%d err=%v output=%s", code, err, out.String())
 	}

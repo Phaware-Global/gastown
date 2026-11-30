@@ -1,6 +1,7 @@
 package reviewer
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -8,32 +9,43 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 // Code from a pull request (its tests, its build scripts) runs through
-// RunPRCommand, not in the reviewer's own environment. That environment leads to
-// the town's tmux server and Dolt server, and a branch's tests may act on
-// whatever they can reach. This guards against accidents, not against hostile
-// code: it can drop the variables set here, open the town's socket or Dolt port
-// by name, or read and write the town's files.
+// RunPRCommand, not in the reviewer's own environment. That environment holds
+// the reviewer's GitHub token and other secrets, and leads to the town's tmux
+// and Dolt servers. This guards against accidents and casual reads, not against
+// hostile code: it runs as the same user, so it can still read credentials by
+// absolute path or from the OS keychain, read other processes' environments,
+// and reach the town's socket or Dolt port by name.
 
-// townReachVars are removed from the environment of a PR command.
-var townReachVars = []string{
-	"TMUX", "TMUX_PANE", "TMUX_TMPDIR", "GT_TOWN_SOCKET", "GT_TMUX_SOCKET",
-	"GT_TOWN_ROOT", "GT_ROOT",
-	"BEADS_DIR", "BEADS_DB", "BD_DB", "BEADS_SHARED_SERVER_DIR",
-	"GT_DOLT_PORT", "BEADS_DOLT_PORT", "BEADS_DOLT_SERVER_PORT", doltport.ForceEnv,
-	"GT_DOLT_HOST", "BEADS_DOLT_HOST", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_DATABASE",
-	"BEADS_DOLT_AUTO_START",
-	"PWD", "OLDPWD", CheckoutEnv,
+// prEnvNames are the only variables, besides the LC_ locale ones, that a PR
+// command inherits: what builds and tests need.
+var prEnvNames = []string{
+	"PATH", "LANG", "LANGUAGE", "TZ", "TERM", "USER", "LOGNAME", "SHELL", "TMPDIR", "CI",
+	"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOFLAGS", "GOTOOLCHAIN", "GOPROXY", "GOSUMDB", "GOMAXPROCS",
+	"CC", "CXX", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS",
+	"PKG_CONFIG_PATH", "SDKROOT", "DEVELOPER_DIR",
+	// Windows
+	"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
 }
+
+// goEnvNames are the Go settings that default to places under HOME or may be
+// stored there by "go env -w", so a private HOME would lose them.
+var goEnvNames = []string{"GOPATH", "GOCACHE", "GOMODCACHE", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"}
+
+// urlCredentials matches a user or password in a URL, as a proxy setting may
+// carry.
+var urlCredentials = regexp.MustCompile(`://[^/\s]*@`)
 
 // CheckoutEnv tells a PR command where the checkout is, since it does not start
 // there.
@@ -43,14 +55,32 @@ const CheckoutEnv = "GT_PR_CHECKOUT"
 // port, gt and bd fall back to the production server's.
 const deadDoltPort = "1"
 
-// prCommandEnv returns environ without townReachVars, with the working
-// directory and tmux in privateDir and Dolt at a port nothing listens on.
-func prCommandEnv(environ []string, privateDir, checkout string) []string {
-	env := slices.DeleteFunc(slices.Clone(environ), func(entry string) bool {
-		name, _, _ := strings.Cut(entry, "=")
-		return slices.Contains(townReachVars, name)
-	})
+// prCommandEnv returns the environment of a PR command: the allowed part of
+// environ, less anything secret by name (see config.IsSecretEnvName, given
+// configured), with HOME, gh's configuration, the working directory and tmux in
+// privateDir, and Dolt at a port nothing listens on.
+func prCommandEnv(environ, configured []string, privateDir, checkout string) []string {
+	var env []string
+	for _, entry := range environ {
+		name, value, _ := strings.Cut(entry, "=")
+		key := name
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(name) // names there ignore case
+		}
+		allowed := slices.Contains(prEnvNames, key) || strings.HasPrefix(key, "LC_")
+		if allowed && !config.IsSecretEnvName(name, configured) && !urlCredentials.MatchString(value) {
+			env = append(env, entry)
+		}
+	}
+	home := filepath.Join(privateDir, privateHome)
 	return append(env,
+		"HOME="+home,
+		"USERPROFILE="+home,
+		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
+		"GH_CONFIG_DIR="+filepath.Join(privateDir, privateGHConfig),
+		// The system's git configuration may name a credential helper.
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
 		"PWD="+privateDir,
 		CheckoutEnv+"="+checkout,
 		"TMUX_TMPDIR="+privateDir,
@@ -65,12 +95,38 @@ func prCommandEnv(environ []string, privateDir, checkout string) []string {
 	)
 }
 
+// withGoEnv returns environ with goEnvNames set to what go uses now. Without go
+// there is nothing to preserve.
+func withGoEnv(environ []string, dir string) []string {
+	c := exec.Command("go", append([]string{"env", "-json"}, goEnvNames...)...) //nolint:gosec // fixed arguments
+	c.Dir, c.Env = dir, environ
+	out, err := c.Output()
+	var values map[string]string
+	if err != nil || json.Unmarshal(out, &values) != nil {
+		return environ
+	}
+	env := slices.Clone(environ)
+	for _, name := range goEnvNames {
+		if values[name] != "" {
+			env = append(env, name+"="+values[name])
+		}
+	}
+	return env
+}
+
+// The directories under the private one that stand in for HOME and gh's
+// configuration. Both start empty.
+const (
+	privateHome     = "home"
+	privateGHConfig = "gh"
+)
+
 // RunPRCommand runs argv with the environment of prCommandEnv, in a private
 // temporary directory outside the town, so that nothing found from the working
 // directory (a workspace, a .beads redirect) leads back to it. The directory is
 // removed afterwards, along with any tmux server started in it. It returns the
 // command's exit code; err reports a command that did not run.
-func RunPRCommand(argv []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+func RunPRCommand(argv, configured []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	checkout, err := os.Getwd()
 	if err != nil {
 		return 0, fmt.Errorf("finding the checkout: %w", err)
@@ -84,10 +140,15 @@ func RunPRCommand(argv []string, stdin io.Reader, stdout, stderr io.Writer) (int
 		return 0, fmt.Errorf("making a private directory: %w", err)
 	}
 	defer removeTmuxDir(privateDir)
+	for _, name := range []string{privateHome, privateGHConfig} {
+		if err := os.Mkdir(filepath.Join(privateDir, name), 0o700); err != nil {
+			return 0, fmt.Errorf("making a private directory: %w", err)
+		}
+	}
 
 	c := exec.Command(argv[0], argv[1:]...) //nolint:gosec // the caller's command
 	c.Dir = privateDir
-	c.Env = prCommandEnv(os.Environ(), privateDir, checkout)
+	c.Env = prCommandEnv(withGoEnv(os.Environ(), privateDir), configured, privateDir, checkout)
 	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
 	// A background process the command leaves behind must not hold us open.
 	c.WaitDelay = 10 * time.Second
