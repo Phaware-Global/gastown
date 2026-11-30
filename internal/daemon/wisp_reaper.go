@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/reaper"
 	"github.com/steveyegge/gastown/internal/util"
 )
@@ -264,6 +265,9 @@ func (d *Daemon) dispatchReaperDog(vars map[string]string) error {
 func (d *Daemon) doltServerPort() int {
 	if d.doltServer != nil {
 		return d.doltServer.config.Port
+	}
+	if port, ok := doltport.Forced(); ok {
+		return port
 	}
 	return 3307
 }

@@ -762,7 +762,7 @@ func (b *Beads) buildRunEnv() []string {
 			env = append(env, fmt.Sprintf("BEADS_DOLT_PORT=%d", b.serverPort))
 			env = append(env, "BEADS_DOLT_AUTO_START=0")
 		}
-		return disableBDMetrics(SuppressBDSideEffects(env))
+		return doltport.Apply(disableBDMetrics(SuppressBDSideEffects(env)))
 	}
 	// runWithStdin appends BEADS_DIR after probing bd --allow-stale support, so
 	// keep buildRunEnv focused on Dolt target isolation and avoid duplicate
@@ -792,7 +792,7 @@ func (b *Beads) buildRoutingEnv() []string {
 			env = append(env, fmt.Sprintf("BEADS_DOLT_PORT=%d", b.serverPort))
 			env = append(env, "BEADS_DOLT_AUTO_START=0")
 		}
-		return disableBDMetrics(SuppressBDSideEffects(env))
+		return doltport.Apply(disableBDMetrics(SuppressBDSideEffects(env)))
 	}
 	env := BuildRoutingBDEnv(os.Environ(), b.getResolvedBeadsDir())
 	return StripEnvKey(env, "BEADS_DOLT_SERVER_PORT")
@@ -877,7 +877,7 @@ func overrideDoltEnvFromBeadsDir(env []string, beadsDir string) []string {
 	if database != "" {
 		env = append(env, "BEADS_DOLT_SERVER_DATABASE="+database)
 	}
-	return env
+	return doltport.Apply(env)
 }
 
 // doltConnectionFromBeadsDir reads the preferred Dolt connection info for a

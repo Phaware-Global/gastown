@@ -742,6 +742,8 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 		TownRoot:     townRoot,
 		BaseBranch:   slingBaseBranch,
 		ResumeBranch: slingResumeBranch,
+		TargetHoldsBead: (info.Status == "pinned" || info.Status == "hooked" || info.Status == "in_progress") &&
+			slingTargetIsHolder(target, info.Assignee),
 	})
 	if err != nil {
 		return err
@@ -767,6 +769,13 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	}
 	delayedDogInfo := resolved.DelayedDogInfo
 	newPolecatInfo := resolved.NewPolecatInfo
+	// A named polecat that was moved to a work branch but never got its session
+	// is returned to the idle pool, or it cannot be slung to again.
+	defer func() {
+		if retErr != nil && newPolecatInfo != nil && newPolecatInfo.Existing && !newPolecatInfo.SessionStarted() {
+			releaseNamedPolecatFn(townRoot, newPolecatInfo)
+		}
+	}()
 	isSelfSling := resolved.IsSelfSling
 	rollbackSpawnedPolecat := func(reason string) {
 		if newPolecatInfo == nil {
