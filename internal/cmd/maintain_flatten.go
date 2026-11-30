@@ -23,6 +23,10 @@ const (
 // flattened, so the flatten was abandoned.
 var errMaintainWritersActive = errors.New("writers are active")
 
+// errMaintainIntegrity means the flattened commit did not match main's, so it
+// was not made live.
+var errMaintainIntegrity = errors.New("integrity")
+
 type maintainFlattenOpts struct {
 	quiet time.Duration
 	// beforeVerify and beforeSwap are test hooks; nil in production. branch is
@@ -231,10 +235,10 @@ func maintainReadContents(ctx context.Context, conn *sql.Conn, branch string) (m
 
 func maintainCompareContents(want, got maintainContents) error {
 	if !maps.Equal(want.rows, got.rows) {
-		return fmt.Errorf("integrity: row counts differ: before=%v flattened=%v", want.rows, got.rows)
+		return fmt.Errorf("%w: row counts differ: before=%v flattened=%v", errMaintainIntegrity, want.rows, got.rows)
 	}
 	if want.hash != got.hash {
-		return fmt.Errorf("integrity: content hash differs: before=%s flattened=%s", want.hash, got.hash)
+		return fmt.Errorf("%w: content hash differs: before=%s flattened=%s", errMaintainIntegrity, want.hash, got.hash)
 	}
 	return nil
 }

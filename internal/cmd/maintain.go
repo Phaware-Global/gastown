@@ -63,7 +63,8 @@ the database is skipped and the command exits non-zero.
 
 Flatten builds the new commit on a temporary branch and makes it live only if
 its row counts and content hash match. A database that changes while being
-flattened is left with its history unchanged.
+flattened is left with its history unchanged. A refused or failed flatten is
+counted in the summary and the command exits non-zero.
 
 Use --force for non-interactive mode (daemon/cron), or run interactively
 to review the plan before proceeding.
@@ -283,6 +284,7 @@ func maintainExecute(dataDir string, dbInfos []maintainDBInfo, threshold int, op
 
 	// Phase 4: Flatten (server up).
 	totalFlattened := 0
+	var refused, failed []string
 	if flattenCount > 0 {
 		fmt.Printf("\n%s Flattening databases...\n", style.Bold.Render("●"))
 		for _, db := range dbInfos {
@@ -290,9 +292,15 @@ func maintainExecute(dataDir string, dbInfos []maintainDBInfo, threshold int, op
 				continue
 			}
 			preCount := db.commitCount
-			if err := ops.flatten(db.name); err != nil {
+			err := ops.flatten(db.name)
+			switch {
+			case errors.Is(err, errMaintainWritersActive), errors.Is(err, errMaintainIntegrity):
+				fmt.Printf("  %s %s: flatten refused: %v\n", style.Bold.Render("✗"), db.name, err)
+				refused = append(refused, db.name)
+			case err != nil:
 				fmt.Printf("  %s %s: flatten failed: %v\n", style.Bold.Render("✗"), db.name, err)
-			} else {
+				failed = append(failed, db.name)
+			default:
 				postCount, _ := ops.count(db.name)
 				fmt.Printf("  %s %s: %d → %d commits\n", style.Bold.Render("✓"), db.name, preCount, postCount)
 				totalFlattened++
@@ -318,15 +326,38 @@ func maintainExecute(dataDir string, dbInfos []maintainDBInfo, threshold int, op
 	}
 
 	elapsed := time.Since(start)
-	fmt.Printf("\n%s Maintenance complete (%v)\n", style.Success.Render("✓"), elapsed.Round(time.Second))
+	if len(refused)+len(failed) > 0 {
+		fmt.Printf("\n%s Maintenance finished, flatten incomplete (%v)\n", style.Warning.Render("!"), elapsed.Round(time.Second))
+	} else {
+		fmt.Printf("\n%s Maintenance complete (%v)\n", style.Success.Render("✓"), elapsed.Round(time.Second))
+	}
 	fmt.Printf("  Wisps reaped: %d\n", totalReaped)
 	fmt.Printf("  Databases flattened: %d\n", totalFlattened)
+	if len(refused) > 0 {
+		fmt.Printf("  Databases flatten refused: %d (%s)\n", len(refused), strings.Join(refused, ", "))
+	}
+	if len(failed) > 0 {
+		fmt.Printf("  Databases flatten failed: %d (%s)\n", len(failed), strings.Join(failed, ", "))
+	}
 	fmt.Printf("  Databases gc'd: %d\n", gcCount)
 	if len(noBackup) > 0 {
 		fmt.Printf("  Not flattened or gc'd (no <name>-backup remote): %s\n", strings.Join(noBackup, ", "))
 	}
 
-	return maintainUnconfirmedError(unconfirmed)
+	return errors.Join(
+		maintainUnconfirmedError(unconfirmed),
+		maintainFlattenError("refused", refused),
+		maintainFlattenError("failed", failed),
+	)
+}
+
+// maintainFlattenError fails the command for databases that were due a flatten
+// and did not get one, so that the daemon escalates.
+func maintainFlattenError(outcome string, databases []string) error {
+	if len(databases) == 0 {
+		return nil
+	}
+	return fmt.Errorf("flatten %s for %d database(s): %s", outcome, len(databases), strings.Join(databases, ", "))
 }
 
 // maintainUnconfirmedError fails the command for databases whose backup could
