@@ -394,14 +394,6 @@ func AgentEnv(cfg AgentEnvConfig) map[string]string {
 		}
 	}
 
-	if port, ok := doltport.Forced(); ok {
-		portStr := strconv.Itoa(port)
-		// As given, so that a child refuses a value that names no port too.
-		env[doltport.ForceEnv] = os.Getenv(doltport.ForceEnv)
-		env["GT_DOLT_PORT"] = portStr
-		env["BEADS_DOLT_PORT"] = portStr
-	}
-
 	// Suppress bd's Dolt auto-start for all Gas Town agents (GH#2930).
 	// Gas Town manages its own Dolt server (gt dolt start/stop). When the
 	// server is momentarily unreachable (restart, journal hiccup), bd's
@@ -421,6 +413,12 @@ func AgentEnv(cfg AgentEnvConfig) map[string]string {
 		} else if v := os.Getenv("GT_DOLT_HOST"); v != "" {
 			env["BEADS_DOLT_SERVER_HOST"] = v
 		}
+	}
+
+	if forced := doltport.Env(); forced != nil {
+		// As given, so that a child refuses a value that names no port too.
+		env[doltport.ForceEnv] = os.Getenv(doltport.ForceEnv)
+		maps.Copy(env, forced)
 	}
 
 	// Pass through cloud API credentials and provider configuration from the parent shell.
