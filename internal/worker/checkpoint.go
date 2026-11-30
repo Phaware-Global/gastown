@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,12 +49,26 @@ type Checkpointer struct {
 	lastTree string // tree hash of the last checkpoint taken (skip no-ops)
 }
 
+// ValidateRemoteURL accepts the checkpoint remotes host git can push to: an
+// http, https or file URL, or an absolute path. A relative path or a remote
+// name would resolve to a repository the agent can write, and pushing to a
+// local repository runs its hooks.
+func ValidateRemoteURL(remote string) error {
+	if filepath.IsAbs(remote) {
+		return nil
+	}
+	for _, scheme := range []string{"http://", "https://", "file://"} {
+		if strings.HasPrefix(remote, scheme) {
+			return nil
+		}
+	}
+	return fmt.Errorf("checkpoint remote %q must be an http, https or file URL or an absolute path", remote)
+}
+
 // open prepares the host-side repository and reads the worktree's HEAD.
 func (c *Checkpointer) open(ctx context.Context) (*HostGit, error) {
-	// A relative path or a remote name would resolve to a repository the agent
-	// can write, and pushing to a local repository runs its hooks.
-	if !strings.Contains(c.RemoteURL, "://") && !filepath.IsAbs(c.RemoteURL) {
-		return nil, fmt.Errorf("checkpoint remote %q must be a URL or an absolute path", c.RemoteURL)
+	if err := ValidateRemoteURL(c.RemoteURL); err != nil {
+		return nil, err
 	}
 	return OpenHostGit(ctx, c.GitDir, c.Worktree)
 }
@@ -125,6 +140,12 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 	if err != nil {
 		return false, err
 	}
+	// Every attempt writes objects, including ones that push nothing.
+	defer func() {
+		if cerr := git.Compact(ctx); cerr != nil {
+			slog.Default().Warn("compacting the checkpoint repository", "dir", c.GitDir, "err", cerr)
+		}
+	}()
 	tree, err := c.buildTree(ctx, git)
 	if err != nil {
 		return false, err

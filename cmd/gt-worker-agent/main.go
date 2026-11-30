@@ -162,15 +162,21 @@ func main() {
 				os.Exit(2)
 			}
 		}
+		// Fail now: later this shows only as failed checkpoints and then a
+		// dead-man release.
+		if err := worker.ValidateRemoteURL(remoteURL); err != nil {
+			log.Error("invalid -git-remote", "err", err)
+			os.Exit(2)
+		}
 		// git runs from elsewhere, so a relative worktree path would not resolve.
 		worktreeAbs, err := filepath.Abs(*worktree)
 		if err != nil {
 			log.Error("invalid -worktree", "err", err)
 			os.Exit(2)
 		}
-		gitDir, err := filepath.Abs(filepath.Join(dir, "checkpoint-"+cn+".git"))
-		if err != nil {
-			log.Error("invalid -state-dir", "err", err)
+		gitDir := checkpointDir(worktreeAbs, cn)
+		if err := os.MkdirAll(filepath.Dir(gitDir), 0700); err != nil {
+			log.Error("cannot create the checkpoint directory beside -worktree", "err", err)
 			os.Exit(2)
 		}
 		supCfg := worker.SupervisorConfig{
@@ -275,6 +281,14 @@ func main() {
 	default:
 	}
 	os.Exit(exitCode)
+}
+
+// checkpointDir is the host-owned checkpoint repository of a session. It holds
+// copies of repository objects, so it goes on the worktree's disk rather than
+// in the state dir, which is RAM-backed by default; and outside the worktree,
+// which the work container mounts.
+func checkpointDir(worktree, cn string) string {
+	return filepath.Join(filepath.Dir(worktree), ".gt-checkpoints", cn+".git")
 }
 
 // relayGitURL is the rig's repository as served through the relay listening on

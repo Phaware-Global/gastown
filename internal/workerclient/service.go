@@ -193,6 +193,12 @@ func New(cfg Config) (*Service, error) {
 	if strings.HasPrefix(cfg.CodesignIdentity, "-") {
 		return nil, fmt.Errorf("workerclient: codesign identity must name a keychain identity; %q is ad-hoc signing and does not keep privacy grants", cfg.CodesignIdentity)
 	}
+	// The host git runner takes absolute paths only.
+	stateDir, err := filepath.Abs(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StateDir = stateDir
 	if err := os.MkdirAll(cfg.StateDir, 0700); err != nil {
 		return nil, fmt.Errorf("workerclient: create state dir: %w", err)
 	}
@@ -636,7 +642,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 			tcancel()
 		}
 		if worktree != "" {
-			removeWorktree(worktree)
+			s.removeWorktree(worktree)
 		}
 		_ = os.RemoveAll(idDir)
 		s.persist()
@@ -722,7 +728,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		fail(replyID, "worktree", err)
 		return
 	}
-	removeWorktree(worktree) // replace any stale tree (re-adoption is a later phase)
+	s.removeWorktree(worktree) // replace any stale tree (re-adoption is a later phase)
 	cloneURL := relayURL + "/v1/git/" + url.PathEscape(sess.summary.Rig)
 	if out, err := exec.CommandContext(buCtx, "git", "clone", "--", cloneURL, worktree).CombinedOutput(); err != nil {
 		fail(replyID, "clone", fmt.Errorf("git clone via relay: %v: %s", err, strings.TrimSpace(string(out))))
@@ -836,7 +842,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 	supCfg := worker.SupervisorConfig{
 		Checkpointer: &worker.Checkpointer{
 			Worktree:  worktree,
-			GitDir:    checkpointGitDir(worktree),
+			GitDir:    s.checkpointGitDir(worktree),
 			Ref:       worker.CheckpointRefForPolecat(sess.summary.Polecat),
 			RemoteURL: cloneURL,
 			Debounce:  2 * time.Second,
@@ -963,7 +969,7 @@ func (s *Service) handleTeardown(c *connState, m *sockproto.Message) {
 			if clean {
 				wt := filepath.Join(s.cfg.StateDir, "worktrees", orphan.Rig, orphan.Polecat)
 				if err := underRoot(s.cfg.StateDir, wt); err == nil {
-					removeWorktree(wt)
+					s.removeWorktree(wt)
 				} else {
 					s.log.Warn("refusing to remove worktree outside state dir", "session", m.Session, "err", err)
 				}
@@ -1026,7 +1032,7 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 				c()
 			}
 			if cleanWorktree && worktree != "" {
-				removeWorktree(worktree)
+				s.removeWorktree(worktree)
 			}
 			_ = os.RemoveAll(filepath.Join(s.cfg.StateDir, "identity", sess.summary.Session))
 			s.persist()
@@ -1052,7 +1058,7 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 		_ = relay.Close()
 	}
 	if cleanWorktree && worktree != "" {
-		removeWorktree(worktree)
+		s.removeWorktree(worktree)
 	}
 	_ = os.RemoveAll(filepath.Join(s.cfg.StateDir, "identity", sess.summary.Session))
 
@@ -1265,14 +1271,19 @@ func (s *Service) loadPersisted() {
 	}
 }
 
-// checkpointGitDir is the host-owned repository for a worktree's checkpoints:
-// beside the worktree, so the work container's mount does not include it.
-func checkpointGitDir(worktree string) string { return worktree + ".checkpoint.git" }
+// checkpointGitDir is the host-owned repository for the checkpoints of the
+// worktree at <state>/worktrees/<rig>/<polecat>. It is kept under
+// <state>/checkpoints, which no polecat's worktree path reaches and no work
+// container mounts.
+func (s *Service) checkpointGitDir(worktree string) string {
+	rig, polecat := filepath.Base(filepath.Dir(worktree)), filepath.Base(worktree)
+	return filepath.Join(s.cfg.StateDir, "checkpoints", rig, polecat+".git")
+}
 
 // removeWorktree removes a session's worktree and its checkpoint repository.
-func removeWorktree(worktree string) {
+func (s *Service) removeWorktree(worktree string) {
 	_ = os.RemoveAll(worktree)
-	_ = os.RemoveAll(checkpointGitDir(worktree))
+	_ = os.RemoveAll(s.checkpointGitDir(worktree))
 }
 
 // useUpstreamTrackingRefs makes the clone's origin/* the host's own origin/*

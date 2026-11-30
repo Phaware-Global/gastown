@@ -418,11 +418,3 @@ func TestCheckpoint_ReadsPackedAndDetachedHead(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "detached", gitOut(t, bare, "show", c.Ref+":main.go"))
 }
-
-func TestOpenHostGit_RefusesBorrowedObjects(t *testing.T) {
-	wt, bare, c := newCheckpointRepo(t)
-	alternates := filepath.Join(wt, ".git", "objects", "info", "alternates")
-	require.NoError(t, os.WriteFile(alternates, []byte(filepath.Join(bare, "objects")+"\n"), 0644))
-	_, err := c.Checkpoint(context.Background())
-	require.ErrorContains(t, err, "alternates")
-}

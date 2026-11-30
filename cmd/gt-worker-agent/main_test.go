@@ -20,3 +20,7 @@ func TestRelayGitURL(t *testing.T) {
 		assert.Equal(t, want == "", err != nil, listen)
 	}
 }
+
+func TestCheckpointDirIsBesideTheWorktree(t *testing.T) {
+	assert.Equal(t, "/srv/work/.gt-checkpoints/gt-demo-x.git", checkpointDir("/srv/work/tree", "gt-demo-x"))
+}

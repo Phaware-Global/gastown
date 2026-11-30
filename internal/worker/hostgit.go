@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -18,8 +19,8 @@ import (
 // HostGit runs git on the machine that hosts a polecat worktree. The agent can
 // write the whole worktree, .git included, so that repository's config, hooks
 // and info/ files can all name programs. git therefore never opens it: HostGit
-// runs against a git directory the host owns, which borrows the worktree's
-// objects, and takes only HEAD and file contents from the worktree. A
+// runs against a git directory the host owns, holding copies of the worktree's
+// object files, and takes only HEAD and file contents from the worktree. A
 // .gitattributes there can name filter or textconv drivers, but no config git
 // reads defines one.
 //
@@ -57,19 +58,12 @@ func OpenHostGit(ctx context.Context, gitDir, worktree string) (*HostGit, error)
 	if within(worktree, gitDir) {
 		return nil, fmt.Errorf("host git: git dir %s is inside the worktree", gitDir)
 	}
-	agentDir := filepath.Join(worktree, ".git")
-	objects := filepath.Join(agentDir, "objects")
-	// A link or an alternates file would lend this repository objects from
-	// elsewhere on the host.
-	for _, dir := range []string{agentDir, objects} {
-		if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
-			return nil, fmt.Errorf("host git: %s is not a plain directory (%v)", dir, err)
-		}
+	root, err := os.OpenRoot(worktree)
+	if err != nil {
+		return nil, fmt.Errorf("host git: %w", err)
 	}
-	if _, err := os.Lstat(filepath.Join(objects, "info", "alternates")); !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("host git: refusing worktree with object alternates (%v)", err)
-	}
-	head, err := readHead(agentDir)
+	defer func() { _ = root.Close() }()
+	head, err := readHead(root)
 	if err != nil {
 		return nil, fmt.Errorf("host git: worktree HEAD: %w", err)
 	}
@@ -78,14 +72,29 @@ func OpenHostGit(ctx context.Context, gitDir, worktree string) (*HostGit, error)
 	if err := g.init(ctx); err != nil {
 		return nil, err
 	}
+	borrowed := filepath.Join(gitDir, "borrowed")
+	if err := borrowObjects(ctx, root, borrowed); err != nil {
+		return nil, fmt.Errorf("host git: worktree objects: %w", err)
+	}
 	info := filepath.Join(gitDir, "objects", "info")
 	if err := os.MkdirAll(info, 0700); err != nil {
 		return nil, fmt.Errorf("host git: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(info, "alternates"), []byte(objects+"\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(info, "alternates"), []byte(borrowed+"\n"), 0600); err != nil {
 		return nil, fmt.Errorf("host git: %w", err)
 	}
 	return g, nil
+}
+
+// Compact drops the objects no ref of the host repository reaches, so it holds
+// no more than what its refs need however often the worktree changes.
+func (g *HostGit) Compact(ctx context.Context) error {
+	// repack for what git wrote as packs (large files); prune for loose.
+	if _, err := g.Run(ctx, nil, "repack", "-a", "-d", "-l", "-q", "--no-write-bitmap-index"); err != nil {
+		return err
+	}
+	_, err := g.Run(ctx, nil, "prune", "--expire=now")
+	return err
 }
 
 // init creates the repository if it is not there yet. It is built aside and
@@ -187,12 +196,12 @@ func hostGitEnv(home string) []string {
 
 // readHead resolves HEAD to an object ID by reading the ref files, so that no
 // git process opens the agent's repository.
-func readHead(gitDir string) (string, error) {
+func readHead(root *os.Root) (string, error) {
 	name := "HEAD"
 	for range 5 {
-		data, err := readRefFile(filepath.Join(gitDir, name))
+		data, err := readRefFile(root, name)
 		if errors.Is(err, fs.ErrNotExist) {
-			return packedRef(gitDir, name)
+			return packedRef(root, name)
 		}
 		if err != nil {
 			return "", err
@@ -213,8 +222,8 @@ func readHead(gitDir string) (string, error) {
 	return "", errors.New("symbolic refs nest too deeply")
 }
 
-func packedRef(gitDir, name string) (string, error) {
-	data, err := readRefFile(filepath.Join(gitDir, "packed-refs"))
+func packedRef(root *os.Root, name string) (string, error) {
+	data, err := readRefFile(root, "packed-refs")
 	if err != nil {
 		return "", fmt.Errorf("resolving %s: %w", name, err)
 	}
@@ -227,17 +236,17 @@ func packedRef(gitDir, name string) (string, error) {
 	return "", fmt.Errorf("ref %s not found", name)
 }
 
-// readRefFile reads a regular file of bounded size: a link, pipe or device in
-// its place is refused.
-func readRefFile(path string) ([]byte, error) {
-	fi, err := os.Lstat(path)
+// readRefFile reads a file of the worktree's .git of bounded size.
+func readRefFile(root *os.Root, name string) ([]byte, error) {
+	f, size, err := openPlain(root, ".git/"+name)
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() || fi.Size() > maxRefFile {
-		return nil, fmt.Errorf("%s is not a small regular file", path)
+	defer f.Close()
+	if size > maxRefFile {
+		return nil, fmt.Errorf("%s is too large", name)
 	}
-	return os.ReadFile(path)
+	return io.ReadAll(io.LimitReader(f, maxRefFile))
 }
 
 func isObjectID(s string) bool {
