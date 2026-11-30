@@ -3,11 +3,68 @@
 package reviewer
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func writeScript(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil { //nolint:gosec // a test script
+		t.Fatal(err)
+	}
+}
+
+// A bare "go" is looked up on the command's PATH, not on gt's, where it may be a
+// shim that does not work under a private HOME.
+func TestRunPRCommandFindsTheProgramOnTheCommandsPath(t *testing.T) {
+	shims, root := t.TempDir(), t.TempDir()
+	writeScript(t, filepath.Join(shims, "go"), `if [ "$1" = env ]; then echo '{"GOROOT":"`+root+`"}'; else echo shim; fi`)
+	writeScript(t, filepath.Join(root, "bin", "go"), "echo toolchain")
+	t.Setenv("PATH", shims)
+
+	var out bytes.Buffer
+	code, err := RunPRCommand([]string{"go", "version"}, nil, nil, &out, &out)
+	if err != nil || code != 0 || strings.TrimSpace(out.String()) != "toolchain" {
+		t.Errorf("code=%d err=%v output=%q, want the toolchain's go", code, err, out.String())
+	}
+}
+
+// A relative program path means one in the checkout, not in the private
+// directory the command starts in.
+func TestRunPRCommandRunsARelativeProgramFromTheCheckout(t *testing.T) {
+	checkout := t.TempDir()
+	writeScript(t, filepath.Join(checkout, "script.sh"), "echo ran")
+	t.Chdir(checkout)
+
+	var out bytes.Buffer
+	code, err := RunPRCommand([]string{"./script.sh"}, nil, nil, &out, &out)
+	if err != nil || code != 0 || strings.TrimSpace(out.String()) != "ran" {
+		t.Errorf("code=%d err=%v output=%q, want ran", code, err, out.String())
+	}
+}
+
+// Private module settings saved by "go env -w" live under HOME. Without them
+// private module paths go to the public proxy and checksum database.
+func TestPRCommandKeepsPrivateModuleSettings(t *testing.T) {
+	bin := t.TempDir()
+	writeScript(t, filepath.Join(bin, "go"),
+		`echo '{"GOPRIVATE":"a.example","GONOPROXY":"b.example","GONOSUMDB":"c.example","GOINSECURE":"d.example"}'`)
+	t.Setenv("PATH", bin)
+
+	env := prCommandEnv(withGoEnv([]string{"PATH=/usr/bin"}, bin), nil, bin, "/checkout")
+	for _, want := range []string{"GOPRIVATE=a.example", "GONOPROXY=b.example", "GONOSUMDB=c.example", "GOINSECURE=d.example"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("%s is missing", want)
+		}
+	}
+}
 
 // A version manager's "go" shim finds its toolchain through HOME, so the
 // toolchain it picks now must come first on the PR command's PATH.

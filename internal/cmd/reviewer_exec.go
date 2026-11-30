@@ -30,6 +30,11 @@ GH_CONFIG_DIR are empty private directories, removed afterwards. The Go path and
 caches stay where they are. TMUX_TMPDIR is private, and the Dolt port of gt and
 bd is forced to one nothing listens on.
 
+A program named without a path is looked up on the command's PATH, and a
+relative path is one in the checkout. Of the tools run through a version
+manager's shim, only the Go toolchain is sure to work: the manager's settings and
+installs are found through HOME.
+
 This guards against accidents and casual reads, not hostile code: the command
 runs as the same user, so it can still read credentials by absolute path or from
 the OS keychain, read other processes' environments, write files (the town's and

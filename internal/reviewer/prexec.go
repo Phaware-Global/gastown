@@ -33,6 +33,7 @@ import (
 var prEnvNames = []string{
 	"PATH", "LANG", "LANGUAGE", "TZ", "TERM", "USER", "LOGNAME", "SHELL", "TMPDIR", "CI",
 	"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOFLAGS", "GOTOOLCHAIN", "GOPROXY", "GOSUMDB", "GOMAXPROCS",
+	"GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOINSECURE",
 	"CC", "CXX", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS",
 	"PKG_CONFIG_PATH", "SDKROOT", "DEVELOPER_DIR",
 	// Windows
@@ -41,7 +42,10 @@ var prEnvNames = []string{
 
 // goEnvNames are the Go settings that default to places under HOME or may be
 // stored there by "go env -w", so a private HOME would lose them.
-var goEnvNames = []string{"GOPATH", "GOCACHE", "GOMODCACHE", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"}
+var goEnvNames = []string{
+	"GOPATH", "GOCACHE", "GOMODCACHE", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS",
+	"GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOINSECURE",
+}
 
 // urlCredentials matches a user or password in a URL, as a proxy setting may
 // carry.
@@ -124,6 +128,35 @@ func withGoEnv(environ []string, dir string) []string {
 	return env
 }
 
+// programPath returns the file to run for name. A bare name is looked up on the
+// PATH of env, the command's environment, since gt's own may lead to a version
+// manager's shim that fails under a private HOME. A relative path is one in the
+// checkout.
+func programPath(name string, env []string, checkout string) (string, error) {
+	if filepath.IsAbs(name) {
+		return name, nil
+	}
+	if filepath.Base(name) != name {
+		return filepath.Join(checkout, name), nil
+	}
+	var path string
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		if key == "PATH" || runtime.GOOS == "windows" && strings.EqualFold(key, "PATH") {
+			path = value // the last entry wins, as in os/exec
+		}
+	}
+	for _, dir := range filepath.SplitList(path) {
+		if !filepath.IsAbs(dir) {
+			continue // it would be searched from the wrong directory
+		}
+		if found, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+			return found, nil
+		}
+	}
+	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
+}
+
 // The directories under the private one that stand in for HOME and gh's
 // configuration. Both start empty.
 const (
@@ -156,9 +189,14 @@ func RunPRCommand(argv, configured []string, stdin io.Reader, stdout, stderr io.
 		}
 	}
 
-	c := exec.Command(argv[0], argv[1:]...) //nolint:gosec // the caller's command
-	c.Dir = privateDir
-	c.Env = prCommandEnv(withGoEnv(os.Environ(), privateDir), configured, privateDir, checkout)
+	env := prCommandEnv(withGoEnv(os.Environ(), privateDir), configured, privateDir, checkout)
+	program, err := programPath(argv[0], env, checkout)
+	if err != nil {
+		return 0, err
+	}
+	c := exec.Command(program, argv[1:]...) //nolint:gosec // the caller's command
+	c.Args[0] = argv[0]                     // some programs act on the name they are run by
+	c.Dir, c.Env = privateDir, env
 	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
 	// A background process the command leaves behind must not hold us open.
 	c.WaitDelay = 10 * time.Second
