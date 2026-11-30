@@ -69,6 +69,8 @@ type fakeWorker struct {
 	// connection unanswered, as a worker does when it exits to apply a staged
 	// binary once its last session is gone.
 	exitOnTeardown bool
+	// releaseRefusal, when set, is the error code answering release_idle.
+	releaseRefusal string
 	// teardownGone: the session ended on its own before the teardown arrived.
 	teardownGone bool
 }
@@ -280,7 +282,11 @@ func (w *fakeWorker) handle(nc net.Conn) {
 				return
 			}
 			reply(&sockproto.Message{Type: sockproto.TypeShutdownComplete, ID: m.ID, Session: m.Session, CheckpointRef: "refs/checkpoints/polecat/" + m.Session})
-		case sockproto.TypeTeardown:
+		case sockproto.TypeTeardown, sockproto.TypeReleaseIdle:
+			if m.Type == sockproto.TypeReleaseIdle && w.releaseRefusal != "" {
+				reply(&sockproto.Message{Type: sockproto.TypeError, ID: m.ID, Session: m.Session, Code: w.releaseRefusal, Msg: "refused"})
+				continue
+			}
 			if w.hang {
 				<-w.stop
 				return
@@ -456,7 +462,7 @@ func TestProvision_ReplacementOfASessionAlreadyGone(t *testing.T) {
 	s.Branch = "polecat/furiosa/gt-b"
 	_, err := b.Provision(context.Background(), s)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"auth", "hello", "shutdown", "teardown", "session_open", "cert"}, w.got())
+	assert.Equal(t, []string{"auth", "hello", "release_idle", "session_open", "cert"}, w.got())
 }
 
 func TestProvision_LiveSessionOnAnotherBranchIsReplaced(t *testing.T) {
@@ -473,8 +479,8 @@ func TestProvision_LiveSessionOnAnotherBranchIsReplaced(t *testing.T) {
 			s.Branch = "polecat/furiosa/gt-b"
 			_, err := b.Provision(context.Background(), s)
 			require.NoError(t, err)
-			// Flushed and torn down first, then opened afresh on the new branch.
-			assert.Equal(t, []string{"auth", "hello", "shutdown", "teardown", "session_open", "cert"}, w.got())
+			// Released first, then opened afresh on the new branch.
+			assert.Equal(t, []string{"auth", "hello", "release_idle", "session_open", "cert"}, w.got())
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			assert.Equal(t, "polecat/furiosa/gt-b", w.openBranch)
@@ -516,6 +522,28 @@ func TestProvision_ReplacementRetriesThroughTheWorkersUpgradeRestart(t *testing.
 	}
 }
 
+// A worker that will not release the stale session keeps it: the provision
+// fails and opens nothing. That includes one too old to check for unsaved work.
+func TestProvision_RefusedReplacementKeepsTheSession(t *testing.T) {
+	for code, want := range map[string]error{
+		sockproto.CodeUnsavedWork: execution.ErrUnsavedWork,
+		sockproto.CodeUnknown:     execution.ErrReleaseUnsupported,
+	} {
+		t.Run(code, func(t *testing.T) {
+			w := newFakeWorker(t)
+			w.preload(sockproto.SessionSummary{Session: "gt-MyRig-furiosa", Rig: "MyRig", Polecat: "furiosa", State: "ready", Branch: "polecat/furiosa/gt-a"})
+			w.releaseRefusal = code
+			b, _ := testBackend(t, w)
+
+			s := spec()
+			s.Branch = "polecat/furiosa/gt-b"
+			_, err := b.Provision(context.Background(), s)
+			assert.ErrorIs(t, err, want)
+			assert.Equal(t, []string{"auth", "hello", "release_idle"}, w.got())
+		})
+	}
+}
+
 // A stale session that cannot be torn down fails the provision: opening over
 // it would be refused, and reattaching to it is the bug.
 func TestProvision_FailedReplacementFailsTheProvision(t *testing.T) {
@@ -533,14 +561,13 @@ func TestProvision_FailedReplacementFailsTheProvision(t *testing.T) {
 	require.ErrorContains(t, err, "replacing the session")
 	assert.NotContains(t, w.got(), "session_open")
 	// A worker that hangs is not one that is restarting: no second attempt.
-	// (The fake hangs on the shutdown, so that is the request to count.)
-	shutdowns := 0
+	releases := 0
 	for _, typ := range w.got() {
-		if typ == "shutdown" {
-			shutdowns++
+		if typ == "release_idle" {
+			releases++
 		}
 	}
-	assert.Equal(t, 1, shutdowns)
+	assert.Equal(t, 1, releases)
 }
 
 func TestProvision_OrphanedSessionIsNotReattached(t *testing.T) {
@@ -883,6 +910,7 @@ func TestProvision_SkipsAsyncTrafficMatchesExactID(t *testing.T) {
 // to tell that from a failure a retry would clear.
 func TestReleaseOnAWorkerWithoutReleaseIdle(t *testing.T) {
 	w := newFakeWorker(t)
+	w.releaseRefusal = sockproto.CodeUnknown
 	b, _ := testBackend(t, w)
 	err := b.Release(context.Background(), execution.Endpoint{ID: "demo-furiosa"})
 	assert.ErrorIs(t, err, execution.ErrReleaseUnsupported)

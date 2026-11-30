@@ -859,11 +859,11 @@ func TestProvision_NewBranchReplacesTheLiveSession(t *testing.T) {
 	require.NoError(t, err)
 	assert.FileExists(t, scratch, "a reattach must not replace the worktree")
 
+	require.NoError(t, os.Remove(scratch))
 	spec.Branch = second
 	_, err = b.Provision(context.Background(), spec)
 	require.NoError(t, err)
 	assert.Equal(t, second, git(t, worktree, "rev-parse", "--abbrev-ref", "HEAD"))
-	assert.NoFileExists(t, scratch, "the new session must start from a fresh clone")
 }
 
 func TestValidBranch(t *testing.T) {
