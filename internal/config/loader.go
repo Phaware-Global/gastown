@@ -2435,6 +2435,7 @@ func BuildStartupCommand(envVars map[string]string, rigPath, prompt string) stri
 	// Add GT_ROOT so agents can find town-level resources (formulas, etc.)
 	if townRoot != "" {
 		resolvedEnv["GT_ROOT"] = townRoot
+		resolvedEnv["GT_TOWN_ROOT"] = townRoot
 	}
 	if rc.Session != nil && rc.Session.SessionIDEnv != "" {
 		resolvedEnv["GT_SESSION_ID_ENV"] = rc.Session.SessionIDEnv
@@ -2692,6 +2693,7 @@ func BuildStartupCommandWithAgentOverride(envVars map[string]string, rigPath, pr
 	// Add GT_ROOT so agents can find town-level resources (formulas, etc.)
 	if townRoot != "" {
 		resolvedEnv["GT_ROOT"] = townRoot
+		resolvedEnv["GT_TOWN_ROOT"] = townRoot
 	}
 	if rc.Session != nil && rc.Session.SessionIDEnv != "" {
 		resolvedEnv["GT_SESSION_ID_ENV"] = rc.Session.SessionIDEnv
