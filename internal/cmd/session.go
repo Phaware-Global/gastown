@@ -70,7 +70,12 @@ var sessionStopCmd = &cobra.Command{
 	Long: `Stop a running polecat session.
 
 Attempts graceful shutdown first (Ctrl-C), then kills the tmux session.
-Use --force to skip graceful shutdown.`,
+Use --force to skip graceful shutdown.
+
+On a rig with remote execution this also ends the polecat's session on the
+worker, freeing its session slot, even if the host session has already died.
+The worker takes a final checkpoint and then removes its worktree, so the next
+start does not reattach: use "gt session restart" to keep the worker session.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runSessionStop,
 }
@@ -309,7 +314,7 @@ func runSessionStop(cmd *cobra.Command, args []string) error {
 	} else {
 		fmt.Printf("Stopping session for %s/%s...\n", rigName, polecatName)
 	}
-	if err := polecatMgr.Stop(polecatName, sessionForce); err != nil {
+	if err := polecatMgr.StopAndRelease(polecatName, sessionForce); err != nil {
 		return fmt.Errorf("stopping session: %w", err)
 	}
 

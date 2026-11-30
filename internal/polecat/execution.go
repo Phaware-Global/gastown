@@ -19,6 +19,10 @@ import (
 	_ "github.com/steveyegge/gastown/internal/socket"
 )
 
+// releaseWorkerTimeout bounds releaseWorker, whose teardown waits for the
+// worker's final checkpoint flush.
+const releaseWorkerTimeout = 2 * time.Minute
+
 // rigExecutionConfig loads the rig's execution block from settings/config.json.
 // Returns nil (local execution) when no settings file exists. A settings file
 // that fails to load is tolerated as local with a warning, consistent with the
@@ -136,11 +140,58 @@ func remoteSessionBranch(branch string) string {
 
 // releaseWorker ends the polecat's sessions on the rig's remote worker, which
 // frees their slots, and reports how many it ended. A local rig has none.
+//
+// A worker holds a slot until its session is torn down: ending the host pane,
+// or the agent exiting, does not do that.
 func (m *SessionManager) releaseWorker(polecatName string) (int, error) {
-	return 0, nil
+	cfg := rigExecutionConfig(m.rig.Path)
+	if !cfg.IsRemote() {
+		return 0, nil
+	}
+	backend, err := execution.ForConfig(cfg)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), releaseWorkerTimeout)
+	defer cancel()
+	eps, err := backend.Discover(ctx, execution.IdentityTags{Rig: m.rig.Name, Polecat: polecatName})
+	if err != nil {
+		return 0, fmt.Errorf("finding the worker session: %w", err)
+	}
+	released := 0
+	var errs []error
+	for _, ep := range eps {
+		if err := backend.Teardown(ctx, ep); err != nil {
+			errs = append(errs, fmt.Errorf("releasing worker session %s: %w", ep.ID, err))
+			continue
+		}
+		released++
+	}
+	return released, errors.Join(errs...)
 }
 
-// StopAndRelease is Stop for a polecat that is not about to be restarted.
+// StopAndRelease is Stop for a polecat that is not about to be restarted: it
+// also ends the polecat's remote worker session, after the worker's final
+// checkpoint. Restart must use Stop, so that Start reattaches to the session
+// and its worktree.
+//
+// With no host session, it succeeds if there was a worker session to end and
+// returns ErrSessionNotFound if there was not. An error releasing the worker
+// is returned even though the host session is already stopped.
 func (m *SessionManager) StopAndRelease(polecatName string, force bool) error {
-	return m.Stop(polecatName, force)
+	stopErr := m.Stop(polecatName, force)
+	if stopErr != nil && !errors.Is(stopErr, ErrSessionNotFound) {
+		return stopErr // the pane may still be up: leave its worker session alone
+	}
+	released, err := m.releaseWorker(polecatName)
+	if err != nil {
+		if stopErr == nil {
+			return fmt.Errorf("host session stopped, but the worker slot was not released (the daemon retries once the session has stayed without a host pane): %w", err)
+		}
+		return fmt.Errorf("no host session, and the worker slot was not released: %w", err)
+	}
+	if released > 0 {
+		return nil
+	}
+	return stopErr
 }
