@@ -76,7 +76,7 @@ func maintainFlattenDB(config *doltserver.Config, dbName string, opts maintainFl
 	}
 	defer conn.Close()
 
-	onMain := "USE `" + dbName + "/main`"
+	onMain := "USE `" + dbName + "/main`" //nolint:gosec // G202: validated name
 	if _, err := conn.ExecContext(ctx, onMain); err != nil {
 		return fmt.Errorf("use main: %w", err)
 	}
