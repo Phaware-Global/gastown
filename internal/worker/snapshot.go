@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -31,15 +30,23 @@ const (
 	modeSubmodule  = "160000"
 )
 
-// DefaultMaxFileBytes is the largest changed file a snapshot stores unless
-// configured otherwise. git holds all of what it reads from stdin in memory, so
-// this also bounds what a file can cost the host, however sparse it is.
+// DefaultMaxFileBytes is the largest file a snapshot reads unless configured
+// otherwise. git holds all of what it reads from stdin in memory, so this also
+// bounds what a file can cost the host, however sparse it is.
 const DefaultMaxFileBytes int64 = 100 << 20
+
+// overLimitError says a tracked path was too large to read.
+type overLimitError struct{ size, limit int64 }
+
+func (e *overLimitError) Error() string {
+	return fmt.Sprintf("%d bytes is over the %d byte file limit", e.size, e.limit)
+}
 
 // Snapshot writes the tree of HEAD with every tracked path replaced by what the
 // worktree holds at it now, and returns its ID. A path HEAD does not have is
-// not added, and a submodule stays at the commit HEAD records. Contents are
-// stored byte for byte: .gitattributes conversions are not applied.
+// not added, and a submodule stays at the commit HEAD records. A path over the
+// size limit is not read and stays as HEAD records it. Contents are stored byte
+// for byte: .gitattributes conversions are not applied.
 func (g *HostGit) Snapshot(ctx context.Context) (string, error) {
 	// The index lives in a private 0700 temp dir: git recreates index files
 	// with umask perms at whatever path GIT_INDEX_FILE names, so the
@@ -73,6 +80,15 @@ func (g *HostGit) Snapshot(ctx context.Context) (string, error) {
 			continue
 		}
 		mode, id, err := g.stageFile(ctx, root, path, fields[0], fields[1])
+		// One large file, which may be an untouched asset whose HEAD blob is
+		// only a filter's pointer, must not cost the rest of the checkpoint.
+		var over *overLimitError
+		if errors.As(err, &over) {
+			if g.onSkip != nil {
+				g.onSkip(path, over)
+			}
+			continue
+		}
 		if err != nil {
 			return "", fmt.Errorf("snapshot of %q: %w", path, err)
 		}
@@ -154,24 +170,15 @@ func lstatTracked(root *os.Root, path string) (fs.FileInfo, error) {
 }
 
 // storeBlob returns the ID of the first size bytes of content, writing the blob
-// only if it is not have. Content over the size limit is never written: it is
-// accepted only if it is have.
+// only if it is not have. Content over the size limit is not read: it returns an
+// *overLimitError.
 func (g *HostGit) storeBlob(ctx context.Context, content io.ReadSeeker, size int64, have string) (string, error) {
 	limit := g.maxFileBytes
 	if limit <= 0 {
 		limit = DefaultMaxFileBytes
 	}
-	tooBig := fmt.Errorf("%d bytes is over the %d byte limit for a changed file", size, limit)
 	if size > limit {
-		// Only a file the size HEAD records can be unchanged. Any other is
-		// refused unread.
-		recorded, err := g.Run(ctx, nil, "cat-file", "-s", have)
-		if err != nil {
-			return "", err
-		}
-		if recorded != strconv.FormatInt(size, 10) {
-			return "", tooBig
-		}
+		return "", &overLimitError{size: size, limit: limit}
 	}
 	var h hash.Hash = sha1.New() //nolint:gosec // G401: git's object ID
 	if len(have) == 64 {
@@ -183,9 +190,6 @@ func (g *HostGit) storeBlob(ctx context.Context, content io.ReadSeeker, size int
 	}
 	if fmt.Sprintf("%x", h.Sum(nil)) == have {
 		return have, nil
-	}
-	if size > limit {
-		return "", tooBig
 	}
 	if _, err := content.Seek(0, io.SeekStart); err != nil {
 		return "", err

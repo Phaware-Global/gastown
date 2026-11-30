@@ -846,6 +846,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 			Ref:       worker.CheckpointRefForPolecat(sess.summary.Polecat),
 			RemoteURL: cloneURL,
 			Debounce:  2 * time.Second,
+			Log:       s.log.With("session", sess.summary.Session),
 		},
 		Interval:   interval,
 		MaxRuntime: maxRuntime,

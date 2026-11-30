@@ -52,11 +52,36 @@ type Checkpointer struct {
 	// ls-remote are bounded only by the caller's context.
 	GitTimeout time.Duration
 
-	// MaxFileBytes is the largest changed file a checkpoint stores (default
-	// DefaultMaxFileBytes). A larger one fails the checkpoint.
+	// MaxFileBytes is the largest tracked file a checkpoint reads (default
+	// DefaultMaxFileBytes). A larger one is checkpointed as HEAD records it,
+	// and reported to Log once.
 	MaxFileBytes int64
 
-	lastTree string // tree hash of the last checkpoint taken (skip no-ops)
+	// Log receives what a checkpoint leaves out (default slog.Default()).
+	Log *slog.Logger
+
+	lastTree string          // tree hash of the last checkpoint taken (skip no-ops)
+	reported map[string]bool // paths already reported as skipped
+}
+
+func (c *Checkpointer) log() *slog.Logger {
+	if c.Log != nil {
+		return c.Log
+	}
+	return slog.Default()
+}
+
+// reportSkipped warns of a path left out, once for the life of c.
+func (c *Checkpointer) reportSkipped(path string, why error) {
+	if c.reported[path] {
+		return
+	}
+	if c.reported == nil {
+		c.reported = map[string]bool{}
+	}
+	c.reported[path] = true
+	c.log().Warn("file not read: checkpoints keep HEAD's version of it, so changes to it are not captured",
+		"path", path, "ref", c.Ref, "why", why)
 }
 
 // ValidateRemoteURL accepts the checkpoint remotes host git can push to: an
@@ -86,6 +111,7 @@ func (c *Checkpointer) open(ctx context.Context) (*HostGit, error) {
 	}
 	git.timeout = c.GitTimeout
 	git.maxFileBytes = c.MaxFileBytes
+	git.onSkip = c.reportSkipped
 	return git, nil
 }
 
@@ -117,7 +143,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 	// Every attempt writes objects, including ones that push nothing.
 	defer func() {
 		if cerr := git.Compact(ctx); cerr != nil {
-			slog.Default().Warn("compacting the checkpoint repository", "dir", c.GitDir, "err", cerr)
+			c.log().Warn("compacting the checkpoint repository", "dir", c.GitDir, "err", cerr)
 		}
 	}()
 	tree, err := git.Snapshot(ctx)

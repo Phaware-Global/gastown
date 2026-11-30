@@ -3,8 +3,10 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -198,71 +200,73 @@ func logGitArgs(t *testing.T) (log string) {
 }
 
 // A sparse file costs the agent nothing, and git would hold all of it in memory.
-func TestCheckpoint_HugeSparseFileIsRefusedUnread(t *testing.T) {
-	wt, _, c := newCheckpointRepo(t)
+func TestCheckpoint_HugeSparseFileIsSkippedUnread(t *testing.T) {
+	wt, bare, c := newCheckpointRepo(t)
 	path := filepath.Join(wt, "main.go")
 	require.NoError(t, os.Truncate(path, 8<<30))
 	log := logGitArgs(t)
 
 	pushed, err := c.Checkpoint(context.Background())
-	require.ErrorIs(t, err, ErrCheckpointLocal)
-	require.ErrorContains(t, err, `"main.go"`)
-	require.ErrorContains(t, err, "byte limit")
-	assert.False(t, pushed)
+	require.NoError(t, err)
+	require.True(t, pushed)
+	assert.Equal(t, "v1", gitOut(t, bare, "show", c.Ref+":main.go"))
 	calls, err := os.ReadFile(log)
 	require.NoError(t, err)
-	assert.Contains(t, string(calls), "cat-file")
 	assert.NotContains(t, string(calls), "hash-object", "git was handed the file")
 
 	require.NoError(t, os.WriteFile(path, []byte("v2\n"), 0644))
 	pushed, err = c.Checkpoint(context.Background())
 	require.NoError(t, err)
 	assert.True(t, pushed)
+	assert.Equal(t, "v2", gitOut(t, bare, "show", c.Ref+":main.go"))
 }
 
 func TestCheckpoint_MaxFileBytes(t *testing.T) {
 	const big = "0123456789abcdef-big\n"
-	setup := func(t *testing.T) (wt, bare string, c *Checkpointer) {
+	setup := func(t *testing.T) (wt, bare string, c *Checkpointer, logs *bytes.Buffer) {
 		wt, bare, c = newCheckpointRepo(t)
 		require.NoError(t, os.WriteFile(filepath.Join(wt, "asset"), []byte(big), 0644))
 		gitOut(t, wt, "add", "asset")
 		gitOut(t, wt, "commit", "-m", "asset")
 		c.MaxFileBytes = 8
-		return wt, bare, c
+		logs = &bytes.Buffer{}
+		c.Log = slog.New(slog.NewTextHandler(logs, nil))
+		return wt, bare, c, logs
 	}
 
-	// A repository with a large asset still gets checkpoints.
-	t.Run("unchanged file over the limit", func(t *testing.T) {
-		wt, bare, c := setup(t)
-		require.NoError(t, os.Chmod(filepath.Join(wt, "asset"), 0755))
-
-		pushed, err := c.Checkpoint(context.Background())
-		require.NoError(t, err)
-		require.True(t, pushed)
-		assert.True(t, strings.HasPrefix(gitOut(t, bare, "ls-tree", c.Ref, "asset"), modeExecutable))
-		assert.Equal(t, strings.TrimSpace(big), gitOut(t, bare, "show", c.Ref+":asset"))
-	})
-
+	// "smudged" is what a Git LFS checkout looks like: HEAD holds a blob of
+	// another size than the file.
 	for name, content := range map[string]string{
+		"unchanged":                big,
 		"changed at the same size": strings.ToUpper(big),
-		"grown":                    big + "more\n",
+		"grown or smudged":         big + "more\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			wt, _, c := setup(t)
+			wt, bare, c, logs := setup(t)
 			require.NoError(t, os.WriteFile(filepath.Join(wt, "asset"), []byte(content), 0644))
+			require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("v2\n"), 0644))
 
-			_, err := c.Checkpoint(context.Background())
-			require.ErrorIs(t, err, ErrCheckpointLocal)
-			require.ErrorContains(t, err, "byte limit")
+			pushed, err := c.Checkpoint(context.Background())
+			require.NoError(t, err)
+			require.True(t, pushed)
+			assert.Equal(t, "v2", gitOut(t, bare, "show", c.Ref+":main.go"))
+			assert.Equal(t, strings.TrimSpace(big), gitOut(t, bare, "show", c.Ref+":asset"))
+
+			require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("v3\n"), 0644))
+			pushed, err = c.Checkpoint(context.Background())
+			require.NoError(t, err)
+			require.True(t, pushed)
+			assert.Equal(t, 1, strings.Count(logs.String(), "path=asset"), "reported once:\n%s", logs)
 		})
 	}
 
 	t.Run("changed file at the limit", func(t *testing.T) {
-		wt, _, c := setup(t)
+		wt, bare, c, _ := setup(t)
 		require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("1234567\n"), 0644))
 
 		pushed, err := c.Checkpoint(context.Background())
 		require.NoError(t, err)
 		assert.True(t, pushed)
+		assert.Equal(t, "1234567", gitOut(t, bare, "show", c.Ref+":main.go"))
 	})
 }

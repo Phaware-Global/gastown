@@ -52,7 +52,7 @@ func main() {
 		worktree   = flag.String("worktree", "", "polecat worktree path; enables the checkpoint loop + watchdog (design §9.2–9.5)")
 		ckptEvery  = flag.Duration("checkpoint-interval", 5*time.Minute, "checkpoint interval ceiling")
 		ckptRef    = flag.String("checkpoint-ref", "", "checkpoint ref (default refs/checkpoints/polecat/<name>)")
-		ckptMax    = flag.Int64("checkpoint-max-file-bytes", worker.DefaultMaxFileBytes, "largest changed file a checkpoint stores; a larger one fails the checkpoint. Host git holds each changed file in memory, so this bounds that too")
+		ckptMax    = flag.Int64("checkpoint-max-file-bytes", worker.DefaultMaxFileBytes, "largest tracked file a checkpoint reads; a larger one is checkpointed as HEAD records it and logged. Host git holds each changed file in memory, so this bounds that too")
 		gitRemote  = flag.String("git-remote", "", "URL or absolute path the checkpoint ref is pushed to (default: the rig through the local relay)")
 		maxRuntime = flag.Duration("max-runtime", 0, "worker-side absolute session cap; 0 disables (§9.5)")
 		deadman    = flag.Duration("deadman-after", 0, "self-release after this long without control-plane contact; 0 = 4x checkpoint-interval, negative disables")
@@ -188,6 +188,7 @@ func main() {
 				RemoteURL:    remoteURL,
 				Debounce:     2 * time.Second,
 				MaxFileBytes: *ckptMax,
+				Log:          log,
 			},
 			Interval:     *ckptEvery,
 			MaxRuntime:   *maxRuntime,

@@ -30,7 +30,9 @@ type HostGit struct {
 	worktree     string
 	head         string
 	timeout      time.Duration // per local command; 0 means defaultGitTimeout
-	maxFileBytes int64         // per changed file; 0 means DefaultMaxFileBytes
+	maxFileBytes int64         // per file read; 0 means DefaultMaxFileBytes
+	// onSkip, if set, is told of each path a Snapshot left unread.
+	onSkip func(path string, why error)
 }
 
 const defaultGitTimeout = 2 * time.Minute

@@ -880,12 +880,12 @@ Checkpointing must stay cheap and must not pollute the branch or bloat the repo:
   hands git the bytes. A symlink is recorded as its target and never followed.
   Contents are stored as they are on disk: `.gitattributes` conversions
   (line endings included) are not applied.
-- **A changed file has a size limit.** git holds all of what it reads from
-  stdin in memory, and a sparse file costs the agent nothing to make. A tracked
-  file that changed and is over the limit (100 MiB;
-  `gt-worker-agent -checkpoint-max-file-bytes`) fails the checkpoint without
-  reaching git, so that session gets no checkpoints until it shrinks. An
-  unchanged file of any size is fine.
+- **Files have a size limit.** git holds all of what it reads from stdin in
+  memory, and a sparse file costs the agent nothing to make. A tracked file over
+  the limit (100 MiB; `gt-worker-agent -checkpoint-max-file-bytes`) is not
+  read: the checkpoint keeps HEAD's version of it, captures everything else, and
+  logs the path once per session. Changes to such a file are not recoverable
+  from a checkpoint. A large Git LFS file stays as the pointer HEAD records.
 - **Quiescence guard.** Trigger a checkpoint only when the worktree is
   momentarily settled (no in-flight writes for a short debounce), so a
   half-written file is not captured mid-flush. The interval is a ceiling, not a
