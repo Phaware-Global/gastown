@@ -131,31 +131,46 @@ func TestReapPanelessRemoteSessions_ErrorsAndVanishedSessions(t *testing.T) {
 	}
 }
 
-// A session whose worktree holds unsaved work is kept, and reported once: to
-// the log and to the rig's witness.
-func TestReapPanelessRemoteSessions_KeepsAndReportsUnsavedWork(t *testing.T) {
-	d, logBuf := panelessTestDaemon()
-	town := t.TempDir()
-	mails := filepath.Join(town, "mails")
-	gt := filepath.Join(town, "gt")
-	if err := os.WriteFile(gt, []byte("#!/bin/sh\necho \"$3\" >> "+mails+"\n"), 0o755); err != nil {
-		t.Fatal(err)
+// A session the reaper cannot release is kept and reported once, to the log and
+// to the rig's witness, with advice that fits why.
+func TestReapPanelessRemoteSessions_KeepsAndReports(t *testing.T) {
+	cases := map[string]struct {
+		err         error
+		want, avoid string
+	}{
+		"unsaved work": {execution.ErrUnsavedWork, "reattaches", "re-clones"},
+		"orphan":       {execution.ErrOrphanedUnsavedWork, "re-clones", "reattaches"},
+		"old worker":   {execution.ErrReleaseUnsupported, "Upgrade the worker", "reattaches"},
 	}
-	d.gtPath, d.config = gt, &Config{TownRoot: town}
-	b := &panelessBackend{sessions: []string{"r-cat"}, teardownErr: fmt.Errorf("%w: 1 untracked file", execution.ErrUnsavedWork)}
-	t0 := time.Now()
-	for i := 0; i < 4; i++ {
-		d.reapPanelessRemoteSessions("myr", b, sessionsAlive(), t0.Add(time.Duration(i)*time.Minute), time.Minute)
-	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			d, logBuf := panelessTestDaemon()
+			town := t.TempDir()
+			mails := filepath.Join(town, "mails")
+			gt := filepath.Join(town, "gt")
+			if err := os.WriteFile(gt, []byte("#!/bin/sh\necho \"$*\" >> "+mails+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			d.gtPath, d.config = gt, &Config{TownRoot: town}
+			b := &panelessBackend{sessions: []string{"r-cat"}, teardownErr: fmt.Errorf("%w: detail-x", tc.err)}
+			t0 := time.Now()
+			for i := 0; i < 4; i++ {
+				d.reapPanelessRemoteSessions("myr", b, sessionsAlive(), t0.Add(time.Duration(i)*time.Minute), time.Minute)
+			}
 
-	if n := strings.Count(logBuf.String(), "1 untracked file"); n != 1 {
-		t.Errorf("kept session logged %d times, want once: %q", n, logBuf.String())
-	}
-	got, err := os.ReadFile(mails)
-	if err != nil || string(got) != "myr/witness\n" {
-		t.Errorf("witness mails = %q, %v; want one to myr/witness", got, err)
-	}
-	if _, kept := d.panelessSince["myr/r-cat"]; !kept {
-		t.Errorf("kept session must be checked again")
+			if n := strings.Count(logBuf.String(), "detail-x"); n != 1 {
+				t.Errorf("kept session logged %d times, want once: %q", n, logBuf.String())
+			}
+			got, err := os.ReadFile(mails)
+			if err != nil || strings.Count(string(got), "mail send myr/witness") != 1 {
+				t.Fatalf("witness mails = %q, %v; want one", got, err)
+			}
+			if !strings.Contains(string(got), tc.want) || strings.Contains(string(got), tc.avoid) {
+				t.Errorf("mail = %q; want %q and not %q", got, tc.want, tc.avoid)
+			}
+			if _, kept := d.panelessSince["myr/r-cat"]; !kept {
+				t.Errorf("kept session must be checked again")
+			}
+		})
 	}
 }

@@ -422,8 +422,13 @@ func (b *SocketBackend) Release(ctx context.Context, ep execution.Endpoint) erro
 		return fmt.Errorf("socket: release %s: %w", ep.ID, err)
 	}
 	if resp.Type == sockproto.TypeError {
-		if resp.Code == sockproto.CodeUnsavedWork {
-			return fmt.Errorf("socket: release %s: %w: %s", ep.ID, execution.ErrUnsavedWork, resp.Msg)
+		sentinel := map[string]error{
+			sockproto.CodeUnsavedWork:         execution.ErrUnsavedWork,
+			sockproto.CodeOrphanedUnsavedWork: execution.ErrOrphanedUnsavedWork,
+			sockproto.CodeUnknown:             execution.ErrReleaseUnsupported,
+		}[resp.Code]
+		if sentinel != nil {
+			return fmt.Errorf("socket: release %s: %w: %s", ep.ID, sentinel, resp.Msg)
 		}
 		return fmt.Errorf("socket: release %s: %s: %s", ep.ID, resp.Code, resp.Msg)
 	}

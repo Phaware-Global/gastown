@@ -428,7 +428,7 @@ func (s *Service) handle(ctx context.Context, nc net.Conn) {
 		case sockproto.TypeReleaseIdle:
 			s.handleReleaseIdle(c, m)
 		default:
-			_ = c.send(&sockproto.Message{Type: sockproto.TypeError, ID: m.ID, Code: "unknown", Msg: "unknown message type " + m.Type})
+			_ = c.send(&sockproto.Message{Type: sockproto.TypeError, ID: m.ID, Code: sockproto.CodeUnknown, Msg: "unknown message type " + m.Type})
 		}
 	}
 }

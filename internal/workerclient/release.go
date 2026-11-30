@@ -61,17 +61,23 @@ func (s *Service) handleReleaseIdle(c *connState, m *sockproto.Message) {
 	// then not what a teardown would remove.
 	s.mu.Lock()
 	_, stillOrphan := s.orphans[m.Session]
-	same := s.sessions[m.Session] == sess && (sess != nil || stillOrphan)
-	if sess != nil && unsaved != "" {
+	same := s.sessions[m.Session] == sess && (sess != nil && !sess.tearingDown || sess == nil && stillOrphan)
+	if sess != nil && (unsaved != "" || !same) {
 		sess.releasing = false
 	}
 	s.mu.Unlock()
 
+	code := sockproto.CodeUnsavedWork
+	if sess == nil {
+		code = sockproto.CodeOrphanedUnsavedWork
+	}
 	switch {
-	case unsaved != "":
-		refuse(sockproto.CodeUnsavedWork, unsaved+" in "+worktree)
 	case !same:
+		// First: a vanished worktree reads as unknown state, which is not
+		// work being kept.
 		refuse("busy", "the session changed while it was being checked")
+	case unsaved != "":
+		refuse(code, unsaved+" in "+worktree)
 	default:
 		s.handleTeardown(c, m)
 	}

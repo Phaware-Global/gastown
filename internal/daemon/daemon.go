@@ -3577,7 +3577,7 @@ func (d *Daemon) reapPanelessRemoteSessions(rigName string, backend execution.Ba
 		}
 		if err := backend.Release(ctx, ep); err != nil {
 			// The entry stays, so the next pass retries.
-			if errors.Is(err, execution.ErrUnsavedWork) {
+			if errors.Is(err, execution.ErrUnsavedWork) || errors.Is(err, execution.ErrReleaseUnsupported) {
 				d.reportKeptSession(key, rigName, sessionName, err)
 			} else {
 				d.logger.Printf("Warning: releasing paneless remote session %s of %s: %v", sessionName, rigName, err)
@@ -3627,8 +3627,9 @@ func (d *Daemon) forgetPaneless(match func(key string) bool) {
 }
 
 // reportKeptSession tells the log and the rig's witness that an abandoned
-// session was kept because releasing it would destroy work. It speaks again
-// only when what the session holds changes, since the reaper asks every pass.
+// session was kept: releasing it would destroy work, or its worker cannot
+// release it. It speaks again only when the cause changes, since the reaper
+// asks every pass.
 func (d *Daemon) reportKeptSession(key, rigName, sessionName string, cause error) {
 	d.panelessMu.Lock()
 	reported := d.panelessKept[key] == cause.Error()
@@ -3644,12 +3645,24 @@ func (d *Daemon) reportKeptSession(key, rigName, sessionName string, cause error
 
 	cmd := exec.Command(d.gtPath, "mail", "send", rigName+"/witness", //nolint:gosec // G204: args are constructed internally
 		"-s", "KEPT_REMOTE_WORKTREE: "+sessionName,
-		"-m", fmt.Sprintf("Remote session %s has no host pane but was not released: %v.\n\nIt keeps its worker slot until the work is committed and pushed or removed. Starting the polecat again on the same branch reattaches to it; starting it on another branch discards it.", sessionName, cause))
+		"-m", fmt.Sprintf("Remote session %s has no host pane but was not released: %v.\n\n%s", sessionName, cause, keptSessionAdvice(cause)))
 	setSysProcAttr(cmd)
 	cmd.Dir = d.config.TownRoot
 	cmd.Env = append(os.Environ(), "BD_ACTOR=daemon")
 	if err := cmd.Run(); err != nil {
 		d.logger.Printf("Warning: mailing %s/witness about kept session %s: %v", rigName, sessionName, err)
+	}
+}
+
+// keptSessionAdvice says what the witness can safely do about a kept session.
+func keptSessionAdvice(cause error) string {
+	switch {
+	case errors.Is(cause, execution.ErrReleaseUnsupported):
+		return "The worker is too old to check the session for unsaved work, and it does not apply a pushed binary while it holds a session. Upgrade the worker by hand, or save anything in the session's worktree and then tear the session down."
+	case errors.Is(cause, execution.ErrOrphanedUnsavedWork):
+		return "The session is orphaned and cannot be reattached. Starting the polecat again, on any branch, re-clones over the worktree and destroys the work: first preserve it (push it, or copy the files from the worktree path above, on the worker)."
+	default:
+		return "It keeps its worker slot until the work is committed and pushed or removed. Starting the polecat again on the same branch reattaches to it; starting it on another branch discards it."
 	}
 }
 

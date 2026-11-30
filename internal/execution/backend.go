@@ -104,6 +104,14 @@ type Backend interface {
 // would destroy work.
 var ErrUnsavedWork = errors.New("environment holds unsaved work")
 
+// ErrOrphanedUnsavedWork is ErrUnsavedWork for an environment that cannot be
+// reattached: provisioning it again replaces the worktree that holds the work.
+var ErrOrphanedUnsavedWork = fmt.Errorf("%w and is orphaned", ErrUnsavedWork)
+
+// ErrReleaseUnsupported marks a Release the backend's far side is too old to
+// perform. Retrying cannot succeed until it is upgraded.
+var ErrReleaseUnsupported = errors.New("release is not supported")
+
 // Factory constructs a backend from a rig's execution config (which includes
 // the provider's opaque extension via cfg.ProviderExtension()).
 type Factory func(cfg *config.ExecutionConfig) (Backend, error)

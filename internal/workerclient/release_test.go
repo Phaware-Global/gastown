@@ -96,7 +96,9 @@ func TestReleaseKeepsUnsavedWorkOfAnOrphan(t *testing.T) {
 		return orphaned
 	}, 15*time.Second, 50*time.Millisecond)
 
-	assert.ErrorIs(t, b.Release(context.Background(), ep), execution.ErrUnsavedWork)
+	err := b.Release(context.Background(), ep)
+	assert.ErrorIs(t, err, execution.ErrUnsavedWork)
+	assert.ErrorIs(t, err, execution.ErrOrphanedUnsavedWork)
 	assert.FileExists(t, filepath.Join(wt, "new.txt"))
 	assert.Len(t, svc.filtered("", ""), 1)
 
@@ -121,4 +123,24 @@ func TestReleaseRefusesWhileTheAgentRuns(t *testing.T) {
 
 	assert.Error(t, b.Release(context.Background(), ep))
 	assert.DirExists(t, wt)
+}
+
+// A session another connection is tearing down loses its worktree while it is
+// checked: that answers busy, not that work is being kept.
+func TestReleaseOfASessionBeingTornDownIsNotUnsavedWork(t *testing.T) {
+	svc, b, ep, wt := releaseFixture(t)
+	svc.mu.Lock()
+	sess := svc.sessions[ep.ID]
+	sess.tearingDown = true
+	svc.mu.Unlock()
+	t.Cleanup(func() {
+		svc.mu.Lock()
+		sess.tearingDown = false
+		svc.mu.Unlock()
+	})
+	require.NoError(t, os.RemoveAll(filepath.Join(wt, ".git")))
+
+	err := b.Release(context.Background(), ep)
+	assert.ErrorContains(t, err, "busy")
+	assert.NotErrorIs(t, err, execution.ErrUnsavedWork)
 }
