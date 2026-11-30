@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 // listenForeign binds a free loopback port from this test process, standing in
@@ -35,6 +37,7 @@ func listenForeign(t *testing.T) int {
 }
 
 func TestVerifyServerDataDir_ForeignListenerWithStaleState(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	port := listenForeign(t)
 	t.Setenv("GT_DOLT_PORT", strconv.Itoa(port))
@@ -67,6 +70,7 @@ func TestVerifyServerDataDir_ForeignListenerWithStaleState(t *testing.T) {
 }
 
 func TestForeignListener(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	port := listenForeign(t)
 	t.Setenv("GT_DOLT_PORT", strconv.Itoa(port))

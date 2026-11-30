@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 const (
@@ -395,6 +397,7 @@ func TestHealthCheckInterval_NilConfig(t *testing.T) {
 }
 
 func TestRestartingFlag_PreventsConcurrentRestarts(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Verify the restarting flag prevents concurrent calls to EnsureRunning
 	// from both entering restartWithBackoff.
 	var callCount atomic.Int32
@@ -712,6 +715,7 @@ func newTestManager(t *testing.T) *DoltServerManager {
 // goroutines call EnsureRunning concurrently and the server is not running,
 // only one goroutine enters restartWithBackoff and starts the server.
 func TestConcurrentEnsureRunning_OnlyOneRestart(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var startCount atomic.Int32
 
 	m := newTestManager(t)
