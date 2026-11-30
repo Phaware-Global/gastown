@@ -2,10 +2,13 @@ package worker
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,9 +46,10 @@ func newCheckpointRepo(t *testing.T) (string, string, *Checkpointer) {
 	gitOut(t, wt, "commit", "-m", "initial")
 	gitOut(t, wt, "push", "origin", "HEAD")
 	return wt, bare, &Checkpointer{
-		Worktree: wt,
-		Ref:      CheckpointRefForPolecat("furiosa"),
-		Remote:   "origin",
+		Worktree:  wt,
+		GitDir:    filepath.Join(root, "checkpoint.git"),
+		Ref:       CheckpointRefForPolecat("furiosa"),
+		RemoteURL: bare,
 	}
 }
 
@@ -135,7 +139,7 @@ func TestCheckpoint_SkipsWhenNotQuiescent(t *testing.T) {
 func TestCheckpoint_PushFailureKeepsLocalRef(t *testing.T) {
 	wt, bare, c := newCheckpointRepo(t)
 	// Break the remote.
-	gitOut(t, wt, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+	c.RemoteURL = filepath.Join(t.TempDir(), "missing.git")
 
 	require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("v2\n"), 0644))
 	pushed, err := c.Checkpoint(context.Background())
@@ -144,12 +148,12 @@ func TestCheckpoint_PushFailureKeepsLocalRef(t *testing.T) {
 
 	// The LOCAL checkpoint ref still holds the work (durability delayed, not
 	// lost).
-	sha := gitOut(t, wt, "rev-parse", c.Ref)
-	assert.Equal(t, "v2", gitOut(t, wt, "show", sha+":main.go"))
+	sha := gitOut(t, c.GitDir, "rev-parse", c.Ref)
+	assert.Equal(t, "v2", gitOut(t, c.GitDir, "show", sha+":main.go"))
 
 	// Restore the remote: the SAME tree must be retried and land — a failed
 	// push must not mark the tree as already checkpointed (§9.6).
-	gitOut(t, wt, "remote", "set-url", "origin", bare)
+	c.RemoteURL = bare
 	pushed, err = c.Checkpoint(context.Background())
 	require.NoError(t, err)
 	assert.True(t, pushed, "unchanged tree must be re-pushed after a push outage")
@@ -182,9 +186,9 @@ func TestSupervisor_MaxRuntimeSelfReleaseWithFinalFlush(t *testing.T) {
 }
 
 func TestSupervisor_DeadmanSelfRelease(t *testing.T) {
-	wt, _, c := newCheckpointRepo(t)
+	_, _, c := newCheckpointRepo(t)
 	// Control plane gone: every push and probe fails.
-	gitOut(t, wt, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+	c.RemoteURL = filepath.Join(t.TempDir(), "missing.git")
 
 	sup := NewSupervisor(SupervisorConfig{
 		Checkpointer: c,
@@ -274,10 +278,18 @@ func TestCheckpoint_RejectsNonRefsRef(t *testing.T) {
 func TestSupervisor_HungGitCannotStarveWatchdog(t *testing.T) {
 	wt, _, c := newCheckpointRepo(t)
 
-	// A remote whose transport hangs: an ext:: command that sleeps far past
-	// the test horizon without ever speaking the git protocol.
-	gitOut(t, wt, "config", "protocol.ext.allow", "always")
-	gitOut(t, wt, "remote", "set-url", "origin", "ext::sh -c \"sleep 600\"")
+	// A remote that accepts the request and never answers.
+	release := make(chan struct{})
+	hung := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		select {
+		case <-release:
+		case <-time.After(30 * time.Second):
+		}
+	}))
+	t.Cleanup(hung.Close)
+	answer := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(answer) // runs first, so Close can return
+	c.RemoteURL = hung.URL
 	// Ensure there is something to push so Checkpoint reaches the transport.
 	require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("v2\n"), 0644))
 
@@ -286,6 +298,8 @@ func TestSupervisor_HungGitCannotStarveWatchdog(t *testing.T) {
 		Interval:     50 * time.Millisecond,
 		OpTimeout:    150 * time.Millisecond,
 		DeadmanAfter: 400 * time.Millisecond,
+		// Runs once the dead-man has fired: the final flush need not hang too.
+		StopWork: func(context.Context) error { answer(); return nil },
 	})
 	done := make(chan StopReason, 1)
 	go func() { done <- sup.Run(context.Background()) }()
@@ -380,4 +394,35 @@ func TestSupervisor_StopChannelRunsShutdownSequence(t *testing.T) {
 	assert.True(t, stopped, "StopWork must run before the final flush")
 	sha := gitOut(t, bare, "rev-parse", c.Ref)
 	assert.Equal(t, "stopped", gitOut(t, bare, "show", sha+":main.go"))
+}
+
+func TestCheckpoint_RejectsRemoteName(t *testing.T) {
+	_, _, c := newCheckpointRepo(t)
+	c.RemoteURL = "origin"
+	_, err := c.Checkpoint(context.Background())
+	require.ErrorContains(t, err, "URL or an absolute path")
+}
+
+// HEAD is read from the ref files, so packed and detached forms must resolve.
+func TestCheckpoint_ReadsPackedAndDetachedHead(t *testing.T) {
+	wt, bare, c := newCheckpointRepo(t)
+	gitOut(t, wt, "pack-refs", "--all")
+	require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("packed\n"), 0644))
+	_, err := c.Checkpoint(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "packed", gitOut(t, bare, "show", c.Ref+":main.go"))
+
+	gitOut(t, wt, "checkout", "--detach")
+	require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("detached\n"), 0644))
+	_, err = c.Checkpoint(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "detached", gitOut(t, bare, "show", c.Ref+":main.go"))
+}
+
+func TestOpenHostGit_RefusesBorrowedObjects(t *testing.T) {
+	wt, bare, c := newCheckpointRepo(t)
+	alternates := filepath.Join(wt, ".git", "objects", "info", "alternates")
+	require.NoError(t, os.WriteFile(alternates, []byte(filepath.Join(bare, "objects")+"\n"), 0644))
+	_, err := c.Checkpoint(context.Background())
+	require.ErrorContains(t, err, "alternates")
 }
