@@ -298,6 +298,10 @@ while :; do sleep 60 & wait $!; done
 		"-v", w.cfg.GTDir + ":/opt/gt:ro",
 		"-v", w.cfg.Worktree + ":/work",
 		"-w", "/work",
+		// The host runs git on the worktree, so a device node the agent made
+		// there would be opened on the host. Docker cannot mount a bind
+		// nodev; without this capability no node can be created.
+		"--cap-drop", "MKNOD",
 		"-e", "GT_PROXY_URL=" + w.ProxyURL(),
 		// The relay a container reaches is the bridge gateway, not loopback, so
 		// gt-proxy-client needs this to use relay mode (it refuses plaintext to

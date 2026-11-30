@@ -111,6 +111,7 @@ type session struct {
 	replacing   bool              // a fresh attach is ending the previous exec: refuse other fresh attaches
 	certWanted  bool              // SignCSR is awaiting a cert
 	certTaken   bool              // a cert has been claimed for this session
+	releasing   bool              // release_idle is judging the worktree: refuse new attaches
 	tearingDown bool              // the session is ending (teardown or graceful shutdown): suppress a racing orphan insert and refuse new attaches
 	stopping    bool              // the supervisor is stopping the session (any reason): refuse new attaches. Not tearingDown, which orphanSession reads as "teardown owns the cleanup"
 	gone        bool              // the session has left s.sessions (teardown, orphan, failed bringup)
@@ -424,8 +425,10 @@ func (s *Service) handle(ctx context.Context, nc net.Conn) {
 			return
 		case sockproto.TypeTeardown:
 			s.handleTeardown(c, m)
+		case sockproto.TypeReleaseIdle:
+			s.handleReleaseIdle(c, m)
 		default:
-			_ = c.send(&sockproto.Message{Type: sockproto.TypeError, ID: m.ID, Code: "unknown", Msg: "unknown message type " + m.Type})
+			_ = c.send(&sockproto.Message{Type: sockproto.TypeError, ID: m.ID, Code: sockproto.CodeUnknown, Msg: "unknown message type " + m.Type})
 		}
 	}
 }
