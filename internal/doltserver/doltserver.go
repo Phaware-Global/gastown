@@ -476,6 +476,7 @@ func DefaultConfig(townRoot string) *Config {
 
 	if port, ok := doltport.Forced(); ok {
 		config.Port = port
+		config.Host = doltport.Host
 	}
 
 	return config
@@ -1359,7 +1360,7 @@ func VerifyServerDataDir(townRoot string) (bool, error) {
 // case where another tool (e.g., bd) launched its own embedded Dolt server
 // from a different directory, hijacking the port.
 func KillImposters(townRoot string) error {
-	if err := refuseUnderForcedPort("killing imposter Dolt servers"); err != nil {
+	if err := doltport.Refuse("killing imposter Dolt servers"); err != nil {
 		return err
 	}
 	config := DefaultConfig(townRoot)
@@ -1869,21 +1870,11 @@ behavior:
 	return os.WriteFile(configPath, []byte(content), 0600)
 }
 
-// refuseUnderForcedPort rejects server lifecycle actions under a forced port.
-// It is for keeping a process tree's clients away from the town's server, which
-// that tree therefore does not manage.
-func refuseUnderForcedPort(action string) error {
-	if _, ok := doltport.Forced(); ok {
-		return fmt.Errorf("%s is refused while %s is set", action, doltport.ForceEnv)
-	}
-	return nil
-}
-
 // Start starts the Dolt SQL server.
 func Start(townRoot string) error {
 	// A server started under a forced port would write it into the town's
 	// config.yaml.
-	if err := refuseUnderForcedPort("starting a Dolt server"); err != nil {
+	if err := doltport.Refuse("starting a Dolt server"); err != nil {
 		return err
 	}
 	config := DefaultConfig(townRoot)
@@ -2301,7 +2292,7 @@ func drainConnectionsBeforeStop(config *Config) {
 // Stop stops the Dolt SQL server.
 // Works for both servers started via gt dolt start AND externally-started servers.
 func Stop(townRoot string) error {
-	if err := refuseUnderForcedPort("stopping a Dolt server"); err != nil {
+	if err := doltport.Refuse("stopping a Dolt server"); err != nil {
 		return err
 	}
 	config := DefaultConfig(townRoot)
@@ -2808,6 +2799,11 @@ func jsonKeys(m map[string]json.RawMessage) []string {
 func InitRig(townRoot, rigName string) (serverWasRunning bool, created bool, err error) {
 	if rigName == "" {
 		return false, false, fmt.Errorf("rig name cannot be empty")
+	}
+	// A forced port that nothing serves would have this initialize the
+	// town's data directory on disk.
+	if err := doltport.Refuse("initializing a rig database"); err != nil {
+		return false, false, err
 	}
 
 	config := DefaultConfig(townRoot)
@@ -3491,6 +3487,9 @@ func CollectDatabaseOwners(townRoot string) map[string]string {
 // If the Dolt server is running, it will DROP the database first.
 // If force is false and the database has real user tables, it refuses to remove. (gt-q8f6n)
 func RemoveDatabase(townRoot, dbName string, force bool) error {
+	if err := doltport.Refuse("removing a database"); err != nil {
+		return err
+	}
 	if isProtectedSharedServerDatabase(dbName) {
 		return fmt.Errorf("database %q is a protected shared-server database", dbName)
 	}

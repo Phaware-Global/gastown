@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/atomicfile"
 )
@@ -487,6 +488,9 @@ func (c *DoltServerReachableCheck) getServerAddr(beadsDir string, townRoot strin
 	}
 	if port == 0 {
 		port = doltserver.DefaultPort
+	}
+	if forced, ok := doltport.Forced(); ok {
+		host, port = doltport.Host, forced
 	}
 	return net.JoinHostPort(host, strconv.Itoa(port)), true
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/web"
 	"github.com/steveyegge/gastown/internal/workspace"
@@ -182,6 +183,8 @@ func ensureDoltPortEnv(townRoot string) {
 	if doltCfg.Host != "" {
 		os.Setenv("BEADS_DOLT_SERVER_HOST", doltCfg.Host)
 	}
+	// Over the running state read above, which is the town's own server.
+	doltport.Setenv()
 }
 
 // openBrowser opens the specified URL in the default browser.

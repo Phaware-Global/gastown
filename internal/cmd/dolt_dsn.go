@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
@@ -47,6 +48,11 @@ func (o dsnOpts) queryString() string {
 // Declared as a var (not const) so unit tests can swap it for a temp-dir
 // socket without depending on a real Dolt server.
 var localDoltSocketPath = func(port int) string {
+	// The socket's name does not say which server made it: the default one
+	// belongs to whatever started first.
+	if _, forced := doltport.Forced(); forced {
+		return ""
+	}
 	p := "/tmp/mysql.sock"
 	if port != 0 && port != 3306 {
 		p = fmt.Sprintf("/tmp/mysql.%d.sock", port)

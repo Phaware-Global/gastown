@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -108,7 +109,25 @@ func main() {
 	}
 }
 
+// forcedPort returns the port GT_DOLT_FORCE_PORT forces, which outranks flags
+// and other variables as it does in gt. This module cannot import gt's
+// resolver. A value that names no port yields 1, which nothing serves.
+func forcedPort() (string, bool) {
+	value := os.Getenv("GT_DOLT_FORCE_PORT")
+	if value == "" {
+		return "", false
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || port < 1 || port > 65535 {
+		return "1", true
+	}
+	return strconv.Itoa(port), true
+}
+
 func resolveHost(flag string) string {
+	if _, forced := forcedPort(); forced {
+		return "127.0.0.1"
+	}
 	if flag != "" {
 		return flag
 	}
@@ -119,6 +138,9 @@ func resolveHost(flag string) string {
 }
 
 func resolvePort(flag string) string {
+	if port, forced := forcedPort(); forced {
+		return port
+	}
 	if flag != "" {
 		return flag
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/crew"
 	"github.com/steveyegge/gastown/internal/daemon"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/git"
 	"github.com/steveyegge/gastown/internal/mail"
@@ -820,7 +821,8 @@ func gatherStatus() (TownStatus, error) {
 			// Read the actual port from state — doltCfg.Port comes from
 			// DefaultConfig which reads GT_DOLT_PORT from the shell env,
 			// but gt status is typically run without that env var set.
-			if state, err := doltserver.LoadState(townRoot); err == nil && state.Port > 0 {
+			_, forced := doltport.Forced()
+			if state, err := doltserver.LoadState(townRoot); !forced && err == nil && state.Port > 0 {
 				port = state.Port
 			}
 		}

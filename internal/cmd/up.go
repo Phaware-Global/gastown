@@ -23,6 +23,7 @@ import (
 	"github.com/steveyegge/gastown/internal/crew"
 	"github.com/steveyegge/gastown/internal/daemon"
 	"github.com/steveyegge/gastown/internal/deacon"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/events"
 	"github.com/steveyegge/gastown/internal/mail"
@@ -181,6 +182,7 @@ func runUp(cmd *cobra.Command, args []string) error {
 			os.Setenv(k, v)
 		}
 	}
+	doltport.Setenv()
 
 	allOK := true
 	var services []ServiceStatus
@@ -354,6 +356,7 @@ func runUp(cmd *cobra.Command, args []string) error {
 		if doltCfg.Host != "" {
 			os.Setenv("BEADS_DOLT_SERVER_HOST", doltCfg.Host)
 		}
+		doltport.Setenv()
 	}
 
 	// Orphaned bead recovery: detect beads stuck in hooked/in_progress status
