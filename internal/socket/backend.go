@@ -408,7 +408,7 @@ func (b *SocketBackend) Teardown(ctx context.Context, ep execution.Endpoint) err
 	return teardownOn(ctx, c, ep.ID)
 }
 
-// Release ends an abandoned session only if the worker finds nothing in its
+// Release ends a session only if the worker finds nothing in its
 // worktree would be lost (see execution.Backend). No shutdown precedes it: a
 // kept session stays as it was, so a restarted polecat can still attach.
 func (b *SocketBackend) Release(ctx context.Context, ep execution.Endpoint) error {

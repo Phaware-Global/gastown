@@ -182,6 +182,9 @@ func TestFullSessionLifecycle(t *testing.T) {
 	}, 20*time.Second, 200*time.Millisecond, "checkpoint must land in the host repo through the relay")
 
 	// ---- Reattach: a second Provision reuses the live session ----
+	// On a loaded host the dead-man window can orphan the session first, and
+	// re-opening it is refused while the worktree holds the change above.
+	git(t, worktree, "checkout", "--", "main.go")
 	ep2, err := b.Provision(context.Background(), polecatSpec())
 	require.NoError(t, err)
 	assert.Equal(t, ep.ID, ep2.ID)
