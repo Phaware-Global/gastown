@@ -545,8 +545,8 @@ func DefaultOverrides() map[string]*HooksConfig {
 		// wildcarded so that stays visible.
 		"reviewer": {
 			PreToolUse: []HookEntry{
-				// The reviewer does not run PR code; the guard reads the command
-				// itself. "^Bash$" rather than "Bash": a role entry replaces the
+				// The reviewer runs PR code only through its wrapper; the guard reads
+				// the command itself. "^Bash$" rather than "Bash": a role entry replaces the
 				// base entry that has the same matcher.
 				{
 					Matcher: reviewerExecMatcher,
