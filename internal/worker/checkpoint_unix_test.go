@@ -30,3 +30,22 @@ func TestCheckpoint_FIFOAttributesFailsWithinGitTimeout(t *testing.T) {
 	assert.False(t, pushed)
 	assert.NoError(t, ctx.Err(), "the per-command timeout must fire, not the caller's deadline")
 }
+
+// A slow link is not a hung worktree: push and ls-remote answer to the
+// caller's deadline, however long past GitTimeout they run.
+func TestCheckpoint_NetworkGitOutlivesGitTimeout(t *testing.T) {
+	wt, bare, c := newCheckpointRepo(t)
+	c.GitTimeout = 3 * time.Second
+	gitOut(t, wt, "config", "remote.origin.receivepack", "sleep 4; git-receive-pack")
+	gitOut(t, wt, "config", "remote.origin.uploadpack", "sleep 4; git-upload-pack")
+	require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("v2\n"), 0644))
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	pushed, err := c.Checkpoint(ctx)
+
+	require.NoError(t, err)
+	assert.True(t, pushed)
+	assert.NotEmpty(t, gitOut(t, bare, "rev-parse", c.Ref))
+	assert.NoError(t, c.Probe(ctx))
+}

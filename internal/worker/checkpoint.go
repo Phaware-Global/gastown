@@ -43,7 +43,8 @@ type Checkpointer struct {
 	// (used by the final shutdown flush, which must capture what's there).
 	Debounce time.Duration
 
-	// GitTimeout bounds each git command (default 2m).
+	// GitTimeout bounds each local git command (default 2m). Push and
+	// ls-remote are bounded only by the caller's context.
 	GitTimeout time.Duration
 
 	lastTree string // tree hash of the last checkpoint taken (skip no-ops)
@@ -51,11 +52,9 @@ type Checkpointer struct {
 
 const defaultGitTimeout = 2 * time.Minute
 
-// git runs a git command in the worktree with optional extra env, returning
-// trimmed stdout.
-//
-// Every command is time-bounded: the agent owns the worktree, and a FIFO at a
-// path git opens (.gitattributes, say) blocks it until something writes.
+// git runs a local git command under GitTimeout: the agent owns the worktree,
+// and a FIFO at a path git opens (.gitattributes, say) blocks it until
+// something writes.
 func (c *Checkpointer) git(ctx context.Context, extraEnv []string, args ...string) (string, error) {
 	timeout := c.GitTimeout
 	if timeout <= 0 {
@@ -63,6 +62,13 @@ func (c *Checkpointer) git(ctx context.Context, extraEnv []string, args ...strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	return c.run(ctx, extraEnv, args...)
+}
+
+// run runs a git command in the worktree with optional extra env, returning
+// trimmed stdout. Network commands call it directly: a transfer on a slow link
+// may need the caller's whole deadline, and a killed push keeps nothing.
+func (c *Checkpointer) run(ctx context.Context, extraEnv []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	// A canceled command takes its transport helpers with it (SIGTERM first,
 	// so git removes its lock files), and WaitDelay stops one that escapes the
@@ -174,7 +180,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 		return false, err
 	}
 
-	if _, err := c.git(ctx, nil, "push", "--force", "--", c.remote(),
+	if _, err := c.run(ctx, nil, "push", "--force", "--", c.remote(),
 		c.Ref+":"+c.Ref); err != nil {
 		// lastTree is deliberately NOT recorded on a failed push: the same
 		// tree must be retried next tick until it actually lands remotely
@@ -189,7 +195,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 // reachable — used to feed the dead-man's switch on ticks with nothing to
 // push.
 func (c *Checkpointer) Probe(ctx context.Context) error {
-	_, err := c.git(ctx, nil, "ls-remote", "--heads", "--", c.remote())
+	_, err := c.run(ctx, nil, "ls-remote", "--heads", "--", c.remote())
 	return err
 }
 

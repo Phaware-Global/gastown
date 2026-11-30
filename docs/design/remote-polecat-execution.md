@@ -459,9 +459,10 @@ retain access and checkpointing is never blocked by an ownership mismatch.
 **Special files in the worktree.** The agent owns the worktree and the host
 runs git on it. The work container is started with `--cap-drop MKNOD`, so the
 agent cannot create a device node there. A FIFO needs no capability, so every
-checkpoint git command has a timeout: a FIFO where git opens a file fails that
-checkpoint instead of hanging the worker. Docker has no `nodev` option for a
-bind mount; an operator who wants that layer too puts the worker state directory
+local checkpoint git command has a short timeout: a FIFO where git opens a file
+fails that checkpoint instead of hanging the worker. Push and `ls-remote` are
+bounded by the supervisor's per-operation timeout instead, so a slow link is not
+cut off early. Docker has no `nodev` option for a bind mount; an operator who wants that layer too puts the worker state directory
 on a filesystem mounted `nodev`. Neither measure covers a rig that mounts the
 Docker socket (§10, trusted rigs only).
 
