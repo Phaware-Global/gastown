@@ -74,6 +74,11 @@ type TownSettings struct {
 	// Example: {"bob": "codex", "alice": "claude"}
 	CrewAgents map[string]string `json:"crew_agents,omitempty"`
 
+	// RoleSecrets adds secret environment variable names to a role's session
+	// allowlist (see SessionSecretAllowlist). Keys are role names.
+	// Example: {"polecat": ["JIRA_API_TOKEN"]}
+	RoleSecrets map[string][]string `json:"role_secrets,omitempty"`
+
 	// AgentEmailDomain is the domain used for agent git identity emails.
 	// Agent addresses like "gastown/crew/jack" become "gastown.crew.jack@{domain}".
 	// Default: "gastown.local"
@@ -385,6 +390,12 @@ type DaemonThresholds struct {
 	// respawn (default "30m"). A zombie-aware spawn-gate: avoids killing healthy
 	// idle refineries while catching sessions stalled for hours (e.g. gt-cza).
 	RefineryHungThreshold string `json:"refinery_hung_threshold,omitempty"`
+
+	// RefineryCommandHungThreshold is how long a refinery with a pending wake
+	// event may be silent while running a shell command before being treated as
+	// hung (default "1h"). At or below RefineryHungThreshold, a running command
+	// earns no extra time.
+	RefineryCommandHungThreshold string `json:"refinery_command_hung_threshold,omitempty"`
 
 	// PressureCPUThreshold is the per-core load average above which new
 	// non-infrastructure spawns are deferred. Disabled by default (0).

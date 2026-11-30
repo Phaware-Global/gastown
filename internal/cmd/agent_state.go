@@ -104,6 +104,10 @@ func runAgentState(cmd *cobra.Command, args []string) error {
 	if beadsDir == "" {
 		return fmt.Errorf("not in a beads workspace")
 	}
+	beadsDir, err = agentBeadsDir(agentBead, beadsDir)
+	if err != nil {
+		return err
+	}
 
 	// Determine operation mode
 	hasSet := len(agentStateSet) > 0
@@ -237,7 +241,7 @@ func writeAgentStateLabels(agentBead, beadsDir string, changes map[string]*strin
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "bd", append([]string{"update", agentBead}, edits...)...) //nolint:gosec // G204: bd is a trusted internal tool
-	cmd.Env = append(os.Environ(), "BEADS_DIR="+beadsDir)
+	cmd.Env = beads.BuildMutationPinnedBDEnv(os.Environ(), beadsDir)
 	cmd.WaitDelay = bdWaitDelay
 
 	var stderr bytes.Buffer
@@ -291,7 +295,7 @@ func getAllAgentLabels(agentBead, beadsDir string) ([]string, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "bd", args...) //nolint:gosec // G204: bd is a trusted internal tool
-	cmd.Env = append(os.Environ(), "BEADS_DIR="+beadsDir)
+	cmd.Env = beads.BuildReadOnlyPinnedBDEnv(os.Environ(), beadsDir)
 	cmd.WaitDelay = bdWaitDelay
 
 	var stdout, stderr bytes.Buffer
@@ -300,9 +304,6 @@ func getAllAgentLabels(agentBead, beadsDir string) ([]string, error) {
 
 	if err := beads.TrimWaitDelay(cmd.Run()); err != nil {
 		errMsg := beads.RedirectDoltStartHint(strings.TrimSpace(stderr.String()))
-		if strings.Contains(errMsg, "not found") {
-			return nil, fmt.Errorf("agent bead not found: %s", agentBead)
-		}
 		if errMsg != "" {
 			return nil, fmt.Errorf("%s", errMsg)
 		}

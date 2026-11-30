@@ -578,6 +578,13 @@ func TestGetStartCommand_ClaudeAgentFallsThrough(t *testing.T) {
 // The refinery runs in a PR checkout: a role start_command must not replace the
 // isolated launch command, and an agent that cannot be isolated is refused.
 func TestGetStartCommand_RefineryIsIsolated(t *testing.T) {
+	// Stubs, so that agent resolution does not depend on what the host has
+	// installed.
+	bin := t.TempDir()
+	claude := writeFakeBin(t, bin, "claude", "exit 0")
+	writeFakeBin(t, bin, "codex", "exit 0")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	townRoot := t.TempDir()
 	rigPath := filepath.Join(townRoot, "myrig")
 	if err := os.MkdirAll(filepath.Join(townRoot, "mayor"), 0o755); err != nil {
@@ -595,7 +602,7 @@ func TestGetStartCommand_RefineryIsIsolated(t *testing.T) {
 	roleConfig := &beads.RoleConfig{StartCommand: "exec claude --custom"}
 
 	cmd := d.getStartCommand(roleConfig, parsed)
-	for _, want := range []string{"--setting-sources user", "--strict-mcp-config"} {
+	for _, want := range []string{claude + " ", "--setting-sources user", "--strict-mcp-config"} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("start command lacks %q: %s", want, cmd)
 		}
@@ -604,8 +611,8 @@ func TestGetStartCommand_RefineryIsIsolated(t *testing.T) {
 		t.Errorf("start command uses the role start_command: %s", cmd)
 	}
 
-	// A custom agent, so the result does not depend on an installed binary: a
-	// preset whose binary is missing falls back to the default agent.
+	// A custom agent: a preset whose binary is missing falls back to the
+	// default agent.
 	town.Agents = map[string]*config.RuntimeConfig{"not-claude": {Provider: "codex", Command: "codex"}}
 	town.RoleAgents = map[string]string{"refinery": "not-claude"}
 	if err := config.SaveTownSettings(config.TownSettingsPath(townRoot), town); err != nil {

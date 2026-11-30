@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/telemetry"
+	"github.com/steveyegge/gastown/internal/tmuxguard"
 )
 
 // sessionNudgeLocks serializes nudges to the same session.
@@ -160,10 +162,19 @@ func GetDefaultSocket() string {
 	return defaultSocket
 }
 
-// SocketDir returns the directory where tmux stores its socket files.
-// On macOS, tmux uses /tmp (not $TMPDIR which points to /var/folders/...),
-// so we must use /tmp directly rather than os.TempDir().
+// SocketDir returns the directory where tmux stores its socket files: under
+// TMUX_TMPDIR when that is set, as tmux itself does, else DefaultSocketDir.
 func SocketDir() string {
+	if dir := os.Getenv("TMUX_TMPDIR"); dir != "" {
+		return filepath.Join(dir, fmt.Sprintf("tmux-%d", os.Getuid()))
+	}
+	return DefaultSocketDir()
+}
+
+// DefaultSocketDir is the socket directory of a tmux started without
+// TMUX_TMPDIR. On macOS, tmux uses /tmp (not $TMPDIR which points to
+// /var/folders/...), so we must use /tmp directly rather than os.TempDir().
+func DefaultSocketDir() string {
 	return filepath.Join("/tmp", fmt.Sprintf("tmux-%d", os.Getuid()))
 }
 
@@ -195,7 +206,9 @@ func BuildCommand(args ...string) *exec.Cmd {
 // BuildCommandContext is like BuildCommand but honors a context for cancellation.
 func BuildCommandContext(ctx context.Context, args ...string) *exec.Cmd {
 	allArgs := []string{"-u"}
-	if sock := GetDefaultSocket(); sock != "" {
+	sock := GetDefaultSocket()
+	tmuxguard.Check(sock)
+	if sock != "" {
 		allArgs = append(allArgs, "-L", sock)
 	}
 	allArgs = append(allArgs, args...)
@@ -248,6 +261,7 @@ func NewTmuxWithSocket(socket string) *Tmux {
 func (t *Tmux) run(args ...string) (string, error) {
 	// Prepend global flags: -u (UTF-8 mode, PATCH-004) and optionally -L (socket).
 	// The -L flag must come before the subcommand, so it goes in the prefix.
+	tmuxguard.Check(t.socketName)
 	allArgs := []string{"-u"}
 	if t.socketName != "" {
 		allArgs = append(allArgs, "-L", t.socketName)
@@ -301,9 +315,12 @@ func (t *Tmux) NewSession(name, workDir string) error {
 	if workDir != "" {
 		args = append(args, "-c", workDir)
 	}
+	t.WithholdGlobalSecrets("")
 	if _, err := t.run(args...); err != nil {
 		return err
 	}
+	// A server started by that call took this process's environment.
+	t.isolateSecrets(name, "", "")
 	// tmux 3.3+ sets window-size=manual on detached sessions (no client present),
 	// which locks the window at 80x24 even after a client attaches. Override to
 	// "latest" so the window auto-resizes to the attaching client's terminal size.
@@ -359,9 +376,11 @@ func (t *Tmux) NewSessionWithCommand(name, workDir, command string) error {
 	if workDir != "" {
 		args = append(args, "-c", workDir)
 	}
+	t.WithholdGlobalSecrets("")
 	if _, err := t.run(args...); err != nil {
 		return err
 	}
+	t.isolateSecrets(name, "", "")
 	// tmux 3.3+ sets window-size=manual on detached sessions (no client present),
 	// which locks the window at 80x24 even after a client attaches. Override to
 	// "latest" so the window auto-resizes to the attaching client's terminal size.
@@ -383,7 +402,7 @@ func (t *Tmux) NewSessionWithCommand(name, workDir, command string) error {
 		if workDir != "" {
 			respawnArgs = append(respawnArgs, "-c", workDir)
 		}
-		respawnArgs = append(respawnArgs, commandInWorkDir(workDir, command))
+		respawnArgs = append(respawnArgs, scrubSecrets("", secretTownRoot(""), commandInWorkDir(workDir, command)))
 		if _, err := t.run(respawnArgs...); err != nil {
 			_ = t.KillSession(name)
 			return fmt.Errorf("failed to start command in session %q: %w", name, err)
@@ -438,12 +457,20 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	townRoot := secretTownRoot(env["GT_ROOT"])
+	allowed := config.SessionSecretAllowlist(env["GT_ROLE"], townRoot)
+	configured := config.ConfiguredSecretEnvNames(townRoot)
 	for _, k := range keys {
+		if runtime.GOOS != "windows" && config.IsSecretEnvName(k, configured) && !slices.Contains(allowed, k) {
+			continue
+		}
 		args = append(args, "-e", fmt.Sprintf("%s=%s", k, env[k]))
 	}
+	t.WithholdGlobalSecrets(townRoot)
 	if _, err := t.run(args...); err != nil {
 		return err
 	}
+	t.isolateSecrets(name, env["GT_ROLE"], townRoot)
 	// tmux 3.3+ sets window-size=manual on detached sessions (no client present),
 	// which locks the window at 80x24 even after a client attaches. Override to
 	// "latest" so the window auto-resizes to the attaching client's terminal size.
@@ -463,7 +490,7 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 		if workDir != "" {
 			respawnArgs = append(respawnArgs, "-c", workDir)
 		}
-		respawnArgs = append(respawnArgs, commandInWorkDir(workDir, command))
+		respawnArgs = append(respawnArgs, scrubSecrets(env["GT_ROLE"], townRoot, commandInWorkDir(workDir, command)))
 		if _, err := t.run(respawnArgs...); err != nil {
 			_ = t.KillSession(name)
 			return fmt.Errorf("failed to start command in session %q: %w", name, err)
@@ -2683,19 +2710,46 @@ func (t *Tmux) GetPanePID(target string) (string, error) {
 	return result, nil
 }
 
-// GetSessionActivity returns the last activity time for a session.
-// This is updated whenever there's any activity in the session (input/output).
+// GetSessionActivity returns when the session's agent window last had output.
+// A session name reads its first window (:^), the one it was created with, so
+// that a side window such as a feed cannot hide a silent agent; a pane ID reads
+// that pane's window. It does not use #{session_activity}, which follows client
+// input only and so stays at the creation time of a detached session.
 func (t *Tmux) GetSessionActivity(session string) (time.Time, error) {
-	out, err := t.run("display-message", "-t", session, "-p", "#{session_activity}")
+	target := session
+	if !strings.HasPrefix(session, "%") {
+		target = session + ":^"
+	}
+	out, err := t.run("display-message", "-t", target, "-p", "#{window_activity}")
 	if err != nil {
 		return time.Time{}, err
 	}
-
 	timestamp, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("parsing session activity: %w", err)
+		return time.Time{}, fmt.Errorf("parsing activity of session %s: %w", session, err)
 	}
 	return time.Unix(timestamp, 0), nil
+}
+
+// shellSnapshotPath is in the command line of every shell Claude Code starts to
+// run a command: it sources a snapshot file from its config directory.
+const shellSnapshotPath = "/shell-snapshots/snapshot-"
+
+// HasRunningShellCommand reports whether Claude Code in session is running a
+// shell command, in the foreground or background. It is false if the process
+// tree cannot be read.
+func (t *Tmux) HasRunningShellCommand(session string) bool {
+	pid, err := t.GetPanePID(session)
+	if err != nil {
+		return false
+	}
+	pids := getAllDescendants(pid)
+	if len(pids) == 0 {
+		return false
+	}
+	// -ww: do not truncate the command line.
+	out, err := exec.Command("ps", "-ww", "-o", "command=", "-p", strings.Join(pids, ",")).Output()
+	return err == nil && strings.Contains(string(out), shellSnapshotPath)
 }
 
 // ZombieStatus describes the liveness state of a tmux agent session.
@@ -2915,6 +2969,7 @@ func (t *Tmux) CapturePaneLines(session string, lines int) ([]string, error) {
 // AttachSession attaches to an existing session.
 // Note: This replaces the current process with tmux attach.
 func (t *Tmux) AttachSession(session string) error {
+	t.WithholdGlobalSecrets("")
 	_, err := t.run("attach-session", "-t", session)
 	return err
 }
@@ -3983,7 +4038,7 @@ func (t *Tmux) RespawnPane(pane, command string) error {
 		_, err := t.run("send-keys", "-t", pane, command, "Enter")
 		return err
 	}
-	_, err := t.run("respawn-pane", "-k", "-t", pane, command)
+	_, err := t.run("respawn-pane", "-k", "-t", pane, t.scrubForTarget(pane, command))
 	return err
 }
 
@@ -4008,7 +4063,7 @@ func (t *Tmux) RespawnPaneWithWorkDir(pane, workDir, command string) error {
 	if workDir != "" {
 		args = append(args, "-c", workDir)
 	}
-	args = append(args, commandInWorkDir(workDir, command))
+	args = append(args, t.scrubForTarget(pane, commandInWorkDir(workDir, command)))
 	_, err := t.run(args...)
 	return err
 }

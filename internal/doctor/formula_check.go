@@ -50,6 +50,7 @@ func (c *FormulaCheck) Run(ctx *CheckContext) *CheckResult {
 	// Build details
 	var details []string
 	var needsFix bool
+	var stale int
 
 	for _, f := range report.Formulas {
 		switch f.Status {
@@ -60,7 +61,14 @@ func (c *FormulaCheck) Run(ctx *CheckContext) *CheckResult {
 			details = append(details, fmt.Sprintf("  %s: missing (will reinstall)", f.Name))
 			needsFix = true
 		case "modified":
-			details = append(details, fmt.Sprintf("  %s: locally modified (skipping)", f.Name))
+			// The record holds the built-in formula this copy started from. If
+			// that has changed, the copy is hiding the change.
+			if f.InstalledHash != f.EmbeddedHash {
+				stale++
+				details = append(details, fmt.Sprintf("  %s: locally modified and stale (shadows a newer built-in formula, not updated)", f.Name))
+			} else {
+				details = append(details, fmt.Sprintf("  %s: locally modified (skipping)", f.Name))
+			}
 		case "new":
 			details = append(details, fmt.Sprintf("  %s: new formula available", f.Name))
 			needsFix = true
@@ -72,7 +80,7 @@ func (c *FormulaCheck) Run(ctx *CheckContext) *CheckResult {
 
 	// Determine status
 	status := StatusOK
-	if needsFix {
+	if needsFix || stale > 0 {
 		status = StatusWarning
 	}
 
@@ -93,6 +101,9 @@ func (c *FormulaCheck) Run(ctx *CheckContext) *CheckResult {
 	if report.Modified > 0 {
 		parts = append(parts, fmt.Sprintf("%d modified", report.Modified))
 	}
+	if stale > 0 {
+		parts = append(parts, fmt.Sprintf("%d stale", stale))
+	}
 
 	message := fmt.Sprintf("Formulas: %s", strings.Join(parts, ", "))
 
@@ -103,9 +114,14 @@ func (c *FormulaCheck) Run(ctx *CheckContext) *CheckResult {
 		Details: details,
 	}
 
+	var hints []string
 	if needsFix {
-		result.FixHint = "Run 'gt doctor --fix' to update formulas"
+		hints = append(hints, "Run 'gt doctor --fix' to update formulas")
 	}
+	if stale > 0 {
+		hints = append(hints, "To refresh a stale copy, move it out of .beads/formulas, run 'gt doctor --fix', then re-apply your changes")
+	}
+	result.FixHint = strings.Join(hints, ". ")
 
 	return result
 }
