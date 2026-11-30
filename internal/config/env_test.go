@@ -19,6 +19,7 @@ func TestAgentEnv_Mayor(t *testing.T) {
 	assertEnv(t, env, "BD_ACTOR", "mayor")
 	assertEnv(t, env, "GIT_AUTHOR_NAME", "mayor")
 	assertEnv(t, env, "GT_ROOT", "/town")
+	assertEnv(t, env, "GT_TOWN_ROOT", "/town")
 	assertEnv(t, env, "GIT_CEILING_DIRECTORIES", "/town") // prevents git walking to umbrella
 	assertEnv(t, env, "NODE_OPTIONS", "")                 // cleared to prevent debugger inheritance
 	assertEnv(t, env, "CLAUDECODE", "")                   // cleared to prevent nested session detection
@@ -38,6 +39,7 @@ func TestAgentEnv_Witness(t *testing.T) {
 	assertEnv(t, env, "BD_ACTOR", "myrig/witness")
 	assertEnv(t, env, "GIT_AUTHOR_NAME", "myrig/witness")
 	assertEnv(t, env, "GT_ROOT", "/town")
+	assertEnv(t, env, "GT_TOWN_ROOT", "/town")
 }
 
 func TestAgentEnv_Polecat(t *testing.T) {
@@ -118,6 +120,7 @@ func TestAgentEnv_Deacon(t *testing.T) {
 	assertEnv(t, env, "BD_ACTOR", "deacon")
 	assertEnv(t, env, "GIT_AUTHOR_NAME", "deacon")
 	assertEnv(t, env, "GT_ROOT", "/town")
+	assertEnv(t, env, "GT_TOWN_ROOT", "/town")
 	assertNotSet(t, env, "GT_RIG")
 }
 
@@ -132,6 +135,7 @@ func TestAgentEnv_Boot(t *testing.T) {
 	assertEnv(t, env, "BD_ACTOR", "deacon-boot")
 	assertEnv(t, env, "GIT_AUTHOR_NAME", "boot")
 	assertEnv(t, env, "GT_ROOT", "/town")
+	assertEnv(t, env, "GT_TOWN_ROOT", "/town")
 	assertNotSet(t, env, "GT_RIG")
 }
 
@@ -148,6 +152,7 @@ func TestAgentEnv_Dog(t *testing.T) {
 	assertEnv(t, env, "BD_ACTOR", "deacon/dogs/alpha")
 	assertEnv(t, env, "GIT_AUTHOR_NAME", "alpha")
 	assertEnv(t, env, "GT_ROOT", "/town")
+	assertEnv(t, env, "GT_TOWN_ROOT", "/town")
 	assertNotSet(t, env, "GT_RIG")
 }
 
@@ -214,6 +219,7 @@ func TestAgentEnvSimple(t *testing.T) {
 	// Simple doesn't set TownRoot, so key should be absent
 	// (not empty string which would override tmux session environment)
 	assertNotSet(t, env, "GT_ROOT")
+	assertNotSet(t, env, "GT_TOWN_ROOT")
 }
 
 func TestAgentEnv_EmptyTownRootOmitted(t *testing.T) {
@@ -230,6 +236,7 @@ func TestAgentEnv_EmptyTownRootOmitted(t *testing.T) {
 
 	// Key should be absent, not empty string
 	assertNotSet(t, env, "GT_ROOT")
+	assertNotSet(t, env, "GT_TOWN_ROOT")
 	assertNotSet(t, env, "GIT_CEILING_DIRECTORIES") // also not set when TownRoot empty
 
 	// Other keys should still be set
