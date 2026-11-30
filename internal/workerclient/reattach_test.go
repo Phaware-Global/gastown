@@ -409,14 +409,30 @@ func TestExec_EndSweepsTheProcessGroupWhereTheLeaderIsHeld(t *testing.T) {
 // gives up before the agent can die and leaves an unreaped process behind a
 // failure it then repeats forever.
 func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
+	// Not t.TempDir: a faulted stream can return while its detach is still
+	// being persisted, and that late write must not fail the test's cleanup.
+	stateDir, err := os.MkdirTemp("", "gt-stalled-launcher-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
 	svc, err := New(Config{
 		WorkerID:   "test-worker",
 		Token:      "t0k",
-		StateDir:   filepath.Join(t.TempDir(), "state"),
+		StateDir:   filepath.Join(stateDir, "state"),
 		ProxyURL:   "http://127.0.0.1:1", // never dialed
 		ExecBuffer: 4096,
 	})
 	require.NoError(t, err)
+
+	// The pump waits on the ring once it is full. After the stream has read a
+	// chunk (readPos > 0) it is parked writing that chunk to the launcher, so
+	// from then on the wait is permanent.
+	backedUp := make(chan struct{})
+	var backedUpOnce sync.Once
+	svc.execHoldHook = func(readPos uint64) {
+		if readPos > 0 {
+			backedUpOnce.Do(func() { close(backedUp) })
+		}
+	}
 
 	// A launcher that never reads: net.Pipe has no buffer, so the stream's
 	// first frame write parks until its deadline.
@@ -431,8 +447,8 @@ func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
 			&sockproto.Message{Session: "s", Argv: []string{"sh", "-c", "while :; do echo 0123456789012345678901234567890123456789; done"},
 				TTY: true, Cols: 80, Rows: 24}, t.TempDir(), "", "")
 	}()
-	// The stream writes under the state directory until it returns, so it must
-	// be gone before the test's temporary directories are removed.
+	// The stream uses the temporary directories until it returns, so wait for
+	// it before they are removed.
 	t.Cleanup(func() {
 		_ = launcher.Close()
 		_ = wk.Close()
@@ -442,20 +458,19 @@ func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
 			t.Error("the exec stream never returned")
 		}
 	})
-	var x *agentExec
-	require.Eventually(t, func() bool {
-		svc.mu.Lock()
-		x = sess.exec
-		svc.mu.Unlock()
-		return x != nil && isClosed(x.startDone)
-	}, 10*time.Second, 10*time.Millisecond)
+	select {
+	case <-backedUp:
+	case <-streamDone:
+		t.Fatal("the exec stream returned before the output backed up")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the agent's output never backed up behind the launcher")
+	}
+	svc.mu.Lock()
+	x := sess.exec
+	svc.mu.Unlock()
+	require.NotNil(t, x)
+	<-x.startDone
 	pid := x.cmd.Process.Pid
-	// The ring is full and the pump is waiting on the stalled reader.
-	require.Eventually(t, func() bool {
-		a := x.ring.produced()
-		time.Sleep(200 * time.Millisecond)
-		return a > 0 && a == x.ring.produced()
-	}, 10*time.Second, 10*time.Millisecond, "the agent's output never backed up behind the launcher")
 
 	done := make(chan error, 1)
 	go func() { done <- x.end() }()
