@@ -405,9 +405,29 @@ func (b *SocketBackend) Teardown(ctx context.Context, ep execution.Endpoint) err
 	return teardownOn(ctx, c, ep.ID)
 }
 
-// Release ends an abandoned session (see execution.Backend).
+// Release ends an abandoned session only if the worker finds nothing in its
+// worktree would be lost (see execution.Backend). No shutdown precedes it: a
+// kept session stays as it was, so a restarted polecat can still attach.
 func (b *SocketBackend) Release(ctx context.Context, ep execution.Endpoint) error {
-	return b.Teardown(ctx, ep)
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+
+	c, err := b.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.close() }()
+	resp, err := c.request(ctx, &sockproto.Message{Type: sockproto.TypeReleaseIdle, Session: ep.ID})
+	if err != nil {
+		return fmt.Errorf("socket: release %s: %w", ep.ID, err)
+	}
+	if resp.Type == sockproto.TypeError {
+		if resp.Code == sockproto.CodeUnsavedWork {
+			return fmt.Errorf("socket: release %s: %w: %s", ep.ID, execution.ErrUnsavedWork, resp.Msg)
+		}
+		return fmt.Errorf("socket: release %s: %s: %s", ep.ID, resp.Code, resp.Msg)
+	}
+	return nil
 }
 
 // errNoReply marks a request the worker never answered: the connection

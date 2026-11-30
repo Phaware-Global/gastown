@@ -58,7 +58,16 @@ const (
 	TypeShutdownComplete = "shutdown_complete"
 	TypeTeardown         = "teardown"
 	TypeTeardownComplete = "teardown_complete"
+	// TypeReleaseIdle is a teardown that happens only if it destroys no work.
+	// It answers teardown_complete, or an error: CodeUnsavedWork when the
+	// worktree holds work, anything else when the worker cannot say. A worker
+	// that predates it answers "unknown", so it too keeps the session; a flag
+	// on teardown would have been ignored and the worktree removed.
+	TypeReleaseIdle = "release_idle"
 )
+
+// CodeUnsavedWork is the error code of a refused release_idle.
+const CodeUnsavedWork = "unsaved_work"
 
 // Capabilities reports what a worker can run (§4.1 hello_ack).
 type Capabilities struct {

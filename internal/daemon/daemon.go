@@ -115,6 +115,7 @@ type Daemon struct {
 	// concurrently.
 	panelessMu    sync.Mutex
 	panelessSince map[string]time.Time
+	panelessKept  map[string]string // why a kept session was last reported; under panelessMu
 
 	// promptIdle records when a polecat session was FIRST observed at its idle
 	// prompt, and the heartbeat it had then. In-memory only, guarded like
@@ -3536,8 +3537,8 @@ func (d *Daemon) reapRigPanelessRemoteSessions(rigName string, timeout time.Dura
 	d.reapPanelessRemoteSessions(rigName, backend, d.tmux.HasSession, time.Now(), timeout)
 }
 
-// reapPanelessRemoteSessions tears down the rig's worker sessions whose host
-// tmux session has been gone for timeout. For a remote backend the pane is
+// reapPanelessRemoteSessions releases the rig's worker sessions whose host
+// tmux session has been gone for timeout, keeping those that hold unsaved work. For a remote backend the pane is
 // the agent's only I/O path, so such a session has no running agent, yet it
 // keeps its worker slot and worktree: reapIdlePolecat only looks at polecats
 // whose tmux session is alive, and stopping or nuking a polecat ends the pane
@@ -3574,13 +3575,17 @@ func (d *Daemon) reapPanelessRemoteSessions(rigName string, backend execution.Ba
 		if !due {
 			continue
 		}
-		d.logger.Printf("Releasing remote worker session %s of %s: no host session for %v (threshold %v)",
-			sessionName, rigName, gone.Truncate(time.Second), timeout)
 		if err := backend.Release(ctx, ep); err != nil {
 			// The entry stays, so the next pass retries.
-			d.logger.Printf("Warning: tearing down paneless remote session %s of %s: %v", sessionName, rigName, err)
+			if errors.Is(err, execution.ErrUnsavedWork) {
+				d.reportKeptSession(key, rigName, sessionName, err)
+			} else {
+				d.logger.Printf("Warning: releasing paneless remote session %s of %s: %v", sessionName, rigName, err)
+			}
 			continue
 		}
+		d.logger.Printf("Released remote worker session %s of %s: no host session for %v (threshold %v)",
+			sessionName, rigName, gone.Truncate(time.Second), timeout)
 		d.forgetPaneless(func(k string) bool { return k == key })
 	}
 	d.forgetPaneless(func(k string) bool { return strings.HasPrefix(k, prefix) && !seen[k] })
@@ -3594,6 +3599,7 @@ func (d *Daemon) notePaneless(key string, alive bool, now time.Time, timeout tim
 	defer d.panelessMu.Unlock()
 	if alive {
 		delete(d.panelessSince, key)
+		delete(d.panelessKept, key)
 		return 0, false
 	}
 	since, ok := d.panelessSince[key]
@@ -3615,7 +3621,35 @@ func (d *Daemon) forgetPaneless(match func(key string) bool) {
 	for key := range d.panelessSince {
 		if match(key) {
 			delete(d.panelessSince, key)
+			delete(d.panelessKept, key)
 		}
+	}
+}
+
+// reportKeptSession tells the log and the rig's witness that an abandoned
+// session was kept because releasing it would destroy work. It speaks again
+// only when what the session holds changes, since the reaper asks every pass.
+func (d *Daemon) reportKeptSession(key, rigName, sessionName string, cause error) {
+	d.panelessMu.Lock()
+	reported := d.panelessKept[key] == cause.Error()
+	if d.panelessKept == nil {
+		d.panelessKept = map[string]string{}
+	}
+	d.panelessKept[key] = cause.Error()
+	d.panelessMu.Unlock()
+	if reported {
+		return
+	}
+	d.logger.Printf("Keeping paneless remote session %s of %s: %v", sessionName, rigName, cause)
+
+	cmd := exec.Command(d.gtPath, "mail", "send", rigName+"/witness", //nolint:gosec // G204: args are constructed internally
+		"-s", "KEPT_REMOTE_WORKTREE: "+sessionName,
+		"-m", fmt.Sprintf("Remote session %s has no host pane but was not released: %v.\n\nIt keeps its worker slot until the work is committed and pushed or removed. Starting the polecat again on the same branch reattaches to it; starting it on another branch discards it.", sessionName, cause))
+	setSysProcAttr(cmd)
+	cmd.Dir = d.config.TownRoot
+	cmd.Env = append(os.Environ(), "BD_ACTOR=daemon")
+	if err := cmd.Run(); err != nil {
+		d.logger.Printf("Warning: mailing %s/witness about kept session %s: %v", rigName, sessionName, err)
 	}
 }
 
