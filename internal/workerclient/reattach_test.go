@@ -181,7 +181,10 @@ func TestDetach_OutputNeverBlocksWithNoReader(t *testing.T) {
 
 	require.Eventually(t, func() bool { _, err := os.Stat(marker); return err == nil },
 		20*time.Second, 20*time.Millisecond, "the agent blocked on output nobody was reading")
-	assert.GreaterOrEqual(t, x.ring.produced(), uint64(3000000), "every byte is counted")
+	// The marker says the agent has written it all; the pump may still be
+	// draining the last of it from the pipe.
+	require.Eventually(t, func() bool { return x.ring.produced() >= 3000000 },
+		10*time.Second, 10*time.Millisecond, "every byte is counted")
 	x.ring.mu.Lock()
 	held := x.ring.size
 	x.ring.mu.Unlock()
