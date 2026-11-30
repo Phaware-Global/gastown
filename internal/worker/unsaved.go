@@ -22,7 +22,31 @@ import (
 // The agent controls the repo's config and attributes and this runs on the
 // worker host, so git never reads that config: see isolatedGitDir. Submodules
 // carry their own, so they are not entered.
+//
+// The result and the error reach another agent's mail, so neither carries text
+// the agent chose.
+//
+// It returns when ctx ends even if a filesystem call on the agent's files is
+// still blocked; that call is abandoned.
 func UnsavedWork(ctx context.Context, worktree string) (string, error) {
+	type result struct {
+		unsaved string
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		unsaved, err := unsavedWork(ctx, worktree)
+		done <- result{unsaved, err}
+	}()
+	select {
+	case r := <-done:
+		return r.unsaved, r.err
+	case <-ctx.Done():
+		return "", fmt.Errorf("checking %s: %w", worktree, ctx.Err())
+	}
+}
+
+func unsavedWork(ctx context.Context, worktree string) (string, error) {
 	if worktree == "" {
 		return "", nil
 	}
@@ -81,18 +105,37 @@ func UnsavedWork(ctx context.Context, worktree string) (string, error) {
 		if !ok || !strings.HasPrefix(meta, "160000 ") {
 			continue
 		}
-		files, err := os.ReadDir(filepath.Join(worktree, path))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("reading submodule %s in %s: %w", path, worktree, err)
-		}
-		if len(files) > 0 {
+		if !absentOrEmptyDir(worktree, path) {
 			submodules++
 		}
 	}
 	if submodules > 0 {
-		found = append(found, fmt.Sprintf("%d submodule checkout(s), which are not inspected", submodules))
+		found = append(found, fmt.Sprintf("%d submodule path(s) holding content that is not inspected", submodules))
 	}
 	return strings.Join(found, ", "), nil
+}
+
+// absentOrEmptyDir reports whether rel, a path the agent chose, is missing from
+// root or is an empty directory in it. Only real directories are opened: opening
+// a FIFO blocks, and a symlink or ".." leads outside root.
+func absentOrEmptyDir(root, rel string) bool {
+	rel = filepath.FromSlash(rel)
+	if !filepath.IsLocal(rel) {
+		return false
+	}
+	dir := root
+	for _, part := range strings.Split(filepath.Clean(rel), string(filepath.Separator)) {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	files, err := os.ReadDir(dir)
+	return err == nil && len(files) == 0
 }
 
 // isolatedGitDir makes a scratch git directory holding the worktree repo's
