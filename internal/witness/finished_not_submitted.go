@@ -55,7 +55,7 @@ func branchOwnedByPolecat(branch, polecatName, hookBead string) bool {
 // whose bead is still open after a long quiet period. It is the safe stand-in
 // for the removed Stop-hook auto-gt-done: the witness never runs gt done, closes
 // the bead or touches the worktree; the polecat reads the nudge and decides.
-func detectFinishedNotSubmitted(bd *BdCli, workDir, townRoot, rigName, polecatName, sessionName string, t *tmux.Tmux, hb *polecat.SessionHeartbeat, snap *agentBeadSnapshot, threshold time.Duration) (ZombieResult, bool) {
+func detectFinishedNotSubmitted(bd *BdCli, workDir, townRoot, rigName, polecatName, sessionName string, t *tmux.Tmux, hb *polecat.SessionHeartbeat, snap *agentBeadSnapshot, threshold time.Duration, noKeystrokes bool) (ZombieResult, bool) {
 	if snap == nil || snap.HookBead == "" || hb == nil {
 		return ZombieResult{}, false
 	}
@@ -138,6 +138,10 @@ func detectFinishedNotSubmitted(bd *BdCli, workDir, townRoot, rigName, polecatNa
 		CleanupStatus:  snap.cleanupStatus(),
 		WasActive:      false,
 		Action:         fmt.Sprintf("nudged-finished-not-submitted (quiet=%v, hook_status=%s)", age.Round(time.Second), hookSt),
+	}
+	if noKeystrokes {
+		zombie.Action = fmt.Sprintf("nudge-withheld-finished-not-submitted (quiet=%v, hook_status=%s)", age.Round(time.Second), hookSt)
+		return zombie, true
 	}
 	msg := fmt.Sprintf("RECOVERY_NEEDED: your branch %s is pushed and clean with %d commit(s) ahead, bead %s is still open, and there has been no activity for %v. If the work is finished, run gt done now. If you are waiting on something, ignore this.", branch, ahead, snap.HookBead, age.Round(time.Minute))
 	if err := t.NudgeSession(sessionName, msg); err != nil {

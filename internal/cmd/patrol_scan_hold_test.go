@@ -64,3 +64,13 @@ func TestPatrolScanHonorsZombieRestartHold(t *testing.T) {
 		}
 	}
 }
+
+func TestQuietSenderSuppressesNotification(t *testing.T) {
+	recorder := &zombieNotificationRecorder{}
+	if err := (quietSender{recorder}).Send(&mail.Message{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorder.messages) != 1 || !recorder.messages[0].SuppressNotify {
+		t.Errorf("messages = %+v, want one with notification suppressed", recorder.messages)
+	}
+}

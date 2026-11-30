@@ -2542,32 +2542,36 @@ func (t *Tmux) AcceptBypassPermissionsWarning(session string) error {
 // dialog that is visible but whose options cannot be identified yields an
 // error and no keypress, so the caller can escalate instead of guessing.
 //
+// It reports whether it sent keys.
+//
 // This is intended for remediation of stalled sessions detected via structured
 // signals (session age + activity). For startup-time dialog handling, use
 // AcceptStartupDialogs, which also polls for dialogs that have not rendered yet.
-func (t *Tmux) DismissStartupDialogsBlind(session string) error {
+func (t *Tmux) DismissStartupDialogsBlind(session string) (sent bool, err error) {
 	content, err := t.CapturePane(session, 30)
 	if err != nil {
-		return fmt.Errorf("capturing pane for startup dialogs: %w", err)
+		return sent, fmt.Errorf("capturing pane for startup dialogs: %w", err)
 	}
 
 	if !promptAppearsAfterStartupBlocker(content) && containsWorkspaceTrustDialog(content) {
 		if err := t.selectAffirmativeOption(session, content, workspaceTrustMarkers); err != nil {
-			return fmt.Errorf("workspace trust dialog: %w", err)
+			return sent, fmt.Errorf("workspace trust dialog: %w", err)
 		}
+		sent = true
 		time.Sleep(500 * time.Millisecond)
 		if content, err = t.CapturePane(session, 30); err != nil {
-			return fmt.Errorf("capturing pane for startup dialogs: %w", err)
+			return sent, fmt.Errorf("capturing pane for startup dialogs: %w", err)
 		}
 	}
 
 	if !promptAppearsAfterStartupBlocker(content) && strings.Contains(content, "Bypass Permissions mode") {
 		if err := t.selectAffirmativeOption(session, content, bypassPermissionsMarkers); err != nil {
-			return fmt.Errorf("bypass permissions warning: %w", err)
+			return sent, fmt.Errorf("bypass permissions warning: %w", err)
 		}
+		sent = true
 	}
 
-	return nil
+	return sent, nil
 }
 
 // GetPaneCommand returns the current command running in a pane.

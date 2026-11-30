@@ -2,9 +2,12 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -56,6 +59,11 @@ left out of notifications. The same label refuses gt session start and restart,
 the restore step of gt up, daemon lifecycle restarts and stuck-agent-dog
 requests.
 
+While <town>/deacon/HOLD_ZOMBIE_RESTART exists, the scan runs as with
+--no-restart and also sends no keystrokes: no stall dismissal and no nudges.
+Zombie mail (--notify) is delivered without waking the recipient. The output
+says the hold is active.
+
 Use --notify to send mail when zombies with active work are detected.
 Long-running scan phases emit progress diagnostics to stderr so JSON stdout
 remains machine-readable while operators can see where a slow patrol is stuck.
@@ -96,6 +104,7 @@ type PatrolScanOutput struct {
 	Stalls      *PatrolScanStallOutput    `json:"stalls,omitempty"`
 	Completions *PatrolScanCompleteOutput `json:"completions,omitempty"`
 	Receipts    []witness.PatrolReceipt   `json:"receipts,omitempty"`
+	Hold        string                    `json:"hold,omitempty"`
 }
 
 // PatrolScanZombieOutput holds zombie detection results.
@@ -183,14 +192,23 @@ func runPatrolScan(cmd *cobra.Command, args []string) error {
 	// internally — it only uses the router for workspace context. Notifications
 	// are sent exclusively below via --notify, avoiding double-send.
 	diagnostics := cmd.ErrOrStderr()
+
+	holdPath, held := zombieRestartHold(townRoot)
+	noRestart := patrolScanNoRestart || held
+	hold := ""
+	if held {
+		hold = fmt.Sprintf("HOLD ACTIVE: %s exists. Report only: no restarts, no keystrokes.", holdPath)
+		fmt.Fprintln(diagnostics, "gt patrol scan: "+hold)
+	}
+
 	zombieResult := runPatrolScanPhase(diagnostics, "zombie detection", func() *witness.DetectZombiePolecatsResult {
-		return detectZombies(bd, workDir, rigName, router, witness.DetectZombieOptions{NoRestart: patrolScanNoRestart})
+		return detectZombies(bd, workDir, rigName, router, witness.DetectZombieOptions{NoRestart: noRestart, NoKeystrokes: held})
 	})
 	stallResult := runPatrolScanPhase(diagnostics, "stall detection", func() *witness.DetectStalledPolecatsResult {
-		return detectStalls(workDir, rigName, witness.DetectStalledOptions{})
+		return detectStalls(workDir, rigName, witness.DetectStalledOptions{NoKeystrokes: held})
 	})
 	completionResult := runPatrolScanPhase(diagnostics, "completion discovery", func() *witness.DiscoverCompletionsResult {
-		return discoverCompletions(bd, workDir, rigName, router, witness.DiscoverCompletionsOptions{})
+		return discoverCompletions(bd, workDir, rigName, router, witness.DiscoverCompletionsOptions{NoKeystrokes: held})
 	})
 
 	// Build patrol receipts for zombies
@@ -198,18 +216,44 @@ func runPatrolScan(cmd *cobra.Command, args []string) error {
 
 	// Normal recovery always reports active-work zombies. During a hold the
 	// same zombie may persist across scans, so repeated mail requires opt-in.
-	if zombieResult != nil && (!patrolScanNoRestart || patrolScanNotify) {
+	if zombieResult != nil && (!noRestart || patrolScanNotify) {
 		activeZombies := countActiveWorkZombies(zombieResult)
 		if activeZombies > 0 {
-			sendZombieNotification(router, rigName, zombieResult, activeZombies, patrolScanNoRestart)
+			var sender mailSender = router
+			if held {
+				sender = quietSender{router}
+			}
+			sendZombieNotification(sender, rigName, zombieResult, activeZombies, noRestart)
 		}
 	}
 
 	if patrolScanJSON {
-		return outputPatrolScanJSON(rigName, timestamp, zombieResult, stallResult, completionResult, receipts)
+		return outputPatrolScanJSON(rigName, timestamp, hold, zombieResult, stallResult, completionResult, receipts)
 	}
 
+	if hold != "" {
+		fmt.Printf("%s %s\n\n", style.Bold.Render("⏸"), hold)
+	}
 	return outputPatrolScanHuman(rigName, zombieResult, stallResult, completionResult, receipts)
+}
+
+// zombieRestartHold reports whether the town's zombie-restart hold is on. The
+// file's presence is the signal; one that cannot be checked counts as present.
+func zombieRestartHold(townRoot string) (path string, held bool) {
+	path = filepath.Join(townRoot, "deacon", "HOLD_ZOMBIE_RESTART")
+	_, err := os.Lstat(path)
+	return path, !errors.Is(err, fs.ErrNotExist)
+}
+
+type mailSender interface{ Send(*mail.Message) error }
+
+// quietSender delivers mail without notifying the recipient, since a
+// notification is typed into its session.
+type quietSender struct{ next mailSender }
+
+func (q quietSender) Send(m *mail.Message) error {
+	m.SuppressNotify = true
+	return q.next.Send(m)
 }
 
 func runPatrolScanPhase[T any](diagnostics io.Writer, name string, fn func() T) T {
@@ -317,11 +361,12 @@ func sendZombieNotification(router interface{ Send(*mail.Message) error }, rigNa
 	_ = router.Send(mayorMsg)
 }
 
-func outputPatrolScanJSON(rigName, timestamp string, zombieResult *witness.DetectZombiePolecatsResult, stallResult *witness.DetectStalledPolecatsResult, completionResult *witness.DiscoverCompletionsResult, receipts []witness.PatrolReceipt) error {
+func outputPatrolScanJSON(rigName, timestamp, hold string, zombieResult *witness.DetectZombiePolecatsResult, stallResult *witness.DetectStalledPolecatsResult, completionResult *witness.DiscoverCompletionsResult, receipts []witness.PatrolReceipt) error {
 	output := PatrolScanOutput{
 		Rig:       rigName,
 		Timestamp: timestamp,
 		Receipts:  receipts,
+		Hold:      hold,
 	}
 
 	// Zombies

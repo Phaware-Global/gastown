@@ -786,6 +786,12 @@ func shouldNotifyMayorSlotOpen(workDir, rigName, polecatName string) (bool, stri
 // Prefers nudge per communication hygiene, falls back to mail if nudge
 // can't reach the Mayor (e.g., ACP session, no tmux). (GH#2727)
 func notifyMayorSlotOpen(workDir, rigName, polecatName, exitType string) {
+	announceSlotOpen(workDir, rigName, polecatName, exitType, false)
+}
+
+// announceSlotOpen is notifyMayorSlotOpen; with noKeystrokes it emits the
+// channel event only, with no nudge and no mail that would nudge.
+func announceSlotOpen(workDir, rigName, polecatName, exitType string, noKeystrokes bool) {
 	townRoot, _ := workspace.Find(workDir)
 	if townRoot == "" {
 		return
@@ -826,6 +832,9 @@ func notifyMayorSlotOpen(workDir, rigName, polecatName, exitType string) {
 		"polecat=" + polecatName,
 		"exit=" + exitType,
 	})
+	if noKeystrokes {
+		return
+	}
 
 	// Try nudge first — lightweight, no Dolt commit.
 	mayorSession := session.MayorSessionName()
@@ -2038,13 +2047,13 @@ func detectZombieLiveSession(bd *BdCli, workDir, townRoot, rigName, polecatName,
 	// but fail before exiting the polecat session. If successful MR evidence exists
 	// and the hook is either gone or still open, nudge the live session to finish
 	// instead of letting it sit idle forever.
-	if zombie, found := detectSubmittedStillRunning(bd, workDir, polecatName, sessionName, t, hb, snap, witCfg.HeartbeatStartupGraceD()); found {
+	if zombie, found := detectSubmittedStillRunning(bd, workDir, polecatName, sessionName, t, hb, snap, witCfg.HeartbeatStartupGraceD(), opts.NoKeystrokes); found {
 		return zombie, true
 	}
 
 	// Finished and pushed but never ran gt done (the case the Stop hook used to
 	// cover by running gt done on every turn): nudge, never act.
-	if zombie, found := detectFinishedNotSubmitted(bd, workDir, townRoot, rigName, polecatName, sessionName, t, hb, snap, witCfg.IdleUnsubmittedThresholdD()); found {
+	if zombie, found := detectFinishedNotSubmitted(bd, workDir, townRoot, rigName, polecatName, sessionName, t, hb, snap, witCfg.IdleUnsubmittedThresholdD(), opts.NoKeystrokes); found {
 		return zombie, true
 	}
 
@@ -2071,7 +2080,7 @@ func detectZombieLiveSession(bd *BdCli, workDir, townRoot, rigName, polecatName,
 	return ZombieResult{}, false
 }
 
-func detectSubmittedStillRunning(bd *BdCli, workDir, polecatName, sessionName string, t *tmux.Tmux, hb *polecat.SessionHeartbeat, snap *agentBeadSnapshot, staleThreshold time.Duration) (ZombieResult, bool) {
+func detectSubmittedStillRunning(bd *BdCli, workDir, polecatName, sessionName string, t *tmux.Tmux, hb *polecat.SessionHeartbeat, snap *agentBeadSnapshot, staleThreshold time.Duration, noKeystrokes bool) (ZombieResult, bool) {
 	snapState, snapHook := "", ""
 	if snap != nil {
 		snapState, snapHook = snap.AgentState, snap.HookBead
@@ -2097,6 +2106,10 @@ func detectSubmittedStillRunning(bd *BdCli, workDir, polecatName, sessionName st
 		CleanupStatus:  snap.cleanupStatus(),
 		WasActive:      false,
 		Action:         fmt.Sprintf("nudged-exit-submitted-session (idle=%v, hook_status=%s)", age.Round(time.Second), hookStatus),
+	}
+	if noKeystrokes {
+		zombie.Action = fmt.Sprintf("nudge-withheld-submitted-session (idle=%v, hook_status=%s)", age.Round(time.Second), hookStatus)
+		return zombie, true
 	}
 	msg := fmt.Sprintf("RECOVERY_NEEDED: gt done appears submitted (hook=%s, cleanup_status=clean), but this session is still running with no fresh heartbeat for %v. If work is already submitted, exit now; otherwise run gt done again.", hookStatusForNudge(snapHook), age.Round(time.Second))
 	if err := t.NudgeSession(sessionName, msg); err != nil {
@@ -2463,6 +2476,9 @@ type DetectStalledPolecatsResult struct {
 //   - It is older than StartupStallThreshold (90s)
 //   - Its last tmux activity is older than StartupActivityGrace (60s)
 //
+// A session with a running shell command, or a heartbeat written after the
+// startup window, got past startup and is not stalled.
+//
 // When a startup stall is detected, DismissStartupDialogsBlind is called to
 // dismiss known blocking dialogs (workspace trust, bypass permissions). It reads
 // the dialog's rendered options and selects "Yes" by text, because the option
@@ -2531,7 +2547,8 @@ func DetectStalledPolecatsWithOptions(workDir, rigName string, opts DetectStalle
 		// Heartbeat v2 check (gt-3vr5): if the agent has a fresh heartbeat,
 		// it's alive and making progress — skip stall detection entirely.
 		// This replaces tmux activity scraping for v2 agents.
-		if hb := polecat.ReadSessionHeartbeat(townRoot, sessionName); hb != nil && hb.IsV2() {
+		hb := polecat.ReadSessionHeartbeat(townRoot, sessionName)
+		if hb != nil && hb.IsV2() {
 			if time.Since(hb.Timestamp) < polecat.SessionHeartbeatStaleThreshold {
 				continue // Fresh v2 heartbeat — agent is alive, not stalled
 			}
@@ -2560,6 +2577,13 @@ func DetectStalledPolecatsWithOptions(workDir, rigName string, opts DetectStalle
 		if activityAge < activityGrace {
 			continue // Recent activity — agent is making progress
 		}
+		// The spawner writes one heartbeat; a later one is the agent's own.
+		if hb != nil && hb.Timestamp.Sub(time.Unix(createdUnix, 0)) > stallThreshold {
+			continue
+		}
+		if t.HasRunningShellCommand(sessionName) {
+			continue // A quiet pane over a running command is work
+		}
 
 		// Session is old enough and has no recent activity: startup stall.
 		// Dismiss any visible startup dialog by selecting its "Yes" option.
@@ -2567,11 +2591,15 @@ func DetectStalledPolecatsWithOptions(workDir, rigName string, opts DetectStalle
 			PolecatName: polecatName,
 			StallType:   "startup-stall",
 		}
-		if err := t.DismissStartupDialogsBlind(sessionName); err != nil {
+		if opts.NoKeystrokes {
+			stalled.Action = "detected-keys-withheld"
+		} else if sent, err := t.DismissStartupDialogsBlind(sessionName); err != nil {
 			stalled.Action = "escalated"
-			stalled.Error = fmt.Errorf("blind dismiss failed: %w", err)
-		} else {
+			stalled.Error = fmt.Errorf("dialog dismiss failed: %w", err)
+		} else if sent {
 			stalled.Action = "auto-dismissed"
+		} else {
+			stalled.Action = "no-dialog (no keys sent)"
 		}
 		result.Stalled = append(result.Stalled, stalled)
 	}
@@ -2592,6 +2620,7 @@ type CompletionDiscovery struct {
 	MRFailed       bool
 	PushFailed     bool // True when branch push to origin failed (gas-556)
 	CompletionTime string
+	noKeystrokes   bool   // route without nudging any session
 	Action         string // What was done: "merge-ready-sent", "acknowledged-idle", "phase-complete"
 	WispCreated    string // ID of cleanup wisp if created
 	Error          error
@@ -2692,6 +2721,8 @@ func DiscoverCompletionsWithOptions(bd *BdCli, workDir, rigName string, router *
 			PushFailed:  fields.PushFailed,
 		}
 
+		discovery.noKeystrokes = opts.NoKeystrokes
+
 		// Route based on exit type and MR presence
 		processDiscoveredCompletion(bd, workDir, rigName, payload, &discovery)
 
@@ -2727,6 +2758,11 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 		if a.AtRisk {
 			discovery.Action = fmt.Sprintf("push-failed-recovery-needed (branch=%s issue=%s) — %s",
 				a.Branch, payload.IssueID, a.Reason)
+			if discovery.noKeystrokes {
+				// Keeps the completion metadata, so a later scan nudges.
+				discovery.Error = errors.New("mayor nudge withheld; completion metadata kept")
+				return
+			}
 			notifyMayorPushFailed(workDir, payload.PolecatName, a.Branch, payload.IssueID, a.Reason)
 			return
 		}
@@ -2767,17 +2803,20 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 		}
 
 		// Nudge refinery to check merge queue (no permanent mail needed).
-		townRoot, _ := workspace.Find(workDir)
-		if nudgeErr := nudgeRefinery(townRoot, rigName); nudgeErr != nil {
-			if discovery.Error == nil {
-				discovery.Error = fmt.Errorf("nudging refinery: %w (non-fatal)", nudgeErr)
+		if discovery.noKeystrokes {
+			discovery.Action = fmt.Sprintf("merge-ready, refinery nudge withheld (MR=%s, wisp=%s)", payload.MRID, wispID)
+		} else {
+			townRoot, _ := workspace.Find(workDir)
+			if nudgeErr := nudgeRefinery(townRoot, rigName); nudgeErr != nil {
+				if discovery.Error == nil {
+					discovery.Error = fmt.Errorf("nudging refinery: %w (non-fatal)", nudgeErr)
+				}
 			}
+			discovery.Action = fmt.Sprintf("merge-ready-nudged (MR=%s, wisp=%s)", payload.MRID, wispID)
 		}
 
-		discovery.Action = fmt.Sprintf("merge-ready-nudged (MR=%s, wisp=%s)", payload.MRID, wispID)
-
 		// Notify Mayor that a slot is open even with pending MR — polecat is idle. (GH#2727)
-		notifyMayorSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit)
+		announceSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit, discovery.noKeystrokes)
 		return
 	}
 
@@ -2785,7 +2824,7 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 	discovery.Action = fmt.Sprintf("acknowledged-idle (exit=%s)", payload.Exit)
 
 	// Notify Mayor that a slot is open (bead-based discovery path). (GH#2727)
-	notifyMayorSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit)
+	announceSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit, discovery.noKeystrokes)
 }
 
 // agentBeadSnapshot holds all fields from a single bd show --json call for an agent bead.
