@@ -169,7 +169,7 @@ func TestForcedPortRefusesDoltSubcommands(t *testing.T) {
 	for _, command := range commands {
 		t.Run(command.Name(), func(t *testing.T) {
 			town, toolLog := fakeDoltTown(t)
-			t.Setenv(doltport.ForceEnv, strconv.Itoa(deadPort(t)))
+			forcePort(t, strconv.Itoa(deadPort(t)))
 			before := treeDigest(t, town)
 
 			args := strings.Fields(strings.TrimPrefix(command.CommandPath(), "gt "))
@@ -214,7 +214,7 @@ func TestForcedPortStatusReportsForcedPort(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			town, _ := fakeDoltTown(t)
 			port := tc.port(t)
-			t.Setenv(doltport.ForceEnv, strconv.Itoa(port))
+			forcePort(t, strconv.Itoa(port))
 
 			if err := checkForcedDoltPort(doltStatusCmd); err != nil {
 				t.Fatalf("status refused: %v", err)
@@ -240,7 +240,7 @@ func TestForcedPortStatusReportsForcedPort(t *testing.T) {
 func TestForcedPortHealthReportsForcedPort(t *testing.T) {
 	town, _ := fakeDoltTown(t)
 	port := listeningPort(t)
-	t.Setenv(doltport.ForceEnv, strconv.Itoa(port))
+	forcePort(t, strconv.Itoa(port))
 	// The state file a health check would otherwise take its port from.
 	if state, err := doltserver.LoadState(town); err != nil || state.Port != townStatePort {
 		t.Fatalf("fake state = %+v, %v", state, err)

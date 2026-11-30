@@ -56,7 +56,7 @@ func TestForcedDoltPortReachesInProcessStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	townDoltEnv(t)
-	t.Setenv(doltport.ForceEnv, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+	forcePort(t, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
 
 	if err := checkForcedDoltPort(statusCmd); err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestForcedDoltPortReachesInProcessStores(t *testing.T) {
 }
 
 func TestForcedDoltPortRefusesTownCommands(t *testing.T) {
-	t.Setenv(doltport.ForceEnv, "1")
+	forcePort(t, "1")
 	townDoltEnv(t)
 	oldFix, oldDryRun := doctorFix, upgradeDryRun
 	t.Cleanup(func() { doctorFix, upgradeDryRun = oldFix, oldDryRun })
@@ -111,9 +111,7 @@ func TestForcedDoltPortRefusesTownCommands(t *testing.T) {
 // gt reaper takes --host and --port, which agent templates pass explicitly.
 func TestForcedDoltPortOutranksReaperFlags(t *testing.T) {
 	townDoltEnv(t)
-	t.Setenv(doltport.ForceEnv, "4001")
-	oldHost, oldPort := reaperHost, reaperPort
-	t.Cleanup(func() { reaperHost, reaperPort = oldHost, oldPort })
+	forcePort(t, "4001")
 	reaperHost, reaperPort = "192.0.2.1", 3307
 
 	if err := checkForcedDoltPort(reaperScanCmd); err != nil {
@@ -126,7 +124,7 @@ func TestForcedDoltPortOutranksReaperFlags(t *testing.T) {
 
 func TestForcedDoltPortInDashboardAndDSN(t *testing.T) {
 	townDoltEnv(t)
-	t.Setenv(doltport.ForceEnv, "4001")
+	forcePort(t, "4001")
 	town := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(town, "daemon"), 0o700); err != nil {
 		t.Fatal(err)
