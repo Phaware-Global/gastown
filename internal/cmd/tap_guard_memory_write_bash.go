@@ -579,7 +579,7 @@ func scanShellTokens(toks []shellToken, scope shellScope) (string, bool) {
 			scope.noteTarget(p)
 			scope.scan.written[p] = true
 		}
-		if name, _ := scope.commandName(words); isShell(name) || interpreterName.MatchString(name) {
+		if name, _ := scope.commandName(words); isShell(name) || memoryWriteInterpreterName.MatchString(name) {
 			for _, f := range input {
 				if scope.scan.written[scope.resolve(f)] {
 					scope.scan.unclear = true
@@ -737,7 +737,7 @@ func (s *shellScope) run(words []string, stdin *string, piped bool) (string, boo
 		for i, a := range args {
 			expanded[i] = s.expand(a)
 		}
-		if interpreterName.MatchString(name) {
+		if memoryWriteInterpreterName.MatchString(name) {
 			if p, ok := s.interpreterWrite(words, stdin, piped); ok {
 				return p, true
 			}

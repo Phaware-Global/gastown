@@ -13,8 +13,8 @@ import (
 // handed to another language, targets known only at run time, and removals of
 // a directory that holds memory.
 
-// interpreterName matches programs that run code the guard cannot read.
-var interpreterName = regexp.MustCompile(`^(python[0-9.]*|pypy3?|node|nodejs|deno|bun|ruby|perl|php|osascript)$`)
+// memoryWriteInterpreterName matches programs that run code the guard cannot read.
+var memoryWriteInterpreterName = regexp.MustCompile(`^(python[0-9.]*|pypy3?|node|nodejs|deno|bun|ruby|perl|php|osascript)$`)
 
 // interpreterMemoryCode stands for the path when a command is blocked because
 // it gives an interpreter a memory path.
