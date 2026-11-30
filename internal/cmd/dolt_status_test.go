@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
@@ -42,6 +43,7 @@ func TestReadBeadsRuntimeConfigServerMetadata(t *testing.T) {
 }
 
 func TestReadBeadsRuntimeConfigDefaultServerAddr(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Isolate from the process-wide GT_DOLT_PORT that the shared Dolt-container
 	// integration harness sets (internal/testutil/doltserver.go) — this test
 	// asserts the DefaultPort fallback when metadata omits a port.
