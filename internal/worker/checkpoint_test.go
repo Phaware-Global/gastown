@@ -418,3 +418,36 @@ func TestCheckpoint_ReadsPackedAndDetachedHead(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "detached", gitOut(t, bare, "show", c.Ref+":main.go"))
 }
+
+// A worktree that cannot be checkpointed is its own session's problem: the
+// dead-man switch is about the control plane, which here still answers.
+func TestSupervisor_UnreadableWorktreeDoesNotTripDeadman(t *testing.T) {
+	saved := maxBorrowedBytes
+	maxBorrowedBytes = 16
+	t.Cleanup(func() { maxBorrowedBytes = saved })
+
+	run := func(t *testing.T, c *Checkpointer) StopReason {
+		ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+		defer cancel()
+		return NewSupervisor(SupervisorConfig{
+			Checkpointer: c,
+			Interval:     500 * time.Millisecond,
+			OpTimeout:    3 * time.Second,
+			DeadmanAfter: 6 * time.Second,
+		}).Run(ctx)
+	}
+
+	t.Run("control plane up", func(t *testing.T) {
+		_, _, c := newCheckpointRepo(t)
+		_, err := c.Checkpoint(context.Background())
+		require.ErrorIs(t, err, ErrCheckpointLocal)
+		require.ErrorContains(t, err, "byte limit")
+
+		assert.Equal(t, StopInterrupted, run(t, c))
+	})
+	t.Run("control plane down", func(t *testing.T) {
+		_, _, c := newCheckpointRepo(t)
+		c.RemoteURL = filepath.Join(t.TempDir(), "missing.git")
+		assert.Equal(t, StopDeadman, run(t, c))
+	})
+}

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -121,6 +122,12 @@ func (c *Checkpointer) buildTree(ctx context.Context, git *HostGit) (string, err
 	return git.Run(ctx, idxEnv, "write-tree")
 }
 
+// ErrCheckpointLocal marks a checkpoint that failed on this host, before the
+// remote was tried: it says nothing about whether the control plane is up.
+var ErrCheckpointLocal = errors.New("checkpoint failed before reaching the remote")
+
+func localFailure(err error) error { return fmt.Errorf("%w: %w", ErrCheckpointLocal, err) }
+
 // Checkpoint captures the current tracked worktree state into the checkpoint
 // ref and force-pushes it. Returns pushed=false with a nil error when there
 // was nothing new to capture or the worktree was not quiescent.
@@ -138,7 +145,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 
 	git, err := c.open(ctx)
 	if err != nil {
-		return false, err
+		return false, localFailure(err)
 	}
 	// Every attempt writes objects, including ones that push nothing.
 	defer func() {
@@ -148,7 +155,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 	}()
 	tree, err := c.buildTree(ctx, git)
 	if err != nil {
-		return false, err
+		return false, localFailure(err)
 	}
 
 	// Quiescence guard: the tree must be CONTENT-stable across the debounce
@@ -163,7 +170,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 		}
 		again, err := c.buildTree(ctx, git)
 		if err != nil {
-			return false, err
+			return false, localFailure(err)
 		}
 		if again != tree {
 			return false, nil // busy worktree; the next tick will retry
@@ -178,10 +185,10 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 	commit, err := git.Run(ctx, nil, "commit-tree", tree, "-m",
 		fmt.Sprintf("checkpoint %s", time.Now().UTC().Format(time.RFC3339)))
 	if err != nil {
-		return false, err
+		return false, localFailure(err)
 	}
 	if _, err := git.Run(ctx, nil, "update-ref", "--", c.Ref, commit); err != nil {
-		return false, err
+		return false, localFailure(err)
 	}
 
 	if _, err := git.Run(ctx, nil, "push", "--force", "--no-verify", "--",
@@ -197,10 +204,19 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 
 // Probe cheaply verifies the remote (the control plane, in production) is
 // reachable — used to feed the dead-man's switch on ticks with nothing to
-// push.
+// push. It does not touch the worktree, so no state of the worktree can make
+// a reachable control plane look lost.
 func (c *Checkpointer) Probe(ctx context.Context) error {
-	git, err := c.open(ctx)
+	if err := ValidateRemoteURL(c.RemoteURL); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "gt-probe-*")
 	if err != nil {
+		return fmt.Errorf("probe dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	git := &HostGit{gitDir: filepath.Join(dir, "probe.git")}
+	if err := git.init(ctx); err != nil {
 		return err
 	}
 	_, err = git.Run(ctx, nil, "ls-remote", "--heads", "--", c.RemoteURL)

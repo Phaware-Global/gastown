@@ -10,7 +10,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"syscall"
 )
 
 // The agent can write its repository, so the host never lets git follow a path
@@ -19,8 +18,8 @@ import (
 // found in place. info/, and so any alternates file, is never read.
 
 // maxBorrowedBytes bounds the copy, so a sparse file cannot fill the host's
-// disk.
-const maxBorrowedBytes = 8 << 30
+// disk. A store over it gets no checkpoints. A variable so tests can lower it.
+var maxBorrowedBytes int64 = 8 << 30
 
 var (
 	looseDirName    = regexp.MustCompile(`^[0-9a-f]{2}$`)
@@ -114,7 +113,7 @@ func copyObject(root *os.Root, src, target string, limit int64) (int64, error) {
 	}
 	defer in.Close()
 	if size > limit {
-		return 0, fmt.Errorf("worktree object store exceeds %d bytes", int64(maxBorrowedBytes))
+		return 0, fmt.Errorf("worktree object store is over the %d byte limit", maxBorrowedBytes)
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return 0, err
@@ -132,52 +131,70 @@ func copyObject(root *os.Root, src, target string, limit int64) (int64, error) {
 	return size, os.Rename(tmp.Name(), target)
 }
 
-// checkPlain refuses a link anywhere along the slash-separated path name.
-func checkPlain(root *os.Root, name string) error {
-	for i := 0; i <= len(name); i++ {
+// checkPlain refuses a link anywhere along the slash-separated path name, and
+// returns what is at its end. It opens nothing.
+func checkPlain(root *os.Root, name string) (fs.FileInfo, error) {
+	for i := 0; ; i++ {
 		if i < len(name) && name[i] != '/' {
 			continue
 		}
 		fi, err := root.Lstat(name[:i])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if fi.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("%s is a symlink", name[:i])
+			return nil, fmt.Errorf("%s is a symlink", name[:i])
+		}
+		if i == len(name) {
+			return fi, nil
 		}
 	}
-	return nil
+}
+
+// openChecked opens name only if it is of the wanted type (0 for a regular
+// file) before it is opened: opening a device or a pipe has effects of its
+// own. The opened file must be the one that was checked.
+func openChecked(root *os.Root, name string, want fs.FileMode) (*os.File, fs.FileInfo, error) {
+	before, err := checkPlain(root, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if before.Mode().Type() != want {
+		kind := "a regular file"
+		if want == fs.ModeDir {
+			kind = "a directory"
+		}
+		return nil, nil, fmt.Errorf("%s is not %s", name, kind)
+	}
+	f, err := openNode(root, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	after, err := f.Stat()
+	if err == nil && !os.SameFile(before, after) {
+		err = fmt.Errorf("%s changed while it was being opened", name)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, after, nil
 }
 
 // openPlain opens a regular file reached through no link.
 func openPlain(root *os.Root, name string) (*os.File, int64, error) {
-	if err := checkPlain(root, name); err != nil {
-		return nil, 0, err
-	}
-	// Non-blocking, so a pipe in the file's place cannot hang the open.
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, fi, err := openChecked(root, name, 0)
 	if err != nil {
-		return nil, 0, err
-	}
-	fi, err := f.Stat()
-	if err == nil && !fi.Mode().IsRegular() {
-		err = fmt.Errorf("%s is not a regular file", name)
-	}
-	if err != nil {
-		f.Close()
 		return nil, 0, err
 	}
 	return f, fi.Size(), nil
 }
 
 func readPlainDir(root *os.Root, name string) ([]fs.DirEntry, error) {
-	if err := checkPlain(root, name); err != nil {
-		return nil, err
-	}
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, _, err := openChecked(root, name, fs.ModeDir)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return f.ReadDir(-1)
 }
