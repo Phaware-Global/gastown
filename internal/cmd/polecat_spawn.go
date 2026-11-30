@@ -75,6 +75,8 @@ type slingPolecatManager interface {
 	ReuseIdlePolecat(name string, opts polecat.AddOptions) (*polecat.Polecat, error)
 	AllocateAndAdd(opts polecat.AddOptions) (string, *polecat.Polecat, error)
 	Get(name string) (*polecat.Polecat, error)
+	ReuseDecisionForPolecat(name string, state polecat.State) polecat.SlotReuseDecision
+	ReleaseUnstartedReuse(name string) error
 	Remove(name string, force bool) error
 }
 
@@ -209,7 +211,17 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 	var scanOverran bool
 	var findErr error
 	if opts.Polecat != "" {
-		idlePolecat = &polecat.Polecat{Name: opts.Polecat}
+		// The gate the idle scan applies. ReuseIdlePolecat kills the session of
+		// a polecat with no issue before it decides, so a busy one stops here.
+		named, getErr := polecatMgr.Get(opts.Polecat)
+		if getErr != nil {
+			return nil, fmt.Errorf("cannot put %s on a work branch for %s: %w", opts.Polecat, opts.HookBead, getErr)
+		}
+		if d := polecatMgr.ReuseDecisionForPolecat(opts.Polecat, named.State); named.State != polecat.StateIdle || !d.Reusable {
+			return nil, fmt.Errorf("cannot put %s on a work branch for %s: %w: state %s, %s",
+				opts.Polecat, opts.HookBead, polecat.ErrPolecatNeedsRecovery, named.State, d.Reason)
+		}
+		idlePolecat = named
 	} else {
 		idlePolecat, scanOverran, findErr = findIdlePolecatWithinBudget(polecatMgr, checkDirCap)
 	}
@@ -281,6 +293,18 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 		}
 
 		if reuseOK {
+			// The caller gets no info on failure, so a named polecat is
+			// returned to the idle pool here.
+			if opts.Polecat != "" {
+				defer func() {
+					if err == nil {
+						return
+					}
+					if relErr := polecatMgr.ReleaseUnstartedReuse(polecatName); relErr != nil {
+						style.PrintWarning("could not return %s to idle: %v", polecatName, relErr)
+					}
+				}()
+			}
 			polecatObj, err := polecatMgr.Get(polecatName)
 			if err != nil {
 				return nil, fmt.Errorf("getting idle polecat after reuse: %w", err)

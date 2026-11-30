@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -106,11 +107,14 @@ func TestResolveTargetProvisionsNamedRemotePolecat(t *testing.T) {
 // scanned or freshly allocated one.
 func TestSpawnPolecatForSlingNamedPolecat(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		reuseErr error
+		name         string
+		reuseErr     error
+		noWorktree   bool // the step after the reuse fails
+		wantReleased string
 	}{
-		{"reused", nil},
-		{"not free", polecat.ErrPolecatNeedsRecovery},
+		{name: "reused"},
+		{name: "not free", reuseErr: polecat.ErrPolecatNeedsRecovery},
+		{name: "fails after the reuse", noWorktree: true, wantReleased: "toast"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			town := namedTargetTown(t, `{"backend":"socket"}`)
@@ -120,6 +124,9 @@ func TestSpawnPolecatForSlingNamedPolecat(t *testing.T) {
 			cmd := exec.Command("git", "init", "-q", "--separate-git-dir", filepath.Join(t.TempDir(), "repo"), gitDir)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("git init: %v: %s", err, out)
+			}
+			if tc.noWorktree {
+				gitDir = filepath.Join(gitDir, "missing")
 			}
 			fake := &namedSpawnManager{
 				fakeSpawnManager: fakeSpawnManager{clonePath: gitDir},
@@ -138,6 +145,15 @@ func TestSpawnPolecatForSlingNamedPolecat(t *testing.T) {
 			if fake.scanned || fake.allocated {
 				t.Fatalf("scanned=%v allocated=%v, want neither", fake.scanned, fake.allocated)
 			}
+			if fake.released != tc.wantReleased {
+				t.Fatalf("released %q, want %q", fake.released, tc.wantReleased)
+			}
+			if tc.noWorktree {
+				if err == nil || !strings.Contains(err.Error(), "worktree verification failed") {
+					t.Fatalf("err = %v, want the worktree check to fail", err)
+				}
+				return
+			}
 			if tc.reuseErr != nil {
 				if !errors.Is(err, tc.reuseErr) {
 					t.Fatalf("err = %v, want %v", err, tc.reuseErr)
@@ -151,6 +167,63 @@ func TestSpawnPolecatForSlingNamedPolecat(t *testing.T) {
 				t.Fatalf("info = %+v, want the existing polecat toast", info)
 			}
 		})
+	}
+}
+
+// healthyDoltManager is a real polecat.Manager in a town with no Dolt server.
+type healthyDoltManager struct{ *polecat.Manager }
+
+func (healthyDoltManager) CheckDoltHealth() error         { return nil }
+func (healthyDoltManager) CheckDoltServerCapacity() error { return nil }
+
+// A polecat with a live session and no clean record needs review. Naming it in
+// a sling is refused, and the session is still running afterwards.
+func TestSpawnPolecatForSlingRefusedNamedPolecatKeepsSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bd stub is a shell script")
+	}
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	town := namedTargetTown(t, `{"backend":"socket"}`)
+	binDir := t.TempDir()
+	// No hooked or assigned work, and no agent bead.
+	_ = writeBDStub(t, binDir, `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    show) echo 'no issue found' >&2; exit 1 ;;
+  esac
+done
+echo '[]'
+`, "")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Chdir(town)
+
+	r := &rig.Rig{Name: "testrig", Path: filepath.Join(town, "testrig")}
+	socket := fmt.Sprintf("gt-named-%d", os.Getpid())
+	tm := tmux.NewTmuxWithSocket(socket)
+	sessionName := polecat.NewSessionManager(tm, r).SessionName("toast")
+	if out, err := exec.Command("tmux", "-L", socket, "new-session", "-d", "-s", sessionName, "sleep 300").CombinedOutput(); err != nil {
+		t.Fatalf("tmux new-session: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("tmux", "-L", socket, "kill-server").Run() })
+
+	mgr := healthyDoltManager{polecat.NewManager(r, git.NewGit(r.Path), tm)}
+	if p, err := mgr.Get("toast"); err != nil || p.State != polecat.StateReviewNeeded {
+		t.Fatalf("Get(toast) = %+v, %v; want review-needed", p, err)
+	}
+	oldNew := newSlingPolecatManager
+	t.Cleanup(func() { newSlingPolecatManager = oldNew })
+	newSlingPolecatManager = func(*rig.Rig, *git.Git, *tmux.Tmux) slingPolecatManager { return mgr }
+
+	_, err := SpawnPolecatForSling("testrig", SlingSpawnOptions{
+		TownRoot: town, Polecat: "toast", HookBead: "gt-abc", SkipAdmission: true,
+	})
+	if !errors.Is(err, polecat.ErrPolecatNeedsRecovery) {
+		t.Fatalf("err = %v, want %v", err, polecat.ErrPolecatNeedsRecovery)
+	}
+	if running, err := tm.HasSession(sessionName); err != nil || !running {
+		t.Fatalf("session %s running = %v, %v; a refused sling must leave it", sessionName, running, err)
 	}
 }
 
@@ -223,6 +296,16 @@ type namedSpawnManager struct {
 	reused             string
 	opts               polecat.AddOptions
 	scanned, allocated bool
+	released           string
+}
+
+func (m *namedSpawnManager) Get(name string) (*polecat.Polecat, error) {
+	return &polecat.Polecat{Name: name, State: polecat.StateIdle, ClonePath: m.clonePath}, nil
+}
+
+func (m *namedSpawnManager) ReleaseUnstartedReuse(name string) error {
+	m.released = name
+	return nil
 }
 
 func (m *namedSpawnManager) ReuseIdlePolecat(name string, opts polecat.AddOptions) (*polecat.Polecat, error) {
