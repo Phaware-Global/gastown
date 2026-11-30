@@ -35,6 +35,7 @@ func (f *fakeBackend) WrapCommand(_ execution.Endpoint, argv []string, env map[s
 }
 
 func (f *fakeBackend) Teardown(context.Context, execution.Endpoint) error { return nil }
+func (f *fakeBackend) Release(context.Context, execution.Endpoint) error  { return nil }
 func (f *fakeBackend) Discover(context.Context, execution.IdentityTags) ([]execution.Endpoint, error) {
 	return nil, nil
 }
@@ -102,6 +103,7 @@ func (b *tearDownBackend) WrapCommand(_ execution.Endpoint, argv []string, _ map
 	return append([]string{"launch"}, argv...), nil
 }
 
+func (b *tearDownBackend) Release(context.Context, execution.Endpoint) error { return nil }
 func (b *tearDownBackend) Teardown(context.Context, execution.Endpoint) error {
 	b.teardownCnt++
 	return nil
