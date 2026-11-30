@@ -53,6 +53,11 @@ func maxRuntimeTestDaemon(t *testing.T, created time.Time) (*Daemon, *strings.Bu
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
 	townRoot := t.TempDir()
+	// The event log is found from the working directory; give each test its own.
+	if err := os.Mkdir(filepath.Join(townRoot, "mayor"), 0755); err != nil {
+		t.Fatalf("creating town marker: %v", err)
+	}
+	t.Chdir(townRoot)
 	var logBuf strings.Builder
 	d := &Daemon{
 		config: &Config{TownRoot: townRoot},
