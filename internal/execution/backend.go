@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/config"
 )
@@ -83,12 +84,11 @@ type Backend interface {
 	WrapCommand(ep Endpoint, agentArgv []string, env map[string]string) ([]string, error)
 
 	// Teardown releases the environment: destroy the sandbox, or end the
-	// session on a persistent worker. Called by the reaper after cooldown, on
-	// max_runtime expiry, or on explicit nuke.
+	// session on a persistent worker. It does not look for unsaved work, so
+	// automatic and routine stop paths use Release.
 	Teardown(ctx context.Context, ep Endpoint) error
 
-	// Release tears down an environment the daemon found abandoned, but only
-	// when nothing would be lost. It returns an error wrapping ErrUnsavedWork,
+	// Release tears down an environment, but only when nothing would be lost. It returns an error wrapping ErrUnsavedWork,
 	// leaving the environment as it was, when it holds untracked files,
 	// uncommitted changes or unpushed commits. Any other error also leaves the
 	// caller free to retry: a backend that cannot tell must not destroy.
@@ -107,6 +107,33 @@ var ErrUnsavedWork = errors.New("environment holds unsaved work")
 // ErrOrphanedUnsavedWork is ErrUnsavedWork for an environment that cannot be
 // reattached: provisioning it again replaces the worktree that holds the work.
 var ErrOrphanedUnsavedWork = fmt.Errorf("%w and is orphaned", ErrUnsavedWork)
+
+// ErrBusy marks a Release refused for now: the environment's agent is still
+// running, or its session is changing.
+var ErrBusy = errors.New("environment is busy")
+
+// busyRetryDelay is the wait between ReleaseWhenIdle's attempts.
+const busyRetryDelay = time.Second
+
+// busyRetries covers the grace a worker gives a stopping agent.
+const busyRetries = 15
+
+// ReleaseWhenIdle is Release for a caller that has just stopped the agent's
+// host pane: the agent takes a moment to exit, so ErrBusy is asked again for a
+// while, within ctx.
+func ReleaseWhenIdle(ctx context.Context, b Backend, ep Endpoint) error {
+	for attempt := 0; ; attempt++ {
+		err := b.Release(ctx, ep)
+		if !errors.Is(err, ErrBusy) || attempt == busyRetries {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(busyRetryDelay):
+		}
+	}
+}
 
 // ErrReleaseUnsupported marks a Release the backend's far side is too old to
 // perform. Retrying cannot succeed until it is upgraded.

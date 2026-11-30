@@ -429,6 +429,7 @@ func refusal(code string) error {
 		sockproto.CodeUnsavedWork:         execution.ErrUnsavedWork,
 		sockproto.CodeOrphanedUnsavedWork: execution.ErrOrphanedUnsavedWork,
 		sockproto.CodeUnknown:             execution.ErrReleaseUnsupported,
+		"busy":                            execution.ErrBusy,
 	}[code]
 }
 
