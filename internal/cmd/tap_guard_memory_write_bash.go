@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"github.com/steveyegge/gastown/internal/cli"
 	"path"
 	"reflect"
 	"regexp"
@@ -457,6 +458,9 @@ type shellScope struct {
 	depth int // how many shells deep the command is
 	cwd   string
 	vars  map[string]string
+	// keepReviewerExec leaves "gt reviewer exec" as the program instead of
+	// looking through it, for the guard that refuses it.
+	keepReviewerExec bool
 }
 
 func (s shellScope) clone() shellScope {
@@ -672,6 +676,12 @@ func (s shellScope) commandName(words []string) (string, []string) {
 			continue
 		}
 		name := path.Base(s.expand(w))
+		if !s.keepReviewerExec {
+			if wrapped, ok := reviewerExecArgs(name, words[1:]); ok {
+				words = wrapped
+				continue
+			}
+		}
 		valueFlags, wrapper := wrapperValueFlags[name]
 		if !wrapper {
 			return name, words[1:]
@@ -688,6 +698,23 @@ func (s shellScope) commandName(words []string) (string, []string) {
 		}
 	}
 	return "", nil
+}
+
+// reviewerExecArgs returns the command that "gt reviewer exec" runs, if the
+// program name with args is that wrapper.
+func reviewerExecArgs(name string, args []string) ([]string, bool) {
+	if name != "gt" && name != cli.Name() {
+		return nil, false
+	}
+	// Resolved as cobra will run it, prefixes included.
+	c, rest, err := rootCmd.Find(args)
+	if err != nil || c != reviewerExecCmd {
+		return nil, false
+	}
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	return rest, true
 }
 
 func isShell(name string) bool {
