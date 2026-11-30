@@ -118,7 +118,7 @@ func TestMaintainRefusesInvalidDBName(t *testing.T) {
 	}
 	for step, err := range map[string]error{
 		"count":   func() error { _, err := maintainCountCommits(&doltserver.Config{}, bad); return err }(),
-		"flatten": maintainFlattenDB(&doltserver.Config{Port: 1}, bad),
+		"flatten": maintainFlattenDB(&doltserver.Config{Port: 1}, bad, maintainFlattenOpts{}),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "invalid database name") {
 			t.Errorf("%s error = %v, want invalid database name", step, err)

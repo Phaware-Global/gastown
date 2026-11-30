@@ -61,6 +61,10 @@ Flatten and gc destroy history, so they run on a database only after its
 no such remote is skipped. If the remotes cannot be listed or the sync fails,
 the database is skipped and the command exits non-zero.
 
+Flatten builds the new commit on a temporary branch and makes it live only if
+its row counts and content hash match. A database that changes while being
+flattened is left with its history unchanged.
+
 Use --force for non-interactive mode (daemon/cron), or run interactively
 to review the plan before proceeding.
 
@@ -185,10 +189,12 @@ func runMaintain(cmd *cobra.Command, args []string) error {
 	}
 
 	return maintainExecute(config.DataDir, dbInfos, maintainThreshold, maintainOps{
-		reap:    func(db string) (int, error) { return doltserver.PurgeClosedEphemerals(townRoot, db, false) },
-		count:   func(db string) (int, error) { return maintainCountCommits(config, db) },
-		flatten: func(db string) error { return maintainFlattenDB(config, db) },
-		gc:      func(db string) error { return maintainGCDatabase(config, db) },
+		reap:  func(db string) (int, error) { return doltserver.PurgeClosedEphemerals(townRoot, db, false) },
+		count: func(db string) (int, error) { return maintainCountCommits(config, db) },
+		flatten: func(db string) error {
+			return maintainFlattenDB(config, db, maintainFlattenOpts{quiet: maintainFlattenQuiet})
+		},
+		gc: func(db string) error { return maintainGCDatabase(config, db) },
 	})
 }
 
@@ -233,8 +239,8 @@ func maintainExecute(dataDir string, dbInfos []maintainDBInfo, threshold int, op
 
 	start := time.Now()
 
-	// No need to park rigs or stop the server — all operations (flatten, gc)
-	// are safe on a running server per Tim Sehn (2026-02-28).
+	// No need to park rigs or stop the server: flatten refuses a database that
+	// is being written to, and gc is safe on a running server.
 
 	// Phase 2: Backup. Only databases in backedUp may be flattened or gc'd.
 	backedUp := make(map[string]bool, len(dbInfos))
@@ -426,78 +432,6 @@ func maintainOpenDBWithReadTimeout(config *doltserver.Config, dbName, readTimeou
 		WriteTimeout: "30s",
 	})
 	return sql.Open("mysql", dsn)
-}
-
-// maintainFlattenDB flattens a database's commit history to a single commit.
-// Uses direct SQL on the running server — no branches, no downtime.
-// Per Tim Sehn (2026-02-28): DOLT_RESET --soft + DOLT_COMMIT is safe on a
-// running server. Concurrent writes during flatten are safe.
-func maintainFlattenDB(config *doltserver.Config, dbName string) error {
-	quoted, err := maintainQuoteDBName(dbName)
-	if err != nil {
-		return err
-	}
-	db, err := maintainOpenDB(config, dbName)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), maintainQueryTimeout)
-	defer cancel()
-
-	// Verify connection.
-	var dummy int
-	if err := db.QueryRowContext(ctx, "SELECT 1").Scan(&dummy); err != nil {
-		return fmt.Errorf("connection check: %w", err)
-	}
-
-	// Pre-flight: record row counts for integrity verification.
-	preCounts, err := flattenGetRowCounts(db, dbName)
-	if err != nil {
-		return fmt.Errorf("pre-flight row counts: %w", err)
-	}
-
-	// Find root commit.
-	var rootHash string
-	if err := db.QueryRowContext(ctx,
-		fmt.Sprintf("SELECT commit_hash FROM %s.dolt_log ORDER BY date ASC LIMIT 1", quoted),
-	).Scan(&rootHash); err != nil {
-		return fmt.Errorf("find root commit: %w", err)
-	}
-
-	// USE database for session-scoped operations.
-	if _, err := db.ExecContext(ctx, "USE "+quoted); err != nil {
-		return fmt.Errorf("use database: %w", err)
-	}
-
-	// Soft-reset to root on main — all data remains staged.
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("CALL DOLT_RESET('--soft', '%s')", rootHash)); err != nil {
-		return fmt.Errorf("soft reset: %w", err)
-	}
-
-	// Commit flattened data.
-	commitMsg := fmt.Sprintf("maintain: flatten %s history", dbName)
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("CALL DOLT_COMMIT('-Am', '%s')", commitMsg)); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-
-	// Verify integrity: row counts must match pre-flight.
-	postCounts, err := flattenGetRowCounts(db, dbName)
-	if err != nil {
-		return fmt.Errorf("post-flatten row counts: %w", err)
-	}
-	for table, preCount := range preCounts {
-		postCount, ok := postCounts[table]
-		if !ok {
-			return fmt.Errorf("integrity: table %q missing after flatten", table)
-		}
-		if preCount != postCount {
-			return fmt.Errorf("integrity: %q pre=%d post=%d", table, preCount, postCount)
-		}
-	}
-
-	return nil
 }
 
 // maintainGCDatabase runs dolt gc via SQL on the running server.
