@@ -36,6 +36,7 @@ type SpawnedPolecatInfo struct {
 	Pane        string // Tmux pane ID (empty until StartSession is called)
 	BaseBranch  string // Effective base branch (e.g., "main", "integration/epic-id")
 	Branch      string // Git branch name (for cleanup on rollback)
+	Existing    bool   // The caller named this polecat, so rollback keeps it
 
 	// Internal fields for deferred session start
 	account string
@@ -204,7 +205,14 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 	// Persistent polecat model (gt-4ac): try to reuse an idle polecat first.
 	// Idle polecats have completed their work but kept their sandbox (worktree).
 	// Reusing avoids the overhead of creating a new worktree.
-	idlePolecat, scanOverran, findErr := findIdlePolecatWithinBudget(polecatMgr, checkDirCap)
+	var idlePolecat *polecat.Polecat
+	var scanOverran bool
+	var findErr error
+	if opts.Polecat != "" {
+		idlePolecat = &polecat.Polecat{Name: opts.Polecat}
+	} else {
+		idlePolecat, scanOverran, findErr = findIdlePolecatWithinBudget(polecatMgr, checkDirCap)
+	}
 	if scanOverran {
 		// The scan may not have offered every idle polecat, so say how to use
 		// one if this fails.
@@ -259,6 +267,10 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 		}
 		reuseOK := false
 		if _, err := polecatMgr.ReuseIdlePolecat(polecatName, addOpts); err != nil {
+			// A named polecat is not swapped for another one.
+			if opts.Polecat != "" {
+				return nil, fmt.Errorf("cannot put %s on a work branch for %s: %w", polecatName, opts.HookBead, err)
+			}
 			if errors.Is(err, polecat.ErrPolecatNeedsRecovery) {
 				fmt.Printf("  Idle polecat %s needs recovery before reuse: %v; allocating new...\n", polecatName, err)
 			} else {
@@ -299,6 +311,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 				Pane:        "",
 				BaseBranch:  effectiveBranch,
 				Branch:      polecatObj.Branch,
+				Existing:    opts.Polecat != "",
 				account:     opts.Account,
 				agent:       opts.Agent,
 			}, nil

@@ -2379,6 +2379,22 @@ func (m *Manager) ReuseIdlePolecat(name string, opts AddOptions) (*Polecat, erro
 	}, nil
 }
 
+// ReleaseUnstartedReuse returns a polecat to the idle pool after
+// ReuseIdlePolecat succeeded but no session was started on the new branch. The
+// worktree holds nothing of its own, so it is recorded as clean.
+func (m *Manager) ReleaseUnstartedReuse(name string) error {
+	agentID := m.agentBeadID(name)
+	idle, clean, none := "idle", string(CleanupClean), ""
+	if err := m.agentBeads().UpdateAgentDescriptionFields(agentID, beads.AgentFieldUpdates{
+		AgentState:    &idle,
+		CleanupStatus: &clean,
+		HookBead:      &none,
+	}); err != nil {
+		return err
+	}
+	return m.agentBeads().UpdateAgentState(agentID, idle)
+}
+
 // killExistingPolecatSession clears an existing tmux session before reusing or
 // repairing its worktree. The next SessionManager.Start call will create a fresh
 // session with the current hook and startup prompt.

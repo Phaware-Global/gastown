@@ -6,8 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/git"
+	"github.com/steveyegge/gastown/internal/polecat"
+	"github.com/steveyegge/gastown/internal/rig"
 	"github.com/steveyegge/gastown/internal/session"
+	"github.com/steveyegge/gastown/internal/style"
 	"github.com/steveyegge/gastown/internal/tmux"
 	"github.com/steveyegge/gastown/internal/workspace"
 )
@@ -333,6 +338,9 @@ func resolveTarget(target string, opts ResolveTargetOptions) (*ResolvedTarget, e
 			}
 		}
 	}
+	if rigName, polecatName, ok := namedPolecatToProvision(agentID, pane, opts); ok {
+		return provisionNamedPolecat(rigName, polecatName, opts)
+	}
 	result.Agent = agentID
 	result.Pane = pane
 	result.WorkDir = workDir
@@ -343,6 +351,89 @@ func resolveTarget(target string, opts ResolveTargetOptions) (*ResolvedTarget, e
 		result.IsSelfSling = true
 	}
 	return result, nil
+}
+
+// namedPolecatToProvision reports whether a live, named polecat needs a work
+// branch and a new session before it can take the bead. A remote worker's
+// worktree changes branch only when a session is opened on it, and the agent
+// there has no way to create one, so hooking the bead alone would leave it with
+// no work branch. A local polecat shares its worktree with the host and keeps
+// its session.
+func namedPolecatToProvision(agentID, pane string, opts ResolveTargetOptions) (rigName, polecatName string, ok bool) {
+	parts := strings.Split(agentID, "/")
+	if opts.HookBead == "" || opts.DryRun || opts.TargetHoldsBead || len(parts) != 3 || !isPolecatTarget(agentID) {
+		return "", "", false
+	}
+	// Restarting the caller's own session would kill this sling.
+	if pane != "" && pane == os.Getenv("TMUX_PANE") {
+		return "", "", false
+	}
+	townRoot := opts.TownRoot
+	if townRoot == "" {
+		townRoot = detectTownRootFromCwd()
+	}
+	if townRoot == "" {
+		return "", "", false
+	}
+	// Settings that cannot be read mean local, as they do at session start.
+	settings, err := config.LoadRigSettings(config.RigSettingsPath(filepath.Join(townRoot, parts[0])))
+	if err != nil || !settings.Execution.IsRemote() {
+		return "", "", false
+	}
+	return parts[0], parts[2], true
+}
+
+// provisionNamedPolecat puts a named polecat on a fresh work branch for the
+// bead, as a rig target does for an idle polecat it picks. It fails rather than
+// hooking the bead to a polecat that is not free to switch branches.
+func provisionNamedPolecat(rigName, polecatName string, opts ResolveTargetOptions) (*ResolvedTarget, error) {
+	townRoot := opts.TownRoot
+	if townRoot == "" {
+		townRoot = detectTownRootFromCwd()
+	}
+	if opts.BeadID != "" && !opts.Force {
+		if err := checkCrossRigGuard(opts.BeadID, rigName+"/polecats/"+polecatName, townRoot); err != nil {
+			return nil, err
+		}
+	}
+	if err := namedPolecatRestartCheck(townRoot, rigName, polecatName); err != nil {
+		return nil, err
+	}
+	fmt.Printf("Target %s/%s runs remotely, provisioning a work branch and restarting its session...\n", rigName, polecatName)
+	info, err := spawnPolecatForSling(rigName, SlingSpawnOptions{
+		TownRoot:      opts.TownRoot,
+		Force:         opts.Force,
+		Account:       opts.Account,
+		HookBead:      opts.HookBead,
+		Agent:         opts.Agent,
+		BaseBranch:    opts.BaseBranch,
+		ResumeBranch:  opts.ResumeBranch,
+		SkipAdmission: opts.SkipPolecatAdmission,
+		Polecat:       polecatName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("provisioning %s/%s: %w", rigName, polecatName, err)
+	}
+	if !opts.NoBoot {
+		wakeRigAgents(rigName)
+	}
+	return &ResolvedTarget{
+		Agent:             info.AgentID(),
+		WorkDir:           info.ClonePath,
+		NewPolecatInfo:    info,
+		HookSetAtomically: true,
+	}, nil
+}
+
+// releaseNamedPolecatFn is a seam for tests.
+var releaseNamedPolecatFn = releaseNamedPolecat
+
+func releaseNamedPolecat(townRoot string, info *SpawnedPolecatInfo) {
+	r := &rig.Rig{Name: info.RigName, Path: filepath.Join(townRoot, info.RigName)}
+	mgr := polecat.NewManager(r, git.NewGit(r.Path), tmux.NewTmux())
+	if err := mgr.ReleaseUnstartedReuse(info.PolecatName); err != nil {
+		style.PrintWarning("could not return %s to idle: %v", info.PolecatName, err)
+	}
 }
 
 func missingPolecatTargetRig(target string, allowShorthand bool, townRoot string) (string, bool) {

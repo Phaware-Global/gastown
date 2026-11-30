@@ -249,6 +249,13 @@ func cleanupSpawnedPolecat(spawnInfo *SpawnedPolecatInfo, rigName, convoyID stri
 	polecatGit := git.NewGit(r.Path)
 	t := tmux.NewTmux()
 	polecatMgr := polecat.NewManager(r, polecatGit, t)
+	if spawnInfo.Existing {
+		// The polecat predates this sling: leave its worktree and branch.
+		if convoyID != "" {
+			closeConvoy(convoyID, "Sling rollback - hook failed")
+		}
+		return
+	}
 	if err := polecatMgr.Remove(spawnInfo.PolecatName, true); err != nil {
 		fmt.Printf("  %s Could not clean up orphaned polecat %s: %v\n",
 			style.Dim.Render("Warning:"), spawnInfo.PolecatName, err)
