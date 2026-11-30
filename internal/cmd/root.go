@@ -78,6 +78,8 @@ var beadsExemptCommands = map[string]bool{
 	"upgrade":       true, // Post-install migration orchestrator
 	"heartbeat":     true, // Heartbeat state update — must be fast and dependency-free
 	"worker-attach": true, // Pane launcher for a remote polecat; needs only the worker
+
+	config.CodegraphMCPArg: true, // MCP server startup; spawn nothing first
 }
 
 // Commands exempt from the town root branch warning.
@@ -95,6 +97,8 @@ var branchCheckExemptCommands = map[string]bool{
 	"upgrade":       true, // Post-install migration
 	"scheduler":     true, // Daemon hot path; scheduler handles beads internally
 	"worker-attach": true, // Pane launcher for a remote polecat; the town root is not its concern
+
+	config.CodegraphMCPArg: true, // MCP server startup; spawn nothing first
 }
 
 // persistentPreRun runs before every command.
@@ -111,6 +115,11 @@ func persistentPreRun(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(os.Stderr, "       Run from: %s\n", gtRoot)
 		}
 		os.Exit(1)
+	}
+
+	// Before anything below can reach a Dolt server.
+	if err := checkForcedDoltPort(cmd); err != nil {
+		return err
 	}
 
 	// Before anything below runs git.

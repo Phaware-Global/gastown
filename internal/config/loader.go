@@ -1657,6 +1657,7 @@ func withRoleSettingsFlag(rc *RuntimeConfig, role, rigPath string) *RuntimeConfi
 
 	if RunsInPRCheckout(role) {
 		rc.Args = addCheckoutIsolationFlags(rc.Args, settingsFile)
+		pinCheckoutTools(rc, role, rigPath)
 		return rc
 	}
 
@@ -2422,6 +2423,9 @@ func BuildStartupCommand(envVars map[string]string, rigPath, prompt string) stri
 	if len(rc.ExecWrapper) == 0 {
 		rc.ExecWrapper = resolveExecWrapper(rigPath)
 	}
+	if RunsInPRCheckout(role) {
+		rc.ExecWrapper = pinExecWrapper(rc.ExecWrapper)
+	}
 
 	// Copy env vars to avoid mutating caller map
 	resolvedEnv := make(map[string]string, len(envVars)+2)
@@ -2676,6 +2680,9 @@ func BuildStartupCommandWithAgentOverride(envVars map[string]string, rigPath, pr
 	// Apply exec wrapper from rig/town settings if not already set on the resolved config.
 	if len(rc.ExecWrapper) == 0 {
 		rc.ExecWrapper = resolveExecWrapper(rigPath)
+	}
+	if RunsInPRCheckout(role) {
+		rc.ExecWrapper = pinExecWrapper(rc.ExecWrapper)
 	}
 
 	// Copy env vars to avoid mutating caller map
