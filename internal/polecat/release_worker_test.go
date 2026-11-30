@@ -213,3 +213,28 @@ func TestStopAndRelease_WaitsForAConcurrentStart(t *testing.T) {
 		t.Error("host session left running without its worker session")
 	}
 }
+
+// A pane under the session's name belongs to a later Start, which is attached
+// to the worker session, so a failed Start must not release it.
+func TestTeardownFailedStart(t *testing.T) {
+	requireTmux(t)
+	m := remoteSlotManager(t)
+	prov := &remoteProvision{backend: slots, ep: execution.Endpoint{ID: "slotcat"}}
+	name := m.SessionName("slotcat")
+	if err := m.tmux.NewSessionWithCommand(name, t.TempDir(), "sleep 60"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.tmux.KillServer() })
+
+	m.teardownFailedStart(prov, "slotcat", name)
+	if !slots.held["slotcat"] {
+		t.Error("released a session that has a pane")
+	}
+	if err := m.tmux.KillSession(name); err != nil {
+		t.Fatal(err)
+	}
+	m.teardownFailedStart(prov, "slotcat", name)
+	if slots.held["slotcat"] {
+		t.Error("worker slot not released")
+	}
+}

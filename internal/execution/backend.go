@@ -119,11 +119,16 @@ const busyRetryDelay = time.Second
 const busyRetries = 15
 
 // ReleaseWhenIdle is Release for a caller that has just stopped the agent's
-// host pane: the agent takes a moment to exit, so ErrBusy is asked again for a
-// while, within ctx.
+// host pane.
 func ReleaseWhenIdle(ctx context.Context, b Backend, ep Endpoint) error {
+	return RetryBusy(ctx, func() error { return b.Release(ctx, ep) })
+}
+
+// RetryBusy runs release, which follows an agent being stopped: the agent takes
+// a moment to exit, so ErrBusy is asked again for a while, within ctx.
+func RetryBusy(ctx context.Context, release func() error) error {
 	for attempt := 0; ; attempt++ {
-		err := b.Release(ctx, ep)
+		err := release()
 		if !errors.Is(err, ErrBusy) || attempt == busyRetries {
 			return err
 		}

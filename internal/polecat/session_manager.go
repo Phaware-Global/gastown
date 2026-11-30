@@ -561,7 +561,8 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 		// off-host worker (remote-polecat-execution §9.5).
 		defer func() {
 			if retErr != nil {
-				prov.teardown()
+				releaseSessionLock() // no-op once the pane was created
+				m.teardownFailedStart(prov, polecat, sessionID)
 			}
 		}()
 		// exec so the launcher replaces the pane shell: the pane command is

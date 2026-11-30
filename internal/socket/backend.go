@@ -216,6 +216,7 @@ func (b *SocketBackend) provisionOnce(ctx context.Context, spec execution.Poleca
 	// still holds the session, worktree and branch of the old one. That
 	// session is released and a fresh one opened below. The worker refuses the
 	// release, and so the provision, while the old worktree holds unsaved work.
+	// It also answers busy until the old agent has exited, which is waited for.
 	//
 	// A provision with no branch (the host worktree is detached, or its
 	// branch could not be read) says nothing about the session being stale,
@@ -232,11 +233,15 @@ func (b *SocketBackend) provisionOnce(ctx context.Context, spec execution.Poleca
 		}
 		slog.Default().Info("socket: replacing a live session that is on another branch",
 			"session", spec.Session, "branch", sess.Branch, "want", spec.Branch)
-		tdCtx, cancel := context.WithTimeout(ctx, controlTimeout)
-		err := releaseOn(tdCtx, c, spec.Session)
-		// The connection's deadline is the context's, and can fire first.
-		timedOut := tdCtx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)
-		cancel()
+		var timedOut bool
+		err := execution.RetryBusy(ctx, func() error {
+			tdCtx, cancel := context.WithTimeout(ctx, controlTimeout)
+			defer cancel()
+			err := releaseOn(tdCtx, c, spec.Session)
+			// The connection's deadline is the context's, and can fire first.
+			timedOut = tdCtx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)
+			return err
+		})
 		// A release that empties the worker is also when it applies a staged
 		// binary: it exits for its supervisor before it can answer. So a
 		// connection that drops here, rather than a refusal or a worker that
@@ -446,6 +451,11 @@ func releaseOn(ctx context.Context, c *conn, session string) error {
 		return fmt.Errorf("socket: release %s: %w: %q", session, errNoSession, resp.Msg)
 	}
 	if sentinel := refusal(resp.Code); sentinel != nil {
+		if errors.Is(sentinel, execution.ErrReleaseUnsupported) {
+			// Nothing automatic ends this session, and the worker applies a
+			// pushed binary only once it holds none.
+			return fmt.Errorf("socket: release %s: %w: %q (the worker is too old: save the session's work on it, then see `gt worker teardown --help`)", session, sentinel, resp.Msg)
+		}
 		return fmt.Errorf("socket: release %s: %w: %q", session, sentinel, resp.Msg)
 	}
 	return fmt.Errorf("socket: release %s: %s: %q", session, resp.Code, resp.Msg)

@@ -3693,11 +3693,11 @@ func quoteWorkerText(s string) string { return strconv.Quote(oneLine(s)) }
 func keptSessionAdvice(cause error) string {
 	switch {
 	case errors.Is(cause, execution.ErrReleaseUnsupported):
-		return "The worker is too old to check the session for unsaved work, and it does not apply a pushed binary while it holds a session. Upgrade the worker by hand, or save anything in the session's worktree and then tear the session down."
+		return "The worker is too old to check the session for unsaved work, and it applies a pushed binary only once it holds no session. Do not tear it down yourself: the session's worktree may be the only copy of its work. Instead ask an operator to push or copy that work on the worker, and only then end the session with `gt worker teardown`, which checks nothing."
 	case errors.Is(cause, execution.ErrOrphanedUnsavedWork):
-		return "The session is orphaned and cannot be reattached. Starting the polecat again, on any branch, re-clones over the worktree and destroys the work: first preserve it (push it, or copy the files from the worktree path above, on the worker)."
+		return "The session is orphaned and cannot be reattached. Starting the polecat again is refused while the worktree holds unsaved work. To free it, preserve that work on the worker (push it, or copy the files from the worktree path above elsewhere); do not delete or reset it first."
 	default:
-		return "It keeps its worker slot until the work is committed and pushed or removed. Starting the polecat again on the same branch reattaches to it; starting it on another branch discards it."
+		return "It keeps its worker slot and the work stays on the worker. Starting the polecat again on the same branch reattaches to it, so the work can be committed and pushed; a start on another branch is refused until then."
 	}
 }
 

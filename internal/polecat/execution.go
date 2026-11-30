@@ -79,7 +79,8 @@ type remoteProvision struct {
 // start-failure cleanup path so a provisioned worker is never orphaned when a
 // later step of session start errors out (remote-polecat-execution §9.5).
 // Provision may have reattached to an earlier session, so this is a Release:
-// a worker holding unsaved work keeps it.
+// a worker holding unsaved work keeps it. Start may have only just killed the
+// pane, so a busy worker is asked again while the agent exits.
 func (r *remoteProvision) teardown() {
 	if r == nil || r.backend == nil {
 		return
@@ -90,7 +91,7 @@ func (r *remoteProvision) teardown() {
 }
 
 func releaseAfterFailedStart(ctx context.Context, backend execution.Backend, ep execution.Endpoint) {
-	if err := backend.Release(ctx, ep); err != nil {
+	if err := execution.ReleaseWhenIdle(ctx, backend, ep); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: releasing remote worker after failed session start: %v\n", err)
 	}
 }
@@ -162,6 +163,22 @@ func (m *SessionManager) lockWorkerSession(polecatName string) (func(), error) {
 		return nil, fmt.Errorf("locking the worker session of %s: %w", polecatName, err)
 	}
 	return unlock, nil
+}
+
+// teardownFailedStart is prov.teardown for a Start that no longer holds the
+// worker-session lock. It takes it again, and leaves the worker alone if a pane
+// exists: a later Start is then attached to that session.
+func (m *SessionManager) teardownFailedStart(prov *remoteProvision, polecatName, sessionID string) {
+	unlock, err := m.lockWorkerSession(polecatName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: keeping remote worker after failed session start: %v\n", err)
+		return
+	}
+	defer unlock()
+	if running, err := m.tmux.HasSession(sessionID); err == nil && running {
+		return
+	}
+	prov.teardown()
 }
 
 // releaseWorker ends the polecat's sessions on the rig's remote worker, which

@@ -69,6 +69,8 @@ type fakeWorker struct {
 	// connection unanswered, as a worker does when it exits to apply a staged
 	// binary once its last session is gone.
 	exitOnTeardown bool
+	// busyReleases is how many release_idle requests are answered busy first.
+	busyReleases int
 	// releaseRefusal, when set, is the error code answering release_idle.
 	releaseRefusal string
 	// teardownGone: the session ended on its own before the teardown arrived.
@@ -155,6 +157,16 @@ func newFakeWorker(t *testing.T) *fakeWorker {
 
 func (w *fakeWorker) settings() *Settings {
 	return &Settings{Address: w.addr, TLS: TLSConfig{Mode: tlsModeNone}, Token: "t0k"}
+}
+
+func (w *fakeWorker) takeBusyRelease() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.busyReleases == 0 {
+		return false
+	}
+	w.busyReleases--
+	return true
 }
 
 func (w *fakeWorker) got() []string {
@@ -283,6 +295,10 @@ func (w *fakeWorker) handle(nc net.Conn) {
 			}
 			reply(&sockproto.Message{Type: sockproto.TypeShutdownComplete, ID: m.ID, Session: m.Session, CheckpointRef: "refs/checkpoints/polecat/" + m.Session})
 		case sockproto.TypeTeardown, sockproto.TypeReleaseIdle:
+			if m.Type == sockproto.TypeReleaseIdle && w.takeBusyRelease() {
+				reply(&sockproto.Message{Type: sockproto.TypeError, ID: m.ID, Session: m.Session, Code: "busy", Msg: "the session's agent is still running"})
+				continue
+			}
 			if m.Type == sockproto.TypeReleaseIdle && w.releaseRefusal != "" {
 				reply(&sockproto.Message{Type: sockproto.TypeError, ID: m.ID, Session: m.Session, Code: w.releaseRefusal, Msg: "refused"})
 				continue
@@ -524,6 +540,31 @@ func TestProvision_ReplacementRetriesThroughTheWorkersUpgradeRestart(t *testing.
 
 // A worker that will not release the stale session keeps it: the provision
 // fails and opens nothing. That includes one too old to check for unsaved work.
+// The old agent takes a moment to exit after its pane stops, and the worker
+// answers busy until it has. The provision waits for that.
+func TestProvision_ReplacementWaitsForTheOldAgentToExit(t *testing.T) {
+	w := newFakeWorker(t)
+	w.preload(sockproto.SessionSummary{Session: "gt-rig-amber", State: "running", Branch: "polecat/amber/old"})
+	w.busyReleases = 1
+	b, _ := testBackend(t, w)
+
+	_, err := b.Provision(context.Background(), execution.PolecatSpec{Rig: "rig", Polecat: "amber", Session: "gt-rig-amber", Branch: "polecat/amber/new"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"auth", "hello", "release_idle", "release_idle", "session_open", "cert"}, w.got())
+}
+
+// A worker too old for release_idle holds its session until an operator ends
+// it, so the error has to say how.
+func TestRelease_UnsupportedNamesTheRemedy(t *testing.T) {
+	w := newFakeWorker(t)
+	w.releaseRefusal = sockproto.CodeUnknown
+	b, _ := testBackend(t, w)
+
+	err := b.Release(context.Background(), execution.Endpoint{ID: "gt-rig-amber"})
+	require.ErrorIs(t, err, execution.ErrReleaseUnsupported)
+	assert.Contains(t, err.Error(), "gt worker teardown")
+}
+
 func TestProvision_RefusedReplacementKeepsTheSession(t *testing.T) {
 	for code, want := range map[string]error{
 		sockproto.CodeUnsavedWork: execution.ErrUnsavedWork,

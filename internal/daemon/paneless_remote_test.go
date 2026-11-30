@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/steveyegge/gastown/internal/execution"
+	"github.com/stretchr/testify/assert"
 )
 
 // panelessBackend is a Backend whose Discover returns a fixed session list and
@@ -138,9 +139,9 @@ func TestReapPanelessRemoteSessions_KeepsAndReports(t *testing.T) {
 		err         error
 		want, avoid string
 	}{
-		"unsaved work": {execution.ErrUnsavedWork, "reattaches", "re-clones"},
-		"orphan":       {execution.ErrOrphanedUnsavedWork, "re-clones", "reattaches"},
-		"old worker":   {execution.ErrReleaseUnsupported, "Upgrade the worker", "reattaches"},
+		"unsaved work": {execution.ErrUnsavedWork, "reattaches", "orphaned"},
+		"orphan":       {execution.ErrOrphanedUnsavedWork, "orphaned", "reattaches"},
+		"old worker":   {execution.ErrReleaseUnsupported, "ask an operator", "reattaches"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -212,5 +213,28 @@ func TestReapPanelessRemoteSessions_QuotesWorkerText(t *testing.T) {
 	}
 	if n := strings.Count(logBuf.String(), "\n"); n != 1 {
 		t.Errorf("log has %d lines, want 1: %q", n, logBuf.String())
+	}
+}
+
+// The witness acts on this advice, so it must match what a start does (it is
+// refused over unsaved work) and never send the witness to discard that work.
+func TestKeptSessionAdvice(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cause error
+		want  []string
+	}{
+		"unsaved":  {execution.ErrUnsavedWork, []string{"same branch reattaches", "another branch is refused"}},
+		"orphaned": {execution.ErrOrphanedUnsavedWork, []string{"is refused", "push it"}},
+		"too old":  {execution.ErrReleaseUnsupported, []string{"Do not tear it down yourself", "ask an operator", "gt worker teardown"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := keptSessionAdvice(tc.cause)
+			for _, want := range tc.want {
+				assert.Contains(t, got, want)
+			}
+			for _, bad := range []string{"discards", "destroys", "or removed", "then tear the session down"} {
+				assert.NotContains(t, got, bad)
+			}
+		})
 	}
 }

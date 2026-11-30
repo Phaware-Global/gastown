@@ -240,6 +240,14 @@ installed, writes through a staging file, and installs by rename — a half-writ
   polecat start. `gt worker push-binaries <rig>` is the operator path and does
   report errors.
 
+**Upgrading a worker that predates `release_idle`.** Such a worker cannot be
+released by any automatic or routine stop, and it applies a pushed
+`gt-worker-client` only once it holds no session. Upgrade workers before the
+orchestrator needs to release on them: run `gt worker push-binaries <rig>`
+while the worker is idle. If it still holds sessions, save each session's work
+on the worker, then run `gt worker teardown <rig> <session> --force`, which
+checks nothing; ending the last one applies the staged binary.
+
 ### 4.2 Session lifecycle messages
 
 | Message | Direction | Payload | Purpose |
@@ -253,7 +261,7 @@ installed, writes through a staging file, and installs by rename — a half-writ
 | `shutdown_complete` | worker → orch | final checkpoint ref/commit | flush confirmation |
 | `teardown` | orch → worker | `clean_worktree` (default `true`) | end the session (§6) |
 | `teardown_complete` | worker → orch | — | session fully released |
-| `release_idle` | orch → worker | `session` | teardown only if nothing is lost, used by every automatic and routine stop (paneless reaper, idle and max_runtime kills, `gt session stop`, failed start, a provision for another branch); `session_open` is likewise refused rather than re-clone over such a worktree: answers `teardown_complete`, or `error` (`unsaved_work` for untracked or uncommitted files, stashes or unpushed commits, `orphaned_unsaved_work` if the session is orphaned; `busy` while an agent runs) and keeps the session |
+| `release_idle` | orch → worker | `session` | teardown only if nothing is lost, used by every automatic and routine stop (paneless reaper, idle and max_runtime kills, `gt session stop`, failed start, a provision for another branch); `session_open` is likewise refused rather than re-clone over such a worktree: answers `teardown_complete`, or `error` (`unsaved_work` for untracked or uncommitted files, stashes or unpushed commits, `orphaned_unsaved_work` if the session is orphaned; `busy` while an agent runs, which a caller that just stopped the agent retries for about 15s) and keeps the session. A worker that predates it answers `unknown` and keeps the session: see `gt worker teardown` |
 
 **Channel binding (core §7.2 step 3):** the CSR is accepted only on the mTLS
 connection of the machine the daemon addressed, within a `session_open` it

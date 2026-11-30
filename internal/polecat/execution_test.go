@@ -90,6 +90,7 @@ type tearDownBackend struct {
 	teardownCnt  int
 	releaseCnt   int
 	provisionCnt int
+	busyFor      int // Release answers busy this many times first
 }
 
 func (b *tearDownBackend) Provision(_ context.Context, spec execution.PolecatSpec) (execution.Endpoint, error) {
@@ -106,6 +107,9 @@ func (b *tearDownBackend) WrapCommand(_ execution.Endpoint, argv []string, _ map
 
 func (b *tearDownBackend) Release(context.Context, execution.Endpoint) error {
 	b.releaseCnt++
+	if b.releaseCnt <= b.busyFor {
+		return execution.ErrBusy
+	}
 	return nil
 }
 func (b *tearDownBackend) Teardown(context.Context, execution.Endpoint) error {
@@ -157,6 +161,17 @@ func TestRemoteProvision_TeardownOnStartFailure(t *testing.T) {
 	// Nil-safe.
 	var nilProv *remoteProvision
 	nilProv.teardown()
+}
+
+// Start kills the pane just before this cleanup, so the worker answers busy
+// until the agent has exited. Giving up then would leak the session's slot.
+func TestRemoteProvision_TeardownRetriesWhileTheAgentExits(t *testing.T) {
+	backend := &tearDownBackend{busyFor: 1}
+	prov := &remoteProvision{backend: backend, ep: execution.Endpoint{ID: "w1"}}
+	prov.teardown()
+	if backend.releaseCnt != 2 || backend.teardownCnt != 0 {
+		t.Errorf("releaseCnt = %d, teardownCnt = %d, want 2 and 0", backend.releaseCnt, backend.teardownCnt)
+	}
 }
 
 func TestShellJoinArgv(t *testing.T) {
