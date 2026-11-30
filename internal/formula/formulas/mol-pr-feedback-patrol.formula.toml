@@ -34,6 +34,14 @@ A PR is actionable if any of the following are true:
 
 Draft PRs are excluded from actionability by default.
 
+## Per-Cycle Directory
+
+Patrols for different rigs run on the same host, so each cycle keeps its files in
+a private directory made with `mktemp -d`. list-open-prs prints the path. Each
+step runs in a new shell, so every later block starts by assigning that printed
+path to PATROL_DIR: replace the `<...>` placeholder with it. If the path is lost,
+start the cycle again from list-open-prs. Never use another cycle's directory.
+
 ## Variables
 
 | Variable | Default | Description |
@@ -48,7 +56,7 @@ Draft PRs are excluded from actionability by default.
 | patrol_label | pr-feedback-patrol | Label applied to dispatched beads for dedup tracking |"""
 
 formula = "mol-pr-feedback-patrol"
-version = 1
+version = 2
 
 [vars]
 [vars.wisp_type]
@@ -89,34 +97,46 @@ title = "List open PRs with review and CI status"
 description = """
 Fetch all open PRs from the target repo, including review decision and CI check rollup.
 
-**1. Fetch open PRs with full status:**
+**1. Create this cycle's private directory and fetch open PRs with full status:**
 ```bash
+PATROL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pr-feedback-patrol.XXXXXX") || exit 1
+: > "$PATROL_DIR/patrol-findings.txt"
+echo "PATROL_DIR=${PATROL_DIR}"
+
 gh pr list \
   --repo {{repo}} \
   --base {{base_branch}} \
   --state open \
   --json number,title,url,reviewDecision,statusCheckRollup,isDraft,headRefName \
   --limit 100 \
-  > /tmp/open-prs.json
+  > "$PATROL_DIR/open-prs.json"
 ```
+
+Note the printed PATROL_DIR: the rest of this cycle needs it.
 
 **2. If exclude_drafts is true, filter out drafts:**
 ```bash
-# Filter drafts client-side from /tmp/open-prs.json
-cat /tmp/open-prs.json | jq '[.[] | select(.isDraft == false)]' > /tmp/open-prs-filtered.json
+PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
+[ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
+if [ "{{exclude_drafts}}" = "true" ]; then
+  jq '[.[] | select(.isDraft == false)]' "$PATROL_DIR/open-prs.json" > "$PATROL_DIR/open-prs-filtered.json"
+else
+  cp "$PATROL_DIR/open-prs.json" "$PATROL_DIR/open-prs-filtered.json"
+fi
 ```
-If exclude_drafts is false, use `open-prs.json` unfiltered.
 
 **3. Count and log:**
 ```bash
-PR_COUNT=$(jq length /tmp/open-prs-filtered.json)
+PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
+[ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
+PR_COUNT=$(jq length "$PATROL_DIR/open-prs-filtered.json")
 echo "Found ${PR_COUNT} open PRs in {{repo}}"
 ```
 
 **4. Handle empty result:**
 If PR_COUNT is 0, nothing to patrol — skip to loop-or-exit.
 
-**Exit criteria:** /tmp/open-prs-filtered.json contains current open PRs with status fields.
+**Exit criteria:** $PATROL_DIR/open-prs-filtered.json contains current open PRs with status fields.
 """
 
 [[steps]]
@@ -128,28 +148,29 @@ Identify PRs where reviewers have requested changes.
 
 **1. Extract PRs with CHANGES_REQUESTED:**
 ```bash
+PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
+[ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
 jq '[.[] | select(.reviewDecision == "CHANGES_REQUESTED")]' \
-  /tmp/open-prs-filtered.json \
-  > /tmp/prs-needs-review-response.json
+  "$PATROL_DIR/open-prs-filtered.json" \
+  > "$PATROL_DIR/prs-needs-review-response.json"
 
-REVIEW_COUNT=$(jq length /tmp/prs-needs-review-response.json)
+REVIEW_COUNT=$(jq length "$PATROL_DIR/prs-needs-review-response.json")
 echo "PRs with CHANGES_REQUESTED: ${REVIEW_COUNT}"
 ```
 
 **2. For each PR with CHANGES_REQUESTED, record the finding:**
 ```bash
-jq -c '.[]' /tmp/prs-needs-review-response.json | while read pr; do
+PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
+[ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
+jq -c '.[]' "$PATROL_DIR/prs-needs-review-response.json" | while read pr; do
   PR_NUM=$(echo "$pr" | jq -r '.number')
   PR_URL=$(echo "$pr" | jq -r '.url')
   PR_TITLE=$(echo "$pr" | jq -r '.title')
-  echo "review-feedback:${PR_NUM}:${PR_URL}:${PR_TITLE}" >> /tmp/patrol-findings.txt
+  echo "review-feedback:${PR_NUM}:${PR_URL}:${PR_TITLE}" >> "$PATROL_DIR/patrol-findings.txt"
 done
 ```
 
-**3. Initialize findings file if first step:**
-If /tmp/patrol-findings.txt does not exist, create it empty before appending.
-
-**Exit criteria:** /tmp/patrol-findings.txt has one line per PR needing review response.
+**Exit criteria:** $PATROL_DIR/patrol-findings.txt has one line per PR needing review response.
 """
 
 [[steps]]
@@ -161,23 +182,27 @@ Identify PRs where CI checks have failed or errored.
 
 **1. Extract PRs with failing checks:**
 ```bash
+PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
+[ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
 jq '[.[] | select(
   .statusCheckRollup != null and
   (.statusCheckRollup | map(select(.state == "FAILURE" or .state == "ERROR")) | length > 0)
-)]' /tmp/open-prs-filtered.json > /tmp/prs-ci-failing.json
+)]' "$PATROL_DIR/open-prs-filtered.json" > "$PATROL_DIR/prs-ci-failing.json"
 
-CI_COUNT=$(jq length /tmp/prs-ci-failing.json)
+CI_COUNT=$(jq length "$PATROL_DIR/prs-ci-failing.json")
 echo "PRs with failing CI: ${CI_COUNT}"
 ```
 
 **2. For each PR with failing CI, record which checks failed:**
 ```bash
-jq -c '.[]' /tmp/prs-ci-failing.json | while read pr; do
+PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
+[ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
+jq -c '.[]' "$PATROL_DIR/prs-ci-failing.json" | while read pr; do
   PR_NUM=$(echo "$pr" | jq -r '.number')
   PR_URL=$(echo "$pr" | jq -r '.url')
   PR_TITLE=$(echo "$pr" | jq -r '.title')
   FAILING_CHECKS=$(echo "$pr" | jq -r '[.statusCheckRollup[] | select(.state == "FAILURE" or .state == "ERROR") | .name] | join(", ")')
-  echo "ci-failure:${PR_NUM}:${PR_URL}:${PR_TITLE}:${FAILING_CHECKS}" >> /tmp/patrol-findings.txt
+  echo "ci-failure:${PR_NUM}:${PR_URL}:${PR_TITLE}:${FAILING_CHECKS}" >> "$PATROL_DIR/patrol-findings.txt"
 done
 ```
 
@@ -186,7 +211,7 @@ A PR may appear in both review-feedback and ci-failure categories. That is fine 
 each creates a separate, distinctly-typed bead. The dedup guard (next step)
 checks for existing open beads by PR number AND type.
 
-**Exit criteria:** /tmp/patrol-findings.txt contains all actionable PRs (review + CI).
+**Exit criteria:** $PATROL_DIR/patrol-findings.txt contains all actionable PRs (review + CI).
 """
 
 [[steps]]
@@ -194,7 +219,7 @@ id = "dispatch-work"
 title = "Dispatch polecats for each actionable PR finding"
 needs = ["check-review-status", "check-ci-status"]
 description = """
-For each finding in /tmp/patrol-findings.txt, create a work bead and sling a polecat.
+For each finding in $PATROL_DIR/patrol-findings.txt, create a work bead and sling a polecat.
 
 **Safety valve — check open bead count first:**
 ```bash
@@ -207,6 +232,8 @@ fi
 
 **For each finding:**
 ```bash
+PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
+[ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
 while IFS=: read -r TYPE PR_NUM PR_URL PR_TITLE EXTRA; do
   # Dedup guard: check for existing open bead for this PR + type
   EXISTING=$(bd list --label "pr-num-${PR_NUM}" --label "{{patrol_label}}" --status open 2>/dev/null | wc -l || echo "0")
@@ -266,7 +293,7 @@ Dispatched by mol-pr-feedback-patrol."
   # Sling a polecat to handle it
   gt sling {{rig}} "$BEAD_ID" 2>/dev/null || echo "Warning: sling failed for ${BEAD_ID}"
 
-done < /tmp/patrol-findings.txt
+done < "$PATROL_DIR/patrol-findings.txt"
 ```
 
 **Exit criteria:** All actionable PRs have either a newly created+slung bead, or were
@@ -288,11 +315,15 @@ Context-check and either sleep for the next cycle or exit if context is filling.
 gt mol step context-check 2>/dev/null || true
 ```
 
-**2. Clean up temp files from this cycle:**
+**2. Remove this cycle's directory** (also when the cycle found no PRs or the
+safety valve skipped dispatch):
 ```bash
-rm -f /tmp/open-prs.json /tmp/open-prs-filtered.json
-rm -f /tmp/prs-needs-review-response.json /tmp/prs-ci-failing.json
-rm -f /tmp/patrol-findings.txt
+PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
+[ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
+rm -f "$PATROL_DIR/open-prs.json" "$PATROL_DIR/open-prs-filtered.json" \
+  "$PATROL_DIR/prs-needs-review-response.json" "$PATROL_DIR/prs-ci-failing.json" \
+  "$PATROL_DIR/patrol-findings.txt"
+rmdir "$PATROL_DIR"
 ```
 
 **3. Sleep before next cycle:**
