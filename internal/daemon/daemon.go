@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -31,6 +32,7 @@ import (
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/deacon"
 	"github.com/steveyegge/gastown/internal/deps"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/estop"
 	"github.com/steveyegge/gastown/internal/events"
@@ -114,6 +116,12 @@ type Daemon struct {
 	// concurrently.
 	panelessMu    sync.Mutex
 	panelessSince map[string]time.Time
+
+	// promptIdle records when a polecat session was FIRST observed at its idle
+	// prompt, and the heartbeat it had then. In-memory only, guarded like
+	// panelessSince.
+	promptIdleMu sync.Mutex
+	promptIdle   map[string]promptIdleRecord
 
 	// reviewerLastNudge rate-limits reviewer stuck-nudges to one per rig per
 	// cooldown. Guarded because reapStuckReviewers fans out over rigs
@@ -208,6 +216,12 @@ type Daemon struct {
 
 	// diskGuard holds the disk-free check's escalation-throttling state.
 	diskGuard *diskGuard
+
+	// lastGoTmpSweep is touched only by the heartbeat goroutine.
+	// goTmpSweepRunning keeps one background sweep at a time. Shutdown does not
+	// wait for it: an interrupted removal is finished by a later sweep.
+	lastGoTmpSweep    time.Time
+	goTmpSweepRunning atomic.Bool
 
 	// lastDoctorMolTime tracks when the last mol-dog-doctor molecule was poured.
 	// Option B throttling: only pour when anomaly detected AND cooldown elapsed.
@@ -330,6 +344,12 @@ var cleanupLegacySocketsForDaemon = func(townRoot string) (int, int) {
 
 // New creates a new daemon instance.
 func New(config *Config) (*Daemon, error) {
+	// A town has one daemon, which spawns its agents and exports its backups
+	// with the environment it started in.
+	if err := doltport.Refuse("starting the daemon"); err != nil {
+		return nil, err
+	}
+
 	// Ensure daemon directory exists
 	daemonDir := filepath.Dir(config.LogFile)
 	if err := os.MkdirAll(daemonDir, 0755); err != nil {
@@ -370,6 +390,10 @@ func New(config *Config) (*Daemon, error) {
 	if err := t.SetGlobalEnvironment("GT_TOWN_ROOT", config.TownRoot); err != nil {
 		logger.Printf("Warning: failed to set GT_TOWN_ROOT in tmux global env: %v", err)
 	}
+
+	// Secrets belong in session environments only; a server started from a
+	// shell holding them has them in its global one.
+	t.WithholdGlobalSecrets(config.TownRoot)
 
 	// Clear any agent identity vars that leaked into tmux global env.
 	// Only GT_TOWN_ROOT should be global. Leaked identity vars cause sessions
@@ -449,7 +473,6 @@ func New(config *Config) (*Daemon, error) {
 			logger.Printf("Set BEADS_DOLT_SERVER_HOST=%s from Dolt config", doltCfg.Host)
 		}
 	}
-
 	// PATCH-006: Resolve binary paths at startup.
 	gtPath, err := exec.LookPath("gt")
 	if err != nil {
@@ -1057,6 +1080,9 @@ func (d *Daemon) heartbeat(state *State) {
 	// is independent of every later phase: it only stats a path.
 	if d.isPatrolActive("disk_guard") {
 		d.checkDiskFree()
+	}
+	if d.isPatrolActive("go_tmp_sweep") {
+		d.maybeSweepGoTmp()
 	}
 
 	// 0a. Reload prefix registry so new/changed rigs get correct session names.
@@ -2991,6 +3017,10 @@ func isRunningFromPID(townRoot string) (bool, int, error) {
 // Note: The file lock in Run() prevents multiple daemons per town, so we only
 // need to kill the process from the PID file.
 func StopDaemon(townRoot string) error {
+	// The daemon stops the town's Dolt server on its way out.
+	if err := doltport.Refuse("stopping the daemon"); err != nil {
+		return err
+	}
 	running, pid, err := IsRunning(townRoot)
 	if err != nil {
 		return err
@@ -3395,8 +3425,13 @@ func (d *Daemon) emitMassDeathEvent() {
 // hasAssignedOpenWork checks if any work bead is assigned to the given polecat
 // with a non-terminal status (hooked, in_progress, or open). The work bead's
 // status and assignee are the only record of hook state.
+//
+// A query that fails, or whose JSON does not parse, leaves the answer unknown,
+// which is reported as true: the callers reap on false, and a bd outage must
+// not read as "no work".
 func (d *Daemon) hasAssignedOpenWork(rigName, assignee string) bool {
 	rigDir := beads.GetRigDirForName(d.config.TownRoot, rigName)
+	unknown := false
 
 	for _, status := range []string{"hooked", "in_progress", "open"} {
 		args := beads.InjectFlatForListJSON([]string{"list", "--assignee=" + assignee, "--status=" + status, "--json"})
@@ -3409,14 +3444,41 @@ func (d *Daemon) hasAssignedOpenWork(rigName, assignee string) bool {
 		}
 		output, err := cmd.Output()
 		if err != nil {
+			unknown = true
 			continue
 		}
-		var issues []json.RawMessage
-		if json.Unmarshal(output, &issues) == nil && len(issues) > 0 {
+		found, err := bdListHasRows(output)
+		if err != nil {
+			unknown = true
+			continue
+		}
+		if found {
 			return true
 		}
 	}
-	return false
+	return unknown
+}
+
+// bdListHasRows reports whether the stdout of a successful bd list --json
+// holds any rows. bd may print "warning:" lines on stdout, and plain text such
+// as "No issues found." instead of [] when nothing matches; neither is a
+// failure. Output that starts as JSON and does not parse is one.
+func bdListHasRows(output []byte) (bool, error) {
+	var rest []byte
+	for _, line := range bytes.Split(output, []byte("\n")) {
+		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("warning:")) {
+			rest = append(append(rest, line...), '\n')
+		}
+	}
+	rest = bytes.TrimSpace(rest)
+	if len(rest) == 0 || (rest[0] != '[' && rest[0] != '{') {
+		return false, nil
+	}
+	var issues []json.RawMessage
+	if err := json.Unmarshal(rest, &issues); err != nil {
+		return false, err
+	}
+	return len(issues) > 0, nil
 }
 
 // notifyWitnessOfCrashedPolecat notifies the witness when a polecat crash is detected.
@@ -3636,6 +3698,9 @@ func (d *Daemon) reapIdlePolecat(rigName, polecatName string, timeout, maxRuntim
 	// Only check sessions that are actually alive
 	alive, err := d.tmux.HasSession(sessionName)
 	if err != nil || !alive {
+		if err == nil {
+			d.forgetPromptIdle(sessionName)
+		}
 		return
 	}
 
@@ -3665,6 +3730,10 @@ func (d *Daemon) reapIdlePolecat(rigName, polecatName string, timeout, maxRuntim
 	if hb == nil {
 		return // No heartbeat file — can't determine state
 	}
+
+	// Observed on every pass, not only once the heartbeat is stale, so this
+	// wait and the heartbeat's run together.
+	promptIdleFor := d.notePromptIdle(sessionName, hb.Timestamp, d.tmux.IsIdle(sessionName), time.Now())
 
 	staleDuration := time.Since(hb.Timestamp)
 	if staleDuration < timeout {
@@ -3715,11 +3784,53 @@ func (d *Daemon) reapIdlePolecat(rigName, polecatName string, timeout, maxRuntim
 		// No hooked work + stale heartbeat — but check if the agent process
 		// is still actively running before reaping. A failed gt sling rollback
 		// can clear the hook while the agent is still working (GH#3342).
-		if d.tmux.IsAgentAlive(sessionName) {
+		//
+		// A live process sitting at its idle prompt is not working. That is
+		// every polecat kept alive after gt done: its process never exits, and
+		// for a remote backend the pane process is the launcher, which lives as
+		// long as the worker session does. One idle pane proves nothing (the
+		// prompt shows between tool calls), so it must have been idle on every
+		// pass for the whole timeout.
+		if d.tmux.IsAgentAlive(sessionName) && promptIdleFor < timeout {
 			return
 		}
 		d.killIdlePolecat(rigName, polecatName, sessionName, staleDuration, timeout, "working-no-hook")
 	}
+}
+
+// promptIdleRecord is one polecat session's unbroken run at the idle prompt.
+type promptIdleRecord struct {
+	since     time.Time
+	heartbeat time.Time
+}
+
+// notePromptIdle records one observation of a polecat's pane and reports how
+// long the pane has been at the idle prompt on every pass. A pass that sees it
+// busy, or a heartbeat written since the run began (the agent ran a gt
+// command), starts the run over.
+func (d *Daemon) notePromptIdle(sessionName string, heartbeat time.Time, idle bool, now time.Time) time.Duration {
+	d.promptIdleMu.Lock()
+	defer d.promptIdleMu.Unlock()
+	if !idle {
+		delete(d.promptIdle, sessionName)
+		return 0
+	}
+	rec, ok := d.promptIdle[sessionName]
+	if !ok || !rec.heartbeat.Equal(heartbeat) {
+		if d.promptIdle == nil {
+			d.promptIdle = map[string]promptIdleRecord{}
+		}
+		d.promptIdle[sessionName] = promptIdleRecord{since: now, heartbeat: heartbeat}
+		return 0
+	}
+	return now.Sub(rec.since)
+}
+
+// forgetPromptIdle drops a session's idle-prompt record.
+func (d *Daemon) forgetPromptIdle(sessionName string) {
+	d.promptIdleMu.Lock()
+	defer d.promptIdleMu.Unlock()
+	delete(d.promptIdle, sessionName)
 }
 
 // killIdlePolecat terminates an idle polecat session and cleans up.
@@ -3741,6 +3852,7 @@ func (d *Daemon) killIdlePolecat(rigName, polecatName, sessionName string, idleD
 
 	// Clean up heartbeat file
 	polecat.RemoveSessionHeartbeat(d.config.TownRoot, sessionName)
+	d.forgetPromptIdle(sessionName)
 
 	d.logger.Printf("Reaped idle polecat %s/%s — session killed, API slot freed", rigName, polecatName)
 

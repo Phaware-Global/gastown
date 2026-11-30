@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"context"
+	"database/sql"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,6 +50,10 @@ func reaperKillSwitchTown(t *testing.T, wispReaper string) *atomic.Int32 {
 		}
 	}()
 
+	oldApply := purgeWispsApply
+	purgeWispsApply = true
+	t.Cleanup(func() { purgeWispsApply = oldApply })
+
 	oldHost, oldPort, oldDB, oldDry, oldDelay := reaperHost, reaperPort, reaperDB, reaperDryRun, reaperDBDelay
 	reaperHost, reaperPort, reaperDB, reaperDryRun, reaperDBDelay = "127.0.0.1", ln.Addr().(*net.TCPAddr).Port, "hq", false, "0s"
 	t.Cleanup(func() {
@@ -72,7 +79,12 @@ var reaperWriteCmds = map[string]*cobra.Command{
 	"auto-close":         reaperAutoCloseCmd,
 	"close-orphan-steps": reaperCloseOrphanStepsCmd,
 	"run":                reaperRunCmd,
+	"purge-wisps":        reaperPurgeWispsCmd,
 }
+
+// purge-wisps exists to run with the daemon patrol off, so only
+// destructive=false stops it.
+func honorsPatrolOff(name string) bool { return name != "purge-wisps" }
 
 // The reaper CLI must refuse to write when the operator has switched the
 // patrol off, read live from mayor/daemon.json on every invocation.
@@ -82,6 +94,9 @@ func TestReaperWriteCommandsRefuseWhenKillSwitchOn(t *testing.T) {
 			{"destructive=false", `{"enabled":true,"destructive":false}`},
 			{"enabled=false", `{"enabled":false}`},
 		} {
+			if tc.label == "enabled=false" && !honorsPatrolOff(name) {
+				continue
+			}
 			t.Run(name+"/"+tc.label, func(t *testing.T) {
 				conns := reaperKillSwitchTown(t, tc.cfg)
 				if err := cmd.RunE(cmd, nil); err == nil {
@@ -115,7 +130,7 @@ func TestReaperDryRunAllowedWhenKillSwitchOn(t *testing.T) {
 	for name, cmd := range reaperWriteCmds {
 		t.Run(name, func(t *testing.T) {
 			conns := reaperKillSwitchTown(t, `{"enabled":true,"destructive":false}`)
-			reaperDryRun = true
+			reaperDryRun, purgeWispsApply = true, false
 			_ = cmd.RunE(cmd, nil)
 			if !waitForConns(conns, 1, 2*time.Second) {
 				t.Error("dry-run was blocked by the kill switch")
@@ -176,6 +191,9 @@ func writeTownSettings(t *testing.T, body string) {
 // daemon.json enables it, matching the daemon's isPatrolActive.
 func TestReaperWriteCommandsRefuseWhenTownDisablesWispReaper(t *testing.T) {
 	for name, cmd := range reaperWriteCmds {
+		if !honorsPatrolOff(name) {
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
 			conns := reaperKillSwitchTown(t, `{"enabled":true,"destructive":true}`)
 			writeTownSettings(t, `{"disabled_patrols":["doctor_dog","wisp_reaper"]}`)
@@ -210,5 +228,49 @@ func TestReaperRefusesWhenTownSettingsUnparseable(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if n := conns.Load(); n != 0 {
 		t.Errorf("%d Dolt connections made with unreadable town settings", n)
+	}
+}
+
+func TestPurgeWispsRunsWithPatrolOff(t *testing.T) {
+	for _, tc := range []struct{ label, cfg, settings string }{
+		{"enabled=false", `{"enabled":false}`, ""},
+		{"disabled_patrols", `{"enabled":false}`, `{"disabled_patrols":["wisp_reaper"]}`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			conns := reaperKillSwitchTown(t, tc.cfg)
+			if tc.settings != "" {
+				writeTownSettings(t, tc.settings)
+			}
+			_ = reaperPurgeWispsCmd.RunE(reaperPurgeWispsCmd, nil)
+			if !waitForConns(conns, 1, 2*time.Second) {
+				t.Error("purge-wisps was blocked by a patrol that is merely off")
+			}
+		})
+	}
+}
+
+// The switch is re-read before each batch, so it also stops a running purge.
+// An unreadable one fails closed.
+func TestPurgeWispsKillSwitchStopsARunningPurge(t *testing.T) {
+	reaperKillSwitchTown(t, `{"enabled":false}`)
+	town, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy := func(context.Context, *sql.DB) error { return nil }
+	check := purgeWispsKillSwitch(town, healthy)
+	if err := check(context.Background(), nil); err != nil {
+		t.Fatalf("switch off: %v", err)
+	}
+	for name, cfg := range map[string]string{
+		"destructive": `{"patrols":{"wisp_reaper":{"enabled":false,"destructive":false}}}`,
+		"parse":       "{not json",
+	} {
+		if err := os.WriteFile(filepath.Join("mayor", "daemon.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := check(context.Background(), nil); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: err = %v, want a refusal", name, err)
+		}
 	}
 }

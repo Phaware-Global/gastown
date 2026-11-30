@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -169,7 +170,7 @@ func TestForcedPortRefusesDoltSubcommands(t *testing.T) {
 	for _, command := range commands {
 		t.Run(command.Name(), func(t *testing.T) {
 			town, toolLog := fakeDoltTown(t)
-			t.Setenv(doltport.ForceEnv, strconv.Itoa(deadPort(t)))
+			forcePort(t, strconv.Itoa(deadPort(t)))
 			before := treeDigest(t, town)
 
 			args := strings.Fields(strings.TrimPrefix(command.CommandPath(), "gt "))
@@ -214,7 +215,7 @@ func TestForcedPortStatusReportsForcedPort(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			town, _ := fakeDoltTown(t)
 			port := tc.port(t)
-			t.Setenv(doltport.ForceEnv, strconv.Itoa(port))
+			forcePort(t, strconv.Itoa(port))
 
 			if err := checkForcedDoltPort(doltStatusCmd); err != nil {
 				t.Fatalf("status refused: %v", err)
@@ -240,7 +241,7 @@ func TestForcedPortStatusReportsForcedPort(t *testing.T) {
 func TestForcedPortHealthReportsForcedPort(t *testing.T) {
 	town, _ := fakeDoltTown(t)
 	port := listeningPort(t)
-	t.Setenv(doltport.ForceEnv, strconv.Itoa(port))
+	forcePort(t, strconv.Itoa(port))
 	// The state file a health check would otherwise take its port from.
 	if state, err := doltserver.LoadState(town); err != nil || state.Port != townStatePort {
 		t.Fatalf("fake state = %+v, %v", state, err)
@@ -284,5 +285,51 @@ func TestForcedPortHealthReportsForcedPort(t *testing.T) {
 	}
 	if report["server"].(map[string]any)["forced_port"] != true {
 		t.Errorf("forced_port is not set: %s", out)
+	}
+}
+
+// gt maintain backs up the town's data directory and then flattens whatever
+// server the forced port names, so it may not run.
+func TestForcedPortRefusesMaintain(t *testing.T) {
+	town, toolLog := fakeDoltTown(t)
+	forcePort(t, strconv.Itoa(deadPort(t)))
+	force := maintainForce
+	t.Cleanup(func() { maintainForce = force; rootCmd.SetArgs(nil) })
+	before := treeDigest(t, town)
+
+	rootCmd.SetArgs([]string{"maintain", "--force"})
+	_, err := captureOutput(t, rootCmd.Execute)
+
+	if err == nil || !strings.Contains(err.Error(), "refused while "+doltport.ForceEnv) {
+		t.Errorf("gt maintain --force = %v, want a refusal naming %s", err, doltport.ForceEnv)
+	}
+	if after := treeDigest(t, town); !maps.Equal(before, after) {
+		t.Errorf("the town changed: %v", after)
+	}
+	if calls, err := os.ReadFile(toolLog); err == nil {
+		t.Errorf("tools were run:\n%s", calls)
+	}
+}
+
+// gt up and gt mayor start the daemon through ensureDaemon.
+func TestForcedPortRefusesEnsureDaemon(t *testing.T) {
+	town, _ := fakeDoltTown(t)
+	forcePort(t, strconv.Itoa(deadPort(t)))
+	started := filepath.Join(t.TempDir(), "started")
+	stub := filepath.Join(t.TempDir(), "gt")
+	if err := os.WriteFile(stub, []byte(fmt.Sprintf("#!/bin/sh\n: >%q\n", started)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	executable := daemonExecutable
+	t.Cleanup(func() { daemonExecutable = executable })
+	daemonExecutable = func() (string, error) { return stub, nil }
+
+	err := ensureDaemon(town)
+
+	if err == nil || !strings.Contains(err.Error(), "refused while "+doltport.ForceEnv) {
+		t.Errorf("ensureDaemon = %v, want a refusal naming %s", err, doltport.ForceEnv)
+	}
+	if _, err := os.Stat(started); err == nil {
+		t.Error("a daemon process was started")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
@@ -164,6 +165,12 @@ func NewDoltServerManager(townRoot string, config *DoltServerConfig, logger func
 	if config == nil {
 		config = DefaultDoltServerConfig(townRoot)
 	}
+	if port, ok := doltport.Forced(); ok {
+		// A copy: the caller's config is the town's recorded one.
+		forced := *config
+		forced.Port, forced.Host = port, doltport.Host
+		config = &forced
+	}
 	return &DoltServerManager{
 		config:   config,
 		townRoot: townRoot,
@@ -217,8 +224,12 @@ func (m *DoltServerManager) IsEnabled() bool {
 	return m.config != nil && m.config.Enabled
 }
 
-// IsExternal returns whether the Dolt server is externally managed.
+// IsExternal returns whether the Dolt server is externally managed, as it is
+// under a forced port: its health is checked and its lifecycle left alone.
 func (m *DoltServerManager) IsExternal() bool {
+	if _, forced := doltport.Forced(); forced {
+		return true
+	}
 	return m.config != nil && m.config.External
 }
 
@@ -923,6 +934,9 @@ behavior:
 
 // Start starts the Dolt SQL server.
 func (m *DoltServerManager) Start() error {
+	if err := doltport.Refuse("starting the Dolt server"); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.startLocked()
@@ -1021,6 +1035,9 @@ func (m *DoltServerManager) startLocked() error {
 
 // Stop stops the Dolt SQL server.
 func (m *DoltServerManager) Stop() error {
+	if err := doltport.Refuse("stopping the Dolt server"); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopLocked()

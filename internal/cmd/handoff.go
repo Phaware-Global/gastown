@@ -921,6 +921,7 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 	// Propagate GT_ROOT so subsequent handoffs can use it as fallback
 	// when cwd-based detection fails (broken state recovery)
 	envMap["GT_ROOT"] = townRoot
+	envMap["GT_TOWN_ROOT"] = townRoot
 
 	// Preserve GT_AGENT across handoff so agent override persists
 	if currentAgent != "" {

@@ -238,9 +238,10 @@ gt reviewer prompt adversarial --pr <N> --sha <head-sha> --round 1 > prompt-adve
 gt reviewer prompt security    --pr <N> --sha <head-sha> --round 1 > prompt-security.txt
 #   → launch one subagent per prompt IN PARALLEL; each returns a PerspectiveResult JSON
 #     saved to perspective-<name>.json
-gt reviewer consolidate perspective-*.json --sha <head-sha> --out findings.json
+gt reviewer consolidate perspective-*.json --sha <head-sha> [--edits edits.json] --out findings.json
 # Findings outside the PR diff are demoted to non-blocking. The diff base is
-# derived automatically; --base-sha <merge-base> overrides it.
+# derived automatically; --base-sha <merge-base> overrides it, and needs
+# --base-reason (shown in the review) when it differs from the derived one.
 gt reviewer post --pr <N> --findings findings.json # the ONLY sanctioned posting path
 gt reviewer done                                    # clear state + self-terminate the session
 ```
@@ -274,6 +275,15 @@ PR, commit, prompt and result hashes, start and end times) to
 result's sha256. A failed pass leaves neither. The review
 sequence above does not depend on this command, and nothing checks the receipts.
 
+The coordinator never edits raw results. Changes go in `consolidate --edits
+<file>` (`gt reviewer consolidate --help` shows the shape): drop with a reason,
+merge, reword, add a note, re-anchor, shorten a verdict, drop an opportunity.
+A merge stays within one file, and edits that would lower a kept finding's
+severity are refused. Each enabled perspective supplies exactly one result. HTML
+in your text posts as literal text.
+Every consolidated finding names its raw ids. The body lists dropped findings
+with reasons, and labels reworded and added text as the reviewer's.
+
 ### Findings JSON shape (consumed by `gt reviewer post`)
 
 ```json
@@ -286,7 +296,8 @@ sequence above does not depend on this command, and nothing checks the receipts.
       "priority": "high", "perspective": "adversarial",
       "title": "one-line summary",
       "body": "explanation with codegraph evidence",
-      "suggestion": "concrete change"
+      "suggestion": "concrete change",
+      "sources": ["adversarial:1"]
     }
   ]
 }
@@ -353,10 +364,25 @@ are the PR author's. The session is launched so that none of them configure it:
 - `--setting-sources user`: the checkout's `.claude/settings.json` and
   `.claude/settings.local.json`, and its project commands, agents and skills,
   are not loaded.
-- `--strict-mcp-config` with `--mcp-config` naming only the codegraph server:
+- `--strict-mcp-config` with `--mcp-config` naming the codegraph server:
   `.mcp.json` is ignored, and so are MCP servers from user settings and plugins.
-  To give the reviewer others, set `--strict-mcp-config --mcp-config
-  /absolute/path.json` in its agent's `args`.
+  To give the reviewer others, set `--mcp-config /absolute/path.json` in its
+  agent's `args`; they are added to codegraph. The reviewer refuses to start if
+  that file cannot be read as JSON or defines a server named `codegraph`. Give
+  each server an absolute `command`: a bare or relative one is looked up from
+  the checkout.
+
+So that the checkout cannot choose which programs run:
+
+- The codegraph server is started as `gt reviewer codegraph-mcp`, which runs
+  codegraph and its Node by absolute path (never a version-manager shim) with
+  secret variables removed.
+- The agent binary, and the program of any `exec_wrapper`, are resolved to
+  absolute paths before launch. Later words of a wrapper are not.
+- `MISE_IGNORED_CONFIG_PATHS` includes the reviewer checkout, so mise shims for
+  `go`, `node` and the like ignore its `mise.toml` and version files. The
+  checkout is listed with symlinks resolved too, as mise matches physical paths. Other
+  version managers, and relative `PATH` entries, are not covered.
 
 The reviewer refuses to start, naming the reason, if its agent is not Claude
 Code, or if the agent's command or arguments would let the checkout back in
