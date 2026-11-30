@@ -420,11 +420,24 @@ func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
 	t.Cleanup(func() { _ = launcher.Close(); _ = wk.Close() })
 	c := &connState{codec: sockproto.NewCodec(wk), nc: wk}
 	sess := &session{}
+	streamDone := make(chan struct{})
 	go func() {
+		defer close(streamDone)
 		_ = svc.streamExec(context.Background(), c, sess,
 			&sockproto.Message{Session: "s", Argv: []string{"sh", "-c", "while :; do echo 0123456789012345678901234567890123456789; done"},
 				TTY: true, Cols: 80, Rows: 24}, t.TempDir(), "", "")
 	}()
+	// The stream writes under the state directory until it returns, so it must
+	// be gone before the test's temporary directories are removed.
+	t.Cleanup(func() {
+		_ = launcher.Close()
+		_ = wk.Close()
+		select {
+		case <-streamDone:
+		case <-time.After(30 * time.Second):
+			t.Error("the exec stream never returned")
+		}
+	})
 	var x *agentExec
 	require.Eventually(t, func() bool {
 		svc.mu.Lock()
