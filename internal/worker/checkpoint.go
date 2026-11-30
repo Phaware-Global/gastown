@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/util"
 )
 
 // Checkpointer implements the continuous work-checkpoint protocol
@@ -47,16 +49,35 @@ type Checkpointer struct {
 	lastTree string // tree hash of the last checkpoint taken (skip no-ops)
 }
 
+const defaultGitTimeout = 2 * time.Minute
+
 // git runs a git command in the worktree with optional extra env, returning
 // trimmed stdout.
+//
+// Every command is time-bounded: the agent owns the worktree, and a FIFO at a
+// path git opens (.gitattributes, say) blocks it until something writes.
 func (c *Checkpointer) git(ctx context.Context, extraEnv []string, args ...string) (string, error) {
+	timeout := c.GitTimeout
+	if timeout <= 0 {
+		timeout = defaultGitTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
+	// A canceled command takes its transport helpers with it (SIGTERM first,
+	// so git removes its lock files), and WaitDelay stops one that escapes the
+	// group from holding the output pipes open.
+	util.SetGracefulProcessGroup(cmd, time.Second)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = c.Worktree
 	cmd.Env = append(os.Environ(), extraEnv...)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = fmt.Errorf("%w (%w)", ctxErr, err)
+		}
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil
