@@ -231,7 +231,7 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 	// Other partial failures exit zero; a rolled-back spawn must not, because
 	// its "spawned" line reads as success.
 	if rolledBack > 0 {
-		fmt.Printf("%s SLING FAILED: %d of %d beads rolled back after session start failed\n",
+		fmt.Printf("%s SLING FAILED: %d of %d beads failed session start; rollback attempted (see warnings above)\n",
 			style.ErrorPrefix, rolledBack, len(beadIDs))
 		return fmt.Errorf("batch sling: %d of %d sessions failed to start: %w", rolledBack, len(beadIDs), lastRollback)
 	}

@@ -16,7 +16,7 @@ const (
 var ansiEscapeRE = regexp.MustCompile("\x1b\\[[0-9;]*[A-Za-z]")
 
 // FailureLog renders a failed command for a line-oriented log. summary is the
-// exit status and the last error line. lines is the command's output with each
+// exit status and the last error, joined with its continuation lines. lines is the command's output with each
 // line tagged "error:", "warning:" or "output:", without cobra's usage text.
 //
 // The first line of a command's output is often an unrelated warning, so no
@@ -41,7 +41,8 @@ func FailureLog(err error, output string) (summary string, lines []string) {
 			lastWarning = line
 			lines = append(lines, "warning: "+trimLabel(line, "warning:"))
 		case inError:
-			lastError = line
+			// The cause may be this line or an earlier one, with this a hint.
+			lastError += " " + line
 			lines = append(lines, "error: "+line)
 		default:
 			lastOutput = line

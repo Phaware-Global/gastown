@@ -1214,7 +1214,7 @@ func (e *sessionRollbackError) Unwrap() error { return e.cause }
 // returns its error. Call it after the rollback: the spawn success lines are
 // already on stdout, and this must be what stdout ends on.
 func reportSessionRollback(polecatName, beadID string, cause error) error {
-	fmt.Printf("%s SLING FAILED: %s was not dispatched; polecat %s was rolled back: %v\n",
+	fmt.Printf("%s SLING FAILED: %s was not dispatched; rollback of polecat %s attempted (see warnings above): %v\n",
 		style.ErrorPrefix, beadID, polecatName, cause)
 	return &sessionRollbackError{cause: cause}
 }
