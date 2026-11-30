@@ -103,9 +103,10 @@ func TestDetectStalledPolecats_NoDialogIsNotReportedDismissed(t *testing.T) {
 	}
 }
 
-// A heartbeat written after the startup window means the agent got past
-// startup, however quiet its pane is now.
-func TestDetectStalledPolecats_ActivityAfterStartupIsNotAStall(t *testing.T) {
+// stalledWithHeartbeat runs stall detection on a quiet session, created an hour
+// ago, whose heartbeat was written sinceCreation later with the given context.
+func stalledWithHeartbeat(t *testing.T, sinceCreation time.Duration, context string) (string, []StalledResult) {
+	t.Helper()
 	keys := installFakeTmuxQuietAgent(t, fakeTrustDialog, noSuchPID)
 	root := onePolecatTown(t)
 	initRegistryFromTownRoot(root)
@@ -114,16 +115,32 @@ func TestDetectStalledPolecats_ActivityAfterStartupIsNotAStall(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	stamp := time.Now().Add(-2 * polecat.SessionHeartbeatStaleThreshold).UTC().Format(time.RFC3339)
-	hb := fmt.Sprintf(`{"timestamp":%q,"state":"working"}`, stamp)
+	stamp := time.Now().Add(-time.Hour + sinceCreation).UTC().Format(time.RFC3339)
+	hb := fmt.Sprintf(`{"timestamp":%q,"state":"working","context":%q}`, stamp, context)
 	if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(hb), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	res := DetectStalledPolecats(root, "testrig")
+	return keys(), res.Stalled
+}
 
-	if keys() != "" || len(res.Stalled) != 0 {
-		t.Errorf("keys = %q, stalled = %+v, want neither", keys(), res.Stalled)
+// A heartbeat of the agent's own, written after the startup window, means it got
+// past startup, however quiet its pane is now.
+func TestDetectStalledPolecats_ActivityAfterStartupIsNotAStall(t *testing.T) {
+	keys, stalled := stalledWithHeartbeat(t, 5*time.Minute, "")
+
+	if keys != "" || len(stalled) != 0 {
+		t.Errorf("keys = %q, stalled = %+v, want neither", keys, stalled)
+	}
+}
+
+// A slow spawn writes its heartbeat long after creation even if the agent hung.
+func TestDetectStalledPolecats_LateSpawnHeartbeatIsStillAStall(t *testing.T) {
+	_, stalled := stalledWithHeartbeat(t, 200*time.Second, polecat.SpawnHeartbeatContext)
+
+	if len(stalled) != 1 {
+		t.Errorf("stalled = %+v, want one", stalled)
 	}
 }
 
@@ -165,29 +182,40 @@ func TestDetectZombiePolecats_NoKeystrokesWithholdsNudge(t *testing.T) {
 	}
 }
 
-func TestDiscoverCompletions_NoKeystrokesRecordsWithoutNudging(t *testing.T) {
-	keys := installFakeTmuxQuietAgent(t, "❯ \n", noSuchPID)
-	bd, _ := mockBd(
-		func(args []string) (string, error) {
-			switch {
-			case args[0] == "show" && args[1] == "gt-mr":
-				return `[{"id":"gt-mr","status":"open"}]`, nil
-			case args[0] == "show":
-				return `[{"description":"role_type: polecat\nexit_type: COMPLETED\nmr_id: gt-mr\nbranch: b\ncompletion_time: 2026-01-01T00:00:00Z"}]`, nil
-			case args[0] == "create":
-				return `{"id":"gt-wisp"}`, nil
+// Clearing the metadata or creating a wisp under a hold would lose the nudges.
+func TestDiscoverCompletions_NoKeystrokesLeavesCompletionForLaterScan(t *testing.T) {
+	for name, mrLine := range map[string]string{"merge-ready": "mr_id: gt-mr\n", "idle": ""} {
+		t.Run(name, func(t *testing.T) {
+			keys := installFakeTmuxQuietAgent(t, "❯ \n", noSuchPID)
+			var writes []string
+			bd, _ := mockBd(
+				func(args []string) (string, error) {
+					switch args[0] {
+					case "show":
+						return `[{"description":"role_type: polecat\nexit_type: COMPLETED\n` + strings.ReplaceAll(mrLine, "\n", `\n`) + `branch: b\ncompletion_time: 2026-01-01T00:00:00Z"}]`, nil
+					case "create":
+						writes = append(writes, args[0])
+						return `{"id":"gt-wisp"}`, nil
+					}
+					return "[]", nil
+				},
+				func(args []string) error {
+					writes = append(writes, args[0])
+					return nil
+				},
+			)
+
+			res := DiscoverCompletionsWithOptions(bd, onePolecatTown(t), "testrig", nil, DiscoverCompletionsOptions{NoKeystrokes: true})
+
+			if got := keys(); got != "" {
+				t.Errorf("keys sent under report-only: %q", got)
 			}
-			return "[]", nil
-		},
-		func([]string) error { return nil },
-	)
-
-	res := DiscoverCompletionsWithOptions(bd, onePolecatTown(t), "testrig", nil, DiscoverCompletionsOptions{NoKeystrokes: true})
-
-	if got := keys(); got != "" {
-		t.Errorf("keys sent under report-only: %q", got)
-	}
-	if len(res.Discovered) != 1 || !strings.Contains(res.Discovered[0].Action, "nudge withheld") {
-		t.Errorf("discovered = %+v, want one with its nudge withheld", res.Discovered)
+			if len(writes) != 0 {
+				t.Errorf("bead writes under hold: %q", writes)
+			}
+			if len(res.Discovered) != 1 || res.Discovered[0].Error == nil || !strings.HasPrefix(res.Discovered[0].Action, "completion-withheld") {
+				t.Errorf("discovered = %+v, want one withheld", res.Discovered)
+			}
+		})
 	}
 }

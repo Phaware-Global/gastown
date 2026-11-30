@@ -61,6 +61,7 @@ requests.
 
 While <town>/deacon/HOLD_ZOMBIE_RESTART exists, the scan runs as with
 --no-restart and also sends no keystrokes: no stall dismissal and no nudges.
+Completions that would need a nudge are left for a scan after the hold.
 Zombie mail (--notify) is delivered without waking the recipient. The output
 says the hold is active.
 

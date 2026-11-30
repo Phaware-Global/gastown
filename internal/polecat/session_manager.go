@@ -729,7 +729,7 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 
 	// Touch initial heartbeat so liveness detection works from the start (gt-qjtq).
 	// Subsequent touches happen on every gt command via persistentPreRun.
-	TouchSessionHeartbeat(townRoot, sessionID)
+	TouchSessionHeartbeatWithState(townRoot, sessionID, HeartbeatWorking, SpawnHeartbeatContext, "")
 
 	// Stream polecat's Claude Code JSONL conversation log to VictoriaLogs (opt-in).
 	if os.Getenv("GT_LOG_AGENT_OUTPUT") == "true" && os.Getenv("GT_OTEL_LOGS_URL") != "" {

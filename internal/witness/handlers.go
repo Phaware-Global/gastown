@@ -786,12 +786,6 @@ func shouldNotifyMayorSlotOpen(workDir, rigName, polecatName string) (bool, stri
 // Prefers nudge per communication hygiene, falls back to mail if nudge
 // can't reach the Mayor (e.g., ACP session, no tmux). (GH#2727)
 func notifyMayorSlotOpen(workDir, rigName, polecatName, exitType string) {
-	announceSlotOpen(workDir, rigName, polecatName, exitType, false)
-}
-
-// announceSlotOpen is notifyMayorSlotOpen; with noKeystrokes it emits the
-// channel event only, with no nudge and no mail that would nudge.
-func announceSlotOpen(workDir, rigName, polecatName, exitType string, noKeystrokes bool) {
 	townRoot, _ := workspace.Find(workDir)
 	if townRoot == "" {
 		return
@@ -832,9 +826,6 @@ func announceSlotOpen(workDir, rigName, polecatName, exitType string, noKeystrok
 		"polecat=" + polecatName,
 		"exit=" + exitType,
 	})
-	if noKeystrokes {
-		return
-	}
 
 	// Try nudge first — lightweight, no Dolt commit.
 	mayorSession := session.MayorSessionName()
@@ -2476,8 +2467,8 @@ type DetectStalledPolecatsResult struct {
 //   - It is older than StartupStallThreshold (90s)
 //   - Its last tmux activity is older than StartupActivityGrace (60s)
 //
-// A session with a running shell command, or a heartbeat written after the
-// startup window, got past startup and is not stalled.
+// A session with a running shell command, or a heartbeat of the agent's own
+// written after the startup window, got past startup and is not stalled.
 //
 // When a startup stall is detected, DismissStartupDialogsBlind is called to
 // dismiss known blocking dialogs (workspace trust, bypass permissions). It reads
@@ -2577,8 +2568,10 @@ func DetectStalledPolecatsWithOptions(workDir, rigName string, opts DetectStalle
 		if activityAge < activityGrace {
 			continue // Recent activity — agent is making progress
 		}
-		// The spawner writes one heartbeat; a later one is the agent's own.
-		if hb != nil && hb.Timestamp.Sub(time.Unix(createdUnix, 0)) > stallThreshold {
+		// The spawner's write can land well past the window even when the agent
+		// is hung, so it does not count.
+		if hb != nil && hb.Context != polecat.SpawnHeartbeatContext &&
+			hb.Timestamp.Sub(time.Unix(createdUnix, 0)) > stallThreshold {
 			continue
 		}
 		if t.HasRunningShellCommand(sessionName) {
@@ -2620,7 +2613,7 @@ type CompletionDiscovery struct {
 	MRFailed       bool
 	PushFailed     bool // True when branch push to origin failed (gas-556)
 	CompletionTime string
-	noKeystrokes   bool   // route without nudging any session
+	noKeystrokes   bool   // leave anything that would nudge for a later scan
 	Action         string // What was done: "merge-ready-sent", "acknowledged-idle", "phase-complete"
 	WispCreated    string // ID of cleanup wisp if created
 	Error          error
@@ -2656,7 +2649,8 @@ func DiscoverCompletions(bd *BdCli, workDir, rigName string, router *mail.Router
 
 // DiscoverCompletionsOptions tunes DiscoverCompletions.
 type DiscoverCompletionsOptions struct {
-	// NoKeystrokes routes completions without nudging any session.
+	// NoKeystrokes nudges no session: a completion that would is left unrouted,
+	// its metadata kept for a later scan.
 	NoKeystrokes bool
 }
 
@@ -2759,8 +2753,7 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 			discovery.Action = fmt.Sprintf("push-failed-recovery-needed (branch=%s issue=%s) — %s",
 				a.Branch, payload.IssueID, a.Reason)
 			if discovery.noKeystrokes {
-				// Keeps the completion metadata, so a later scan nudges.
-				discovery.Error = errors.New("mayor nudge withheld; completion metadata kept")
+				withholdCompletion(discovery)
 				return
 			}
 			notifyMayorPushFailed(workDir, payload.PolecatName, a.Branch, payload.IssueID, a.Reason)
@@ -2768,6 +2761,13 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 		}
 		payload.PushFailed = false
 		payload.Branch = a.deliveredBranch()
+	}
+
+	// Every route below nudges, and clearing the metadata would lose the nudge.
+	if discovery.noKeystrokes {
+		discovery.Action = fmt.Sprintf("completion-withheld (exit=%s)", payload.Exit)
+		withholdCompletion(discovery)
+		return
 	}
 
 	hasMR := false
@@ -2803,20 +2803,17 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 		}
 
 		// Nudge refinery to check merge queue (no permanent mail needed).
-		if discovery.noKeystrokes {
-			discovery.Action = fmt.Sprintf("merge-ready, refinery nudge withheld (MR=%s, wisp=%s)", payload.MRID, wispID)
-		} else {
-			townRoot, _ := workspace.Find(workDir)
-			if nudgeErr := nudgeRefinery(townRoot, rigName); nudgeErr != nil {
-				if discovery.Error == nil {
-					discovery.Error = fmt.Errorf("nudging refinery: %w (non-fatal)", nudgeErr)
-				}
+		townRoot, _ := workspace.Find(workDir)
+		if nudgeErr := nudgeRefinery(townRoot, rigName); nudgeErr != nil {
+			if discovery.Error == nil {
+				discovery.Error = fmt.Errorf("nudging refinery: %w (non-fatal)", nudgeErr)
 			}
-			discovery.Action = fmt.Sprintf("merge-ready-nudged (MR=%s, wisp=%s)", payload.MRID, wispID)
 		}
 
+		discovery.Action = fmt.Sprintf("merge-ready-nudged (MR=%s, wisp=%s)", payload.MRID, wispID)
+
 		// Notify Mayor that a slot is open even with pending MR — polecat is idle. (GH#2727)
-		announceSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit, discovery.noKeystrokes)
+		notifyMayorSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit)
 		return
 	}
 
@@ -2824,7 +2821,13 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 	discovery.Action = fmt.Sprintf("acknowledged-idle (exit=%s)", payload.Exit)
 
 	// Notify Mayor that a slot is open (bead-based discovery path). (GH#2727)
-	announceSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit, discovery.noKeystrokes)
+	notifyMayorSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit)
+}
+
+// withholdCompletion marks a completion as unprocessed, which keeps its
+// metadata so a later scan routes it.
+func withholdCompletion(discovery *CompletionDiscovery) {
+	discovery.Error = errors.New("nudge withheld; completion metadata kept")
 }
 
 // agentBeadSnapshot holds all fields from a single bd show --json call for an agent bead.
