@@ -31,6 +31,11 @@ type outRing struct {
 	hold    bool
 	reading bool
 	readPos uint64
+
+	// onHold, when set, is called with readPos each time append is about to
+	// wait for the reader — a test seam. It runs under mu, so it must not call
+	// back into the ring. nil in production.
+	onHold func(readPos uint64)
 }
 
 type ringChunk struct {
@@ -56,6 +61,9 @@ func (r *outRing) append(t sockproto.FrameType, p []byte) {
 	for len(p) > 0 && !r.closed {
 		n := min(len(p), r.max)
 		for r.hold && r.reading && !r.closed && r.readPos+uint64(r.max) < r.total+uint64(n) {
+			if r.onHold != nil {
+				r.onHold(r.readPos)
+			}
 			r.cond.Wait()
 		}
 		r.chunks = append(r.chunks, ringChunk{t: t, b: append([]byte(nil), p[:n]...)})

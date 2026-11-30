@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -465,6 +466,55 @@ func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
 		t.Fatal("the end routine never returned")
 	}
 	assert.False(t, pidAlive(pid), "the agent must be gone and reaped")
+}
+
+// TestExec_OutputBeforeServeIsNotDropped: the agent's output pumps start
+// before the launcher's stream begins copying. With detach timeout 0, output
+// past the ring's size in that window must wait for the stream: dropping it
+// makes the stream fall behind, which cancels the agent.
+func TestExec_OutputBeforeServeIsNotDropped(t *testing.T) {
+	svc, err := New(Config{
+		WorkerID:   "test-worker",
+		Token:      "t0k",
+		StateDir:   filepath.Join(t.TempDir(), "state"),
+		ProxyURL:   "http://127.0.0.1:1", // never dialed
+		ExecBuffer: 4096,
+	})
+	require.NoError(t, err)
+	held := make(chan struct{})
+	var heldOnce sync.Once
+	svc.execHoldHook = func(uint64) { heldOnce.Do(func() { close(held) }) }
+
+	launcher, wk := net.Pipe()
+	t.Cleanup(func() { _ = launcher.Close(); _ = wk.Close() })
+	c := &connState{codec: sockproto.NewCodec(wk), nc: wk}
+	x, err := svc.registerExec(c, &session{}, "s", "")
+	require.NoError(t, err)
+	st := x.stream
+	require.NoError(t, x.start(c, &sockproto.Message{Session: "s", Argv: []string{"sh", "-c", "seq 1 20000"}},
+		t.TempDir(), ""))
+	t.Cleanup(func() { _ = x.end() })
+
+	// serve is held back until the output has overrun the buffer: the pump is
+	// waiting, or (were bytes being dropped) the agent has run to completion.
+	select {
+	case <-held:
+	case <-x.drained:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the agent's output never filled the buffer")
+	}
+
+	got := drainStreamAsync(sockproto.NewCodec(launcher))
+	require.NoError(t, x.serve(context.Background(), c, st), "the agent must not be canceled")
+	res := <-got
+	require.NoError(t, res.err)
+	assert.Equal(t, 0, res.code)
+	var want strings.Builder
+	for i := 1; i <= 20000; i++ {
+		fmt.Fprintln(&want, i)
+	}
+	assert.Equal(t, want.Len(), len(res.stdout), "no output may be lost")
+	assert.True(t, want.String() == res.stdout, "the output must arrive intact and in order")
 }
 
 // A negative detach timeout means what 0 means, everywhere.
