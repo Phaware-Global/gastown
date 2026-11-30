@@ -178,7 +178,9 @@ func (s *Service) handleAttach(ctx context.Context, c *connState, m *sockproto.M
 		}
 		ready = sess.summary.State == "ready"
 		if sess.workEnv != nil {
-			container = sess.workEnv.ContainerName()
+			// The ID docker printed for THIS session's container, never the
+			// per-polecat name, which every later session of the polecat reuses.
+			container = sess.workEnv.ContainerID()
 		}
 		// The agent's control-plane URL is the worker's OWN session relay — the
 		// only endpoint that carries this polecat's identity to the proxy. The
@@ -212,328 +214,86 @@ func (s *Service) handleAttach(ctx context.Context, c *connState, m *sockproto.M
 	}
 }
 
-// streamExec builds and runs the agent process, piping stdio over frames.
+// streamExec attaches this connection to the session's agent: it registers a
+// new exec with the session (ending a detached predecessor first), starts the
+// agent, and serves the stream until the agent's exit is delivered or the
+// stream faults.
 func (s *Service) streamExec(ctx context.Context, c *connState, sess *session, m *sockproto.Message, worktree, container, proxyURL string) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	// Register this exec with the session so a concurrent teardown/shutdown on
-	// ANOTHER connection kills the agent instead of deleting its worktree from
-	// under a still-running process (§6). Registration also serializes attaches:
-	// a second launcher must not start a SECOND agent on the same worktree, and
-	// an attach racing a teardown must not start one at all.
-	s.mu.Lock()
-	switch {
-	case sess.tearingDown:
-		s.mu.Unlock()
-		_ = c.writeExit(125)
-		return fmt.Errorf("session %s is being torn down", m.Session)
-	case sess.execCancel != nil:
-		s.mu.Unlock()
-		_ = c.writeFrame(sockproto.FrameStderr, []byte("gt-worker-client: session already has an attached agent\n"))
-		_ = c.writeExit(125)
-		return fmt.Errorf("session %s already has an attached exec", m.Session)
-	}
-	sess.execCancel = cancel
-	s.mu.Unlock()
-	var unregisterOnce sync.Once
-	unregister := func() {
-		unregisterOnce.Do(func() {
-			s.mu.Lock()
-			sess.execCancel = nil
-			s.mu.Unlock()
-		})
-	}
-	defer unregister()
-
-	cmd, err := s.execCommand(ctx, m, worktree, container, proxyURL)
+	x, err := s.registerExec(c, sess, m.Session, container)
 	if err != nil {
-		// Report the failure as a non-zero exit so the launcher (and the pane)
-		// terminate rather than hanging on a stream that never produces frames.
-		_ = c.writeFrame(sockproto.FrameStderr, []byte("gt-worker-client: "+err.Error()+"\n"))
-		_ = c.writeExit(126)
 		return err
 	}
-
-	// A TTY is what an interactive agent needs to start at all (see pty.go), so
-	// the launcher asks for one and the worker allocates it. Without the
-	// request — a non-tty pane, a scripted attach — plain pipes keep the
-	// separate stdout/stderr the framing can carry.
-	var (
-		tty    *ptySession
-		stdin  io.WriteCloser
-		stdout io.Reader
-		stderr io.Reader
-	)
-	if m.TTY {
-		initial := &sockproto.Resize{Cols: m.Cols, Rows: m.Rows}
-		// container != "" means the pty is plumbing to the docker client rather
-		// than the agent's own terminal.
-		tty, err = startPTY(cmd, initial, container != "")
-		if err != nil && container != "" {
-			// startPTY killed what it started — but in container mode that is the
-			// docker CLIENT, not the agent, and the in-container process survives
-			// its client. Terminate everything in the container except PID 1 (the
-			// same move its idle entrypoint makes on TERM), or the session slot is
-			// released while an agent still runs on the worktree.
-			kctx, kcancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if _, kerr := exec.CommandContext(kctx, "docker", "exec", "-u", "0", container,
-				"/bin/sh", "-c", "kill -TERM -1").CombinedOutput(); kerr != nil {
-				s.log.Warn("could not terminate in-container processes after a failed pty start",
-					"session", m.Session, "container", container, "err", kerr)
-			}
-			kcancel()
+	st := x.stream
+	if err := x.start(c, m, worktree, proxyURL); err != nil {
+		s.mu.Lock()
+		if sess.exec == x {
+			sess.exec = nil
+			sess.summary.Exec = ""
+			sess.summary.ExecStartedAt = time.Time{}
+			sess.summary.IdleSince = time.Now().UTC()
 		}
+		s.mu.Unlock()
+		return err
+	}
+	s.persist()
+	return x.serve(ctx, c, st)
+}
+
+// registerExec makes a new exec the session's exec, or refuses the attach with
+// exit 125. Registration is what a concurrent teardown or shutdown on ANOTHER
+// connection ends before it touches the worktree (§6), and it serializes
+// attaches: one agent per session.
+//
+// Every decision is taken under s.mu; the one wait — a detached or exited
+// predecessor's end routine — happens outside it behind the replacing mark,
+// which refuses other fresh attaches meanwhile.
+func (s *Service) registerExec(c *connState, sess *session, name, container string) (*agentExec, error) {
+	s.mu.Lock()
+	for {
+		switch {
+		case sess.tearingDown || sess.stopping:
+			s.mu.Unlock()
+			_ = c.writeExit(125)
+			return nil, fmt.Errorf("session %s is being torn down", name)
+		case sess.replacing || (sess.exec != nil && sess.exec.state == execAttached):
+			s.mu.Unlock()
+			_ = c.writeFrame(sockproto.FrameStderr, []byte("gt-worker-client: session already has an attached agent\n"))
+			_ = c.writeExit(125)
+			return nil, fmt.Errorf("session %s already has an attached exec", name)
+		}
+		old := sess.exec
+		if old == nil {
+			break
+		}
+		// Replace: nobody is attached to the old agent and this launcher cannot
+		// name it, so it is ended first. A new agent starts only once the old
+		// exec has ended.
+		sess.replacing = true
+		state, code := old.state, old.exitCode
+		s.mu.Unlock()
+		if state == execExited {
+			s.log.Info("dropping the undelivered exit code of the agent being replaced", "session", name, "code", code)
+		}
+		s.log.Info("a fresh attach replaces the session's agent", "session", name, "exec", state)
+		err := old.end()
+		s.releaseExec(old, err)
+		s.mu.Lock()
+		sess.replacing = false
 		if err != nil {
-			_ = c.writeFrame(sockproto.FrameStderr, []byte("gt-worker-client: "+err.Error()+"\n"))
-			_ = c.writeExit(126)
-			return err
-		}
-		defer func() { _ = tty.Close() }()
-		// One stream in both directions: a terminal has a single output, so
-		// stderr arrives interleaved as FrameStdout by construction.
-		stdin, stdout, stderr = tty, tty, nil
-	} else {
-		if stdin, err = cmd.StdinPipe(); err != nil {
-			return fmt.Errorf("stdin pipe: %w", err)
-		}
-		// NOT cmd.StdoutPipe/StderrPipe: those are closed by cmd.Wait the moment
-		// the process exits, and os/exec documents it as incorrect to call Wait
-		// before the reads finish. Doing so drops whatever is still sitting in
-		// the pipe — CI caught exactly that, truncating a 5000-line burst at
-		// ~2000. Owning the pipes decouples reaping from draining: Wait touches
-		// neither, and each read end sees EOF when the CHILD's write end closes.
-		stdoutR, stdoutW, perr := os.Pipe()
-		if perr != nil {
-			return fmt.Errorf("stdout pipe: %w", perr)
-		}
-		defer func() { _ = stdoutR.Close() }()
-		stderrR, stderrW, perr := os.Pipe()
-		if perr != nil {
-			_ = stdoutW.Close()
-			return fmt.Errorf("stderr pipe: %w", perr)
-		}
-		defer func() { _ = stderrR.Close() }()
-		cmd.Stdout, cmd.Stderr = stdoutW, stderrW
-		stdout, stderr = stdoutR, stderrR
-
-		startErr := cmd.Start()
-		// The child holds its own dup of each write end now, so drop ours: the
-		// read ends must see EOF when the CHILD exits, not when this returns.
-		_ = stdoutW.Close()
-		_ = stderrW.Close()
-		if startErr != nil {
-			_ = c.writeFrame(sockproto.FrameStderr, []byte("gt-worker-client: start agent: "+startErr.Error()+"\n"))
-			_ = c.writeExit(126)
-			return fmt.Errorf("start agent: %w", startErr)
+			s.mu.Unlock()
+			_ = c.writeFrame(sockproto.FrameStderr, []byte("gt-worker-client: the session's previous agent could not be ended; the session is being stopped\n"))
+			_ = c.writeExit(125)
+			return nil, fmt.Errorf("session %s: ending the previous agent: %w", name, err)
 		}
 	}
-	s.log.Info("agent started", "session", m.Session, "pid", cmd.Process.Pid,
-		"container", container, "tty", m.TTY)
-
-	// Pump the agent's output into frames. Each pump writes through
-	// connState's serialized writer, so frames never interleave.
-	var pumps sync.WaitGroup
-	pump := func(r io.Reader, t sockproto.FrameType) {
-		defer pumps.Done()
-		buf := make([]byte, 32<<10)
-		for {
-			n, err := r.Read(buf)
-			if n > 0 {
-				if werr := c.writeFrame(t, buf[:n]); werr != nil {
-					// The launcher stopped draining (or died): cancel so the
-					// agent is killed and cmd.Wait can return, instead of the
-					// agent blocking forever on a full stdout pipe.
-					s.log.Warn("output frame write failed; canceling the attached agent",
-						"session", m.Session, "err", werr)
-					cancel()
-					return
-				}
-			}
-			if err != nil {
-				return
-			}
-		}
-	}
-	// ptyPumpExited closes when the OUTPUT pump returns — the moment nothing is
-	// reading the master any more, which is the release valve's real premise.
-	ptyPumpExited := make(chan struct{})
-	pumps.Add(1)
-	go func() {
-		defer close(ptyPumpExited)
-		pump(stdout, sockproto.FrameStdout)
-	}()
-	if stderr != nil {
-		pumps.Add(1)
-		go pump(stderr, sockproto.FrameStderr)
-	}
-
-	// Read inbound frames: stdin, signals, resize. Ends when the launcher
-	// closes the stream (agent stdin then sees EOF).
-	// Container stdin is filtered for the docker detach sequence; a native pty
-	// has no client in the middle to detach from.
-	detach := newDetachFilter(tty, container)
-
-	inboundDone := make(chan struct{})
-	// agentDone marks the agent as already exited, so the teardown-time read
-	// error below is expected rather than a lost launcher.
-	agentDone := make(chan struct{})
-	go func() {
-		defer close(inboundDone)
-		// The filter's held bytes are deliberately NOT delivered when input ends.
-		//
-		// By construction they can only be a strict prefix of the detach
-		// sequence — one or two 0x1c — and 0x1c is VQUIT on the DEFAULT line
-		// discipline that `docker exec -t` gives the agent inside the container.
-		// Writing them at end of stream would therefore SIGQUIT the agent that
-		// the half-close path exists to keep alive, turning a lost keystroke into
-		// a remote kill. Losing a trailing ^\ is strictly the better error.
-		// Closing stdin is the right response to a half-close on a PIPE. On a pty
-		// it is not: stdin and stdout are the same master, so closing it hangs up
-		// the line — SIGHUP to the agent's foreground group, killing a process the
-		// protocol promises to keep alive, and truncating its output as the pump's
-		// read fails. The terminal's own EOF is ^D, which a launcher can send as
-		// ordinary input if it means it.
-		if tty == nil {
-			defer func() { _ = stdin.Close() }()
-		}
-		for {
-			t, payload, err := sockproto.ReadFrame(c.frameReader())
-			if err != nil {
-				// A clean io.EOF is AMBIGUOUS: a launcher legitimately
-				// half-closes its write side to hand the agent stdin EOF (that
-				// is how `cat` terminates), so EOF alone must not kill the
-				// agent — closing stdin (deferred above) is the whole response,
-				// and a truly dead launcher is caught by the liveness prober.
-				// A hard error is unambiguous: the connection broke, the pane is
-				// gone, so cancel rather than leave an orphaned agent pinning
-				// the session with no reattach path.
-				if !errors.Is(err, io.EOF) {
-					select {
-					case <-agentDone:
-					default:
-						s.log.Warn("exec stream read failed; canceling the attached agent",
-							"session", m.Session, "err", err)
-						cancel()
-					}
-				}
-				return
-			}
-			switch t {
-			case sockproto.FrameStdin:
-				if werr := writeAgentStdin(stdin, detach, payload); werr != nil {
-					return
-				}
-			case sockproto.FrameSignal:
-				s.signalAgent(cmd, string(payload), container)
-			case sockproto.FrameResize:
-				// A TUI rendered to the wrong geometry is unusable, so this is
-				// applied rather than accepted-and-ignored. Without a pty there
-				// is nothing to resize, and the frame stays a no-op.
-				if tty == nil {
-					break
-				}
-				r, err := sockproto.UnmarshalResize(payload)
-				if err != nil {
-					s.log.Warn("bad resize frame", "session", m.Session, "err", err)
-					break
-				}
-				if err := tty.resize(r); err != nil {
-					s.log.Warn("resize", "session", m.Session, "err", err)
-				}
-			default:
-				// stdout/stderr/exit are worker→launcher only; ignore.
-			}
-		}
-	}()
-
-	// Liveness prober: an EMPTY stdout frame is a no-op for the launcher (it
-	// writes zero bytes) but a real write on the socket, so it detects a dead
-	// peer even for an agent that produces no output — the case no pump write
-	// would ever catch. Without it, a killed pane would leave the agent running
-	// forever, pinning the session.
-	proberDone := make(chan struct{})
-	go func() {
-		defer close(proberDone)
-		tick := time.NewTicker(execProbeInterval)
-		defer tick.Stop()
-		for {
-			select {
-			case <-agentDone:
-				return
-			case <-tick.C:
-				if err := c.writeFrame(sockproto.FrameStdout, nil); err != nil {
-					s.log.Warn("exec stream liveness probe failed; canceling the attached agent",
-						"session", m.Session, "err", err)
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-
-	// Wait, but never unconditionally: if the pty's output queue is stalled — a
-	// stray ^S, a stopped reader, an agent wedged mid-write — the child cannot be
-	// reaped even by SIGKILL while nobody drains the master, so cmd.Wait would
-	// block forever and take the session (and at max_sessions: 1 the worker) with
-	// it. Closing the master discards that queue and releases the child. Ordering
-	// this AFTER the Wait, as an earlier version did, made it unreachable exactly
-	// when it was needed.
-	waitErr := waitReleasing(ctx, cmd, tty, ptyPumpExited, ptyWaitGrace, s.log, m.Session)
-	close(agentDone) // stop the prober; later read errors are expected
-	<-proberDone     // no prober write may race the terminal exit frame
-
-	// Flush all output BEFORE the terminal exit frame.
-	//
-	// On a PIPE this is safe to wait on unconditionally: cmd.Wait closes the
-	// parent ends of the pipes it created, so the pumps always unwind.
-	//
-	// A pty master is nobody's pipe: cmd.Wait closes nothing, and any descendant
-	// that outlived the agent still holds the slave open, so the pump's read does
-	// not return on its own. Closing the master IS the remedy — but only because
-	// startPTY made it pollable; on the blocking fd creack/pty returns, neither
-	// Close nor SetReadDeadline interrupts a parked read, and the pump would leak
-	// a goroutine, an OS thread and the fd for the life of the process, once per
-	// wedged session.
-	//
-	// The wait stays bounded anyway: the invariant that matters is that the exit
-	// frame is ALWAYS written and the slot released, and that must not rest on an
-	// assumption about how a terminal behaves at teardown.
-	if tty == nil {
-		pumps.Wait()
-	} else if !waitOrTimeout(&pumps, ptyDrainGrace) {
-		// Drain BEFORE closing. The agent's last output can still sit in the
-		// pty queue when Wait returns, and closing the master discards it — a
-		// fast `echo …; exit` then reached the launcher as nothing at all. With
-		// no descendant holding the slave, the pump reads that queue and then
-		// hits EIO on its own; only a lingering holder needs the close.
-		_ = tty.Close() // pollable, so this unblocks the pump's read
-		if !waitOrTimeout(&pumps, ptyDrainGrace) {
-			s.log.Warn("pty output pump did not drain; writing the exit frame anyway",
-				"session", m.Session, "grace", ptyDrainGrace)
-		}
-	}
-
-	// The inbound goroutine is parked in a blocking socket read, which ctx
-	// cancellation cannot interrupt — expire the READ deadline to unblock it
-	// (writes are untouched, so the exit frame below still goes out). Without
-	// this, waiting on it would hang the stream forever after the agent exits.
-	_ = c.expireReads()
-	<-inboundDone
-	cancel()
-
-	// Unregister BEFORE the terminal exit frame: a launcher that sees the exit
-	// frame may immediately reattach (the pane restarts the agent), and it must
-	// not be refused as "already attached" by this finished exec's registration.
-	// The agent is already dead, so there is nothing left for a teardown to kill.
-	unregister()
-
-	code := exitCode(waitErr)
-	if err := c.writeExit(code); err != nil {
-		return fmt.Errorf("write exit frame: %w", err)
-	}
-	s.log.Info("agent exited", "session", m.Session, "code", code)
-	return nil
+	x := s.newExec(sess, name, container)
+	x.stream.c = c
+	sess.exec = x
+	sess.summary.Exec = execAttached
+	sess.summary.ExecStartedAt = time.Now().UTC()
+	sess.summary.IdleSince = time.Time{}
+	s.mu.Unlock()
+	return x, nil
 }
 
 // execCommand builds the agent command for the session's exec mode (§5):
@@ -592,10 +352,8 @@ func (s *Service) execCommand(ctx context.Context, m *sockproto.Message, worktre
 		// what a bare shell would have found.
 		args = append(args, "--", container, "/bin/sh", "-c", worker.AgentPathPrefix+shellJoin(m.Argv))
 		cmd := exec.CommandContext(ctx, "docker", args...)
-		// Canceling kills the `docker exec` CLIENT; the in-container process is
-		// reaped indirectly (its stdio pipes close, so its next write takes
-		// SIGPIPE). The authoritative kill for container mode is teardown, which
-		// removes the work container outright (§6).
+		// Canceling kills the `docker exec` CLIENT only. What ends the
+		// in-container processes is the exec's end routine (agentexec.go).
 		cmd.WaitDelay = execWaitDelay
 		return cmd, nil
 	}
@@ -715,25 +473,6 @@ func isHostPathKey(kv string) bool {
 	return containerExcludedEnv[key]
 }
 
-// signalAgent forwards a named signal to the agent (native) or the container's
-// main process (container mode).
-func (s *Service) signalAgent(cmd *exec.Cmd, name, container string) {
-	sig := parseSignal(name)
-	if sig == 0 {
-		return
-	}
-	if container != "" {
-		// docker kill needs a canonical name; the wire form may be descriptive.
-		_ = exec.Command("docker", "kill", "--signal", signalName(sig), "--", container).Run()
-		return
-	}
-	if cmd.Process == nil {
-		return
-	}
-	// Reaches the agent's whole process group (see setProcessGroup).
-	_ = signalProcessGroup(cmd.Process.Pid, sig)
-}
-
 // parseSignal maps the signals a launcher may forward. It accepts BOTH the
 // canonical names ("SIGINT"/"INT") and Go's descriptive os.Signal.String()
 // forms ("interrupt", "terminated", "hangup", "quit") — a launcher built
@@ -782,11 +521,17 @@ func signalName(sig syscall.Signal) string {
 //
 // Without a tty this is a plain Wait: cmd.Wait closes the pipes it created.
 func waitReleasing(ctx context.Context, cmd *exec.Cmd, tty *ptySession, pumpExited <-chan struct{}, grace time.Duration, log *slog.Logger, session string) error {
+	return releasing(ctx, cmd.Wait, tty, pumpExited, grace, log, session)
+}
+
+// releasing is waitReleasing for any blocking wait on the agent's exit: the
+// reap itself, or the observation of an exit that is reaped later.
+func releasing(ctx context.Context, wait func() error, tty *ptySession, pumpExited <-chan struct{}, grace time.Duration, log *slog.Logger, session string) error {
 	if tty == nil {
-		return cmd.Wait()
+		return wait()
 	}
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() { done <- wait() }()
 
 	select {
 	case err := <-done:
@@ -801,14 +546,15 @@ func waitReleasing(ctx context.Context, cmd *exec.Cmd, tty *ptySession, pumpExit
 	//
 	// Two proxies were tried and both were wrong. A plain timer hung up healthy
 	// agents mid-flush on the graceful-shutdown path. Read progress was no
-	// better: the pump does not call Read while blocked in writeFrame, which this
-	// repo bounds at frameWriteTimeout (60s), so a stalled LAUNCHER — the
-	// peer-reachable trigger — made a draining terminal look idle.
+	// better: a pump that is waiting for a slow launcher does not call Read, so
+	// a stalled LAUNCHER — the peer-reachable trigger — made a draining
+	// terminal look idle.
 	//
-	// While the pump lives the terminal is being drained (or the pump is
-	// delivering what it drained and will exit on its own write timeout), so the
-	// right answer is to keep waiting: cmd.WaitDelay SIGKILLs the agent, and a
-	// killed agent stops producing.
+	// While the pump lives the terminal is being drained into the exec's ring,
+	// so the right answer is to keep waiting: cmd.WaitDelay SIGKILLs the agent,
+	// and a killed agent stops producing. The pump reads for as long as the
+	// master can be read, so in practice this fires only when that read itself
+	// has failed.
 	select {
 	case err := <-done:
 		return err

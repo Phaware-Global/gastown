@@ -41,6 +41,8 @@ func main() {
 		docker      = flag.Bool("docker", false, "advertise a usable docker daemon")
 		codesignID  = flag.String("codesign-identity", "", "keychain code-signing identity (macOS): re-sign pushed binaries with it before installing, so privacy grants survive a push")
 		agentEnvGT  = flag.String("agent-env-file", "", "operator-managed KEY=VALUE file supplying worker-local agent credentials (§8); injected into the agent, never transmitted")
+		detachTO    = flag.Duration("detach-timeout", 0, "how long an agent may keep running after its exec stream is lost before it is ended; 0 ends it when the stream drops")
+		execBuffer  = flag.Int("exec-buffer", 1<<20, "bytes of each agent's most recent output kept in memory")
 
 		// Enrollment mode (§3.1): `gt-worker-client enroll -listen ... -join-token ... -tls-dir ...`
 		joinToken     = flag.String("join-token", "", "enrollment: single-use token (visible in ps; prefer -join-token-file or GT_JOIN_TOKEN)")
@@ -140,6 +142,8 @@ func main() {
 		Docker:           *docker,
 		AgentEnvFile:     *agentEnvGT,
 		CodesignIdentity: *codesignID,
+		DetachTimeout:    *detachTO,
+		ExecBuffer:       *execBuffer,
 		Log:              log,
 	})
 	if err != nil {

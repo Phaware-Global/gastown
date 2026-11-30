@@ -387,7 +387,7 @@ func TestExecStream_DeadLauncherCancelsSilentAgent(t *testing.T) {
 	require.Eventually(t, func() bool {
 		svc.mu.Lock()
 		defer svc.mu.Unlock()
-		return svc.sessions["gt-demo-furiosa"].execCancel == nil
+		return svc.sessions["gt-demo-furiosa"].exec == nil
 	}, 15*time.Second, 50*time.Millisecond, "a dead launcher must release the session's exec slot")
 
 	_, err := os.Stat(marker)
@@ -945,7 +945,7 @@ func TestExecStream_TTYExitsWhenADescendantHoldsTheSlave(t *testing.T) {
 	require.Eventually(t, func() bool {
 		svc.mu.Lock()
 		defer svc.mu.Unlock()
-		return svc.sessions["gt-demo-furiosa"].execCancel == nil
+		return svc.sessions["gt-demo-furiosa"].exec == nil
 	}, 10*time.Second, 50*time.Millisecond, "the exec slot must be released")
 }
 
