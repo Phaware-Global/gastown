@@ -4,7 +4,9 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -180,4 +182,87 @@ func TestSnapshot_MatchesGitAddUpdate(t *testing.T) {
 
 	gitOut(t, wt, "add", "-u")
 	assert.Equal(t, gitOut(t, wt, "write-tree"), gitOut(t, bare, "rev-parse", c.Ref+"^{tree}"))
+}
+
+// logGitArgs puts a git on PATH that records the arguments of every call.
+func logGitArgs(t *testing.T) (log string) {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	log = filepath.Join(dir, "log")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >>'%s'\nexec '%s' \"$@\"\n", log, git)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700)) //nolint:gosec // G306: test script
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return log
+}
+
+// A sparse file costs the agent nothing, and git would hold all of it in memory.
+func TestCheckpoint_HugeSparseFileIsRefusedUnread(t *testing.T) {
+	wt, _, c := newCheckpointRepo(t)
+	path := filepath.Join(wt, "main.go")
+	require.NoError(t, os.Truncate(path, 8<<30))
+	log := logGitArgs(t)
+
+	pushed, err := c.Checkpoint(context.Background())
+	require.ErrorIs(t, err, ErrCheckpointLocal)
+	require.ErrorContains(t, err, `"main.go"`)
+	require.ErrorContains(t, err, "byte limit")
+	assert.False(t, pushed)
+	calls, err := os.ReadFile(log)
+	require.NoError(t, err)
+	assert.Contains(t, string(calls), "cat-file")
+	assert.NotContains(t, string(calls), "hash-object", "git was handed the file")
+
+	require.NoError(t, os.WriteFile(path, []byte("v2\n"), 0644))
+	pushed, err = c.Checkpoint(context.Background())
+	require.NoError(t, err)
+	assert.True(t, pushed)
+}
+
+func TestCheckpoint_MaxFileBytes(t *testing.T) {
+	const big = "0123456789abcdef-big\n"
+	setup := func(t *testing.T) (wt, bare string, c *Checkpointer) {
+		wt, bare, c = newCheckpointRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(wt, "asset"), []byte(big), 0644))
+		gitOut(t, wt, "add", "asset")
+		gitOut(t, wt, "commit", "-m", "asset")
+		c.MaxFileBytes = 8
+		return wt, bare, c
+	}
+
+	// A repository with a large asset still gets checkpoints.
+	t.Run("unchanged file over the limit", func(t *testing.T) {
+		wt, bare, c := setup(t)
+		require.NoError(t, os.Chmod(filepath.Join(wt, "asset"), 0755))
+
+		pushed, err := c.Checkpoint(context.Background())
+		require.NoError(t, err)
+		require.True(t, pushed)
+		assert.True(t, strings.HasPrefix(gitOut(t, bare, "ls-tree", c.Ref, "asset"), modeExecutable))
+		assert.Equal(t, strings.TrimSpace(big), gitOut(t, bare, "show", c.Ref+":asset"))
+	})
+
+	for name, content := range map[string]string{
+		"changed at the same size": strings.ToUpper(big),
+		"grown":                    big + "more\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			wt, _, c := setup(t)
+			require.NoError(t, os.WriteFile(filepath.Join(wt, "asset"), []byte(content), 0644))
+
+			_, err := c.Checkpoint(context.Background())
+			require.ErrorIs(t, err, ErrCheckpointLocal)
+			require.ErrorContains(t, err, "byte limit")
+		})
+	}
+
+	t.Run("changed file at the limit", func(t *testing.T) {
+		wt, _, c := setup(t)
+		require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("1234567\n"), 0644))
+
+		pushed, err := c.Checkpoint(context.Background())
+		require.NoError(t, err)
+		assert.True(t, pushed)
+	})
 }

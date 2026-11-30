@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -29,6 +30,11 @@ const (
 	modeSymlink    = "120000"
 	modeSubmodule  = "160000"
 )
+
+// DefaultMaxFileBytes is the largest changed file a snapshot stores unless
+// configured otherwise. git holds all of what it reads from stdin in memory, so
+// this also bounds what a file can cost the host, however sparse it is.
+const DefaultMaxFileBytes int64 = 100 << 20
 
 // Snapshot writes the tree of HEAD with every tracked path replaced by what the
 // worktree holds at it now, and returns its ID. A path HEAD does not have is
@@ -148,8 +154,25 @@ func lstatTracked(root *os.Root, path string) (fs.FileInfo, error) {
 }
 
 // storeBlob returns the ID of the first size bytes of content, writing the blob
-// only if it is not have.
+// only if it is not have. Content over the size limit is never written: it is
+// accepted only if it is have.
 func (g *HostGit) storeBlob(ctx context.Context, content io.ReadSeeker, size int64, have string) (string, error) {
+	limit := g.maxFileBytes
+	if limit <= 0 {
+		limit = DefaultMaxFileBytes
+	}
+	tooBig := fmt.Errorf("%d bytes is over the %d byte limit for a changed file", size, limit)
+	if size > limit {
+		// Only a file the size HEAD records can be unchanged. Any other is
+		// refused unread.
+		recorded, err := g.Run(ctx, nil, "cat-file", "-s", have)
+		if err != nil {
+			return "", err
+		}
+		if recorded != strconv.FormatInt(size, 10) {
+			return "", tooBig
+		}
+	}
 	var h hash.Hash = sha1.New() //nolint:gosec // G401: git's object ID
 	if len(have) == 64 {
 		h = sha256.New()
@@ -160,6 +183,9 @@ func (g *HostGit) storeBlob(ctx context.Context, content io.ReadSeeker, size int
 	}
 	if fmt.Sprintf("%x", h.Sum(nil)) == have {
 		return have, nil
+	}
+	if size > limit {
+		return "", tooBig
 	}
 	if _, err := content.Seek(0, io.SeekStart); err != nil {
 		return "", err

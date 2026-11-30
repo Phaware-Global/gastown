@@ -26,10 +26,11 @@ import (
 // Every host-side git command against an agent-writable worktree goes through
 // this type.
 type HostGit struct {
-	gitDir   string
-	worktree string
-	head     string
-	timeout  time.Duration // per local command; 0 means defaultGitTimeout
+	gitDir       string
+	worktree     string
+	head         string
+	timeout      time.Duration // per local command; 0 means defaultGitTimeout
+	maxFileBytes int64         // per changed file; 0 means DefaultMaxFileBytes
 }
 
 const defaultGitTimeout = 2 * time.Minute

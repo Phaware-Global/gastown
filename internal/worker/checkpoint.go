@@ -52,6 +52,10 @@ type Checkpointer struct {
 	// ls-remote are bounded only by the caller's context.
 	GitTimeout time.Duration
 
+	// MaxFileBytes is the largest changed file a checkpoint stores (default
+	// DefaultMaxFileBytes). A larger one fails the checkpoint.
+	MaxFileBytes int64
+
 	lastTree string // tree hash of the last checkpoint taken (skip no-ops)
 }
 
@@ -81,6 +85,7 @@ func (c *Checkpointer) open(ctx context.Context) (*HostGit, error) {
 		return nil, err
 	}
 	git.timeout = c.GitTimeout
+	git.maxFileBytes = c.MaxFileBytes
 	return git, nil
 }
 
