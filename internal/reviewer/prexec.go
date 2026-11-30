@@ -95,10 +95,12 @@ func prCommandEnv(environ, configured []string, privateDir, checkout string) []s
 	)
 }
 
-// withGoEnv returns environ with goEnvNames set to what go uses now. Without go
-// there is nothing to preserve.
+// withGoEnv returns environ with goEnvNames set to what go uses now, and the
+// toolchain in use first on PATH: a version manager's "go" shim finds it through
+// HOME. Without a working go there is nothing to preserve.
 func withGoEnv(environ []string, dir string) []string {
-	c := exec.Command("go", append([]string{"env", "-json"}, goEnvNames...)...) //nolint:gosec // fixed arguments
+	args := append([]string{"env", "-json", "GOROOT"}, goEnvNames...)
+	c := exec.Command("go", args...) //nolint:gosec // fixed arguments
 	c.Dir, c.Env = dir, environ
 	out, err := c.Output()
 	var values map[string]string
@@ -109,6 +111,14 @@ func withGoEnv(environ []string, dir string) []string {
 	for _, name := range goEnvNames {
 		if values[name] != "" {
 			env = append(env, name+"="+values[name])
+		}
+	}
+	if root := values["GOROOT"]; root != "" {
+		for _, entry := range environ {
+			name, path, _ := strings.Cut(entry, "=")
+			if strings.EqualFold(name, "PATH") { // "Path" on Windows
+				env = append(env, name+"="+filepath.Join(root, "bin")+string(os.PathListSeparator)+path)
+			}
 		}
 	}
 	return env
