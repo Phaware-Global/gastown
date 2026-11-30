@@ -89,34 +89,47 @@ title = "List open PRs with review and CI status"
 description = """
 Fetch all open PRs from the target repo, including review decision and CI check rollup.
 
+**0. Make this run's work directory:**
+The temp directory is shared by every agent on the host, and each rig runs its own patrol, so
+each cycle gets a new directory:
+```bash
+mktemp -d "${TMPDIR:-/tmp}/pr-patrol.XXXXXX"
+```
+Shell variables do not survive between tool calls: every block below starts by setting
+`PATROL_DIR` to the printed path.
+
 **1. Fetch open PRs with full status:**
 ```bash
+PATROL_DIR='<patrol-dir>'
+: > "$PATROL_DIR/findings.txt"
 gh pr list \
   --repo {{repo}} \
   --base {{base_branch}} \
   --state open \
   --json number,title,url,reviewDecision,statusCheckRollup,isDraft,headRefName \
   --limit 100 \
-  > /tmp/open-prs.json
+  > "$PATROL_DIR/open-prs.json"
 ```
 
 **2. If exclude_drafts is true, filter out drafts:**
 ```bash
-# Filter drafts client-side from /tmp/open-prs.json
-cat /tmp/open-prs.json | jq '[.[] | select(.isDraft == false)]' > /tmp/open-prs-filtered.json
+PATROL_DIR='<patrol-dir>'
+# Filter drafts client-side
+jq '[.[] | select(.isDraft == false)]' "$PATROL_DIR/open-prs.json" > "$PATROL_DIR/open-prs-filtered.json"
 ```
 If exclude_drafts is false, use `open-prs.json` unfiltered.
 
 **3. Count and log:**
 ```bash
-PR_COUNT=$(jq length /tmp/open-prs-filtered.json)
+PATROL_DIR='<patrol-dir>'
+PR_COUNT=$(jq length "$PATROL_DIR/open-prs-filtered.json")
 echo "Found ${PR_COUNT} open PRs in {{repo}}"
 ```
 
 **4. Handle empty result:**
 If PR_COUNT is 0, nothing to patrol — skip to loop-or-exit.
 
-**Exit criteria:** /tmp/open-prs-filtered.json contains current open PRs with status fields.
+**Exit criteria:** `open-prs-filtered.json` in the work directory contains current open PRs with status fields.
 """
 
 [[steps]]
@@ -128,28 +141,27 @@ Identify PRs where reviewers have requested changes.
 
 **1. Extract PRs with CHANGES_REQUESTED:**
 ```bash
+PATROL_DIR='<patrol-dir>'
 jq '[.[] | select(.reviewDecision == "CHANGES_REQUESTED")]' \
-  /tmp/open-prs-filtered.json \
-  > /tmp/prs-needs-review-response.json
+  "$PATROL_DIR/open-prs-filtered.json" \
+  > "$PATROL_DIR/prs-needs-review-response.json"
 
-REVIEW_COUNT=$(jq length /tmp/prs-needs-review-response.json)
+REVIEW_COUNT=$(jq length "$PATROL_DIR/prs-needs-review-response.json")
 echo "PRs with CHANGES_REQUESTED: ${REVIEW_COUNT}"
 ```
 
 **2. For each PR with CHANGES_REQUESTED, record the finding:**
 ```bash
-jq -c '.[]' /tmp/prs-needs-review-response.json | while read pr; do
+PATROL_DIR='<patrol-dir>'
+jq -c '.[]' "$PATROL_DIR/prs-needs-review-response.json" | while read pr; do
   PR_NUM=$(echo "$pr" | jq -r '.number')
   PR_URL=$(echo "$pr" | jq -r '.url')
   PR_TITLE=$(echo "$pr" | jq -r '.title')
-  echo "review-feedback:${PR_NUM}:${PR_URL}:${PR_TITLE}" >> /tmp/patrol-findings.txt
+  echo "review-feedback:${PR_NUM}:${PR_URL}:${PR_TITLE}" >> "$PATROL_DIR/findings.txt"
 done
 ```
 
-**3. Initialize findings file if first step:**
-If /tmp/patrol-findings.txt does not exist, create it empty before appending.
-
-**Exit criteria:** /tmp/patrol-findings.txt has one line per PR needing review response.
+**Exit criteria:** `findings.txt` has one line per PR needing review response.
 """
 
 [[steps]]
@@ -161,23 +173,25 @@ Identify PRs where CI checks have failed or errored.
 
 **1. Extract PRs with failing checks:**
 ```bash
+PATROL_DIR='<patrol-dir>'
 jq '[.[] | select(
   .statusCheckRollup != null and
   (.statusCheckRollup | map(select(.state == "FAILURE" or .state == "ERROR")) | length > 0)
-)]' /tmp/open-prs-filtered.json > /tmp/prs-ci-failing.json
+)]' "$PATROL_DIR/open-prs-filtered.json" > "$PATROL_DIR/prs-ci-failing.json"
 
-CI_COUNT=$(jq length /tmp/prs-ci-failing.json)
+CI_COUNT=$(jq length "$PATROL_DIR/prs-ci-failing.json")
 echo "PRs with failing CI: ${CI_COUNT}"
 ```
 
 **2. For each PR with failing CI, record which checks failed:**
 ```bash
-jq -c '.[]' /tmp/prs-ci-failing.json | while read pr; do
+PATROL_DIR='<patrol-dir>'
+jq -c '.[]' "$PATROL_DIR/prs-ci-failing.json" | while read pr; do
   PR_NUM=$(echo "$pr" | jq -r '.number')
   PR_URL=$(echo "$pr" | jq -r '.url')
   PR_TITLE=$(echo "$pr" | jq -r '.title')
   FAILING_CHECKS=$(echo "$pr" | jq -r '[.statusCheckRollup[] | select(.state == "FAILURE" or .state == "ERROR") | .name] | join(", ")')
-  echo "ci-failure:${PR_NUM}:${PR_URL}:${PR_TITLE}:${FAILING_CHECKS}" >> /tmp/patrol-findings.txt
+  echo "ci-failure:${PR_NUM}:${PR_URL}:${PR_TITLE}:${FAILING_CHECKS}" >> "$PATROL_DIR/findings.txt"
 done
 ```
 
@@ -186,7 +200,7 @@ A PR may appear in both review-feedback and ci-failure categories. That is fine 
 each creates a separate, distinctly-typed bead. The dedup guard (next step)
 checks for existing open beads by PR number AND type.
 
-**Exit criteria:** /tmp/patrol-findings.txt contains all actionable PRs (review + CI).
+**Exit criteria:** `findings.txt` contains all actionable PRs (review + CI).
 """
 
 [[steps]]
@@ -194,7 +208,7 @@ id = "dispatch-work"
 title = "Dispatch polecats for each actionable PR finding"
 needs = ["check-review-status", "check-ci-status"]
 description = """
-For each finding in /tmp/patrol-findings.txt, create a work bead and sling a polecat.
+For each finding in this run's `findings.txt`, create a work bead and sling a polecat.
 
 **Safety valve — check open bead count first:**
 ```bash
@@ -207,6 +221,7 @@ fi
 
 **For each finding:**
 ```bash
+PATROL_DIR='<patrol-dir>'
 while IFS=: read -r TYPE PR_NUM PR_URL PR_TITLE EXTRA; do
   # Dedup guard: check for existing open bead for this PR + type
   EXISTING=$(bd list --label "pr-num-${PR_NUM}" --label "{{patrol_label}}" --status open 2>/dev/null | wc -l || echo "0")
@@ -266,7 +281,7 @@ Dispatched by mol-pr-feedback-patrol."
   # Sling a polecat to handle it
   gt sling {{rig}} "$BEAD_ID" 2>/dev/null || echo "Warning: sling failed for ${BEAD_ID}"
 
-done < /tmp/patrol-findings.txt
+done < "$PATROL_DIR/findings.txt"
 ```
 
 **Exit criteria:** All actionable PRs have either a newly created+slung bead, or were
@@ -290,9 +305,11 @@ gt mol step context-check 2>/dev/null || true
 
 **2. Clean up temp files from this cycle:**
 ```bash
-rm -f /tmp/open-prs.json /tmp/open-prs-filtered.json
-rm -f /tmp/prs-needs-review-response.json /tmp/prs-ci-failing.json
-rm -f /tmp/patrol-findings.txt
+PATROL_DIR='<patrol-dir>'
+rm -f "$PATROL_DIR/open-prs.json" "$PATROL_DIR/open-prs-filtered.json"
+rm -f "$PATROL_DIR/prs-needs-review-response.json" "$PATROL_DIR/prs-ci-failing.json"
+rm -f "$PATROL_DIR/findings.txt"
+rmdir "$PATROL_DIR"
 ```
 
 **3. Sleep before next cycle:**

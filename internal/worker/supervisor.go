@@ -18,6 +18,9 @@ const (
 	// StopDeadman — contact with the control plane was lost for the
 	// dead-man's-switch window (§9.5).
 	StopDeadman StopReason = "deadman"
+	// StopExecFailed — the session's agent could not be ended, so what it
+	// left behind is unknown and the session cannot take another agent.
+	StopExecFailed StopReason = "exec-failed"
 )
 
 // SupervisorConfig configures the worker-side lifecycle supervisor.
@@ -44,6 +47,11 @@ type SupervisorConfig struct {
 	// container. How is mode/provider-specific, so it is injected; nil is a
 	// no-op (nothing supervised yet).
 	StopWork func(ctx context.Context) error
+
+	// Stop, when non-nil, lets the owner end the session for a reason of its
+	// own: a reason received on it stops the run exactly as a watchdog stop
+	// does (StopWork, final flush, that reason returned).
+	Stop <-chan StopReason
 
 	// OpTimeout bounds each checkpoint/probe operation. This is what keeps a
 	// HUNG git (half-open connection on a silent network partition — packets
@@ -108,6 +116,9 @@ loop:
 		select {
 		case <-ctx.Done():
 			reason = StopInterrupted
+			break loop
+		case reason = <-s.cfg.Stop:
+			s.log.Warn("session stop requested — self-releasing", "reason", reason)
 			break loop
 		case <-ticker.C:
 		}

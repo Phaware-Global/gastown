@@ -347,3 +347,37 @@ func TestSupervisor_FailedStopWorkKeepsQuiescenceGuard(t *testing.T) {
 	cmd.Dir = bare
 	require.Error(t, cmd.Run(), "a churning worktree behind a FAILED StopWork must not be flushed")
 }
+
+// TestSupervisor_StopChannelRunsShutdownSequence: the owner can end the session
+// for a reason of its own, and gets the same StopWork-then-flush as a watchdog
+// stop.
+func TestSupervisor_StopChannelRunsShutdownSequence(t *testing.T) {
+	wt, bare, c := newCheckpointRepo(t)
+
+	stop := make(chan StopReason, 1)
+	stopped := false
+	sup := NewSupervisor(SupervisorConfig{
+		Checkpointer: c,
+		Interval:     time.Hour, // no regular tick will fire
+		StopWork: func(context.Context) error {
+			stopped = true
+			return nil
+		},
+		Stop: stop,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("stopped\n"), 0644))
+
+	done := make(chan StopReason, 1)
+	go func() { done <- sup.Run(context.Background()) }()
+	stop <- StopExecFailed
+
+	select {
+	case reason := <-done:
+		assert.Equal(t, StopExecFailed, reason)
+	case <-time.After(10 * time.Second):
+		t.Fatal("supervisor did not stop when asked to")
+	}
+	assert.True(t, stopped, "StopWork must run before the final flush")
+	sha := gitOut(t, bare, "rev-parse", c.Ref)
+	assert.Equal(t, "stopped", gitOut(t, bare, "show", sha+":main.go"))
+}

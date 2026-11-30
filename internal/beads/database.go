@@ -99,14 +99,14 @@ func BuildPinnedBDEnv(base []string, beadsDir string) []string {
 	env := forceNoAutoStart(SuppressBDSideEffects(StripBDTargetEnv(base)))
 	beadsDir = sanitizeBeadsDir(beadsDir)
 	if beadsDir == "" {
-		return addGTDerivedDoltTargetEnv(append(env, doltTargetEnvFromBeadsDir("")...))
+		return doltport.Apply(addGTDerivedDoltTargetEnv(append(env, doltTargetEnvFromBeadsDir("")...)))
 	}
 	env = append(env, "BEADS_DIR="+beadsDir)
 	env = append(env, doltTargetEnvFromBeadsDir(beadsDir)...)
 	if dbEnv := DatabaseEnv(beadsDir); dbEnv != "" {
 		env = append(env, dbEnv)
 	}
-	return addGTDerivedDoltTargetEnv(env)
+	return doltport.Apply(addGTDerivedDoltTargetEnv(env))
 }
 
 // BuildRoutingBDEnv returns env for a bd subprocess that intentionally relies on
@@ -115,7 +115,7 @@ func BuildPinnedBDEnv(base []string, beadsDir string) []string {
 func BuildRoutingBDEnv(base []string, fallbackBeadsDir string) []string {
 	env := forceNoAutoStart(SuppressBDSideEffects(StripBDTargetEnv(base)))
 	env = append(env, doltTargetEnvFromBeadsDir(sanitizeBeadsDir(fallbackBeadsDir))...)
-	return addGTDerivedDoltTargetEnv(env)
+	return doltport.Apply(addGTDerivedDoltTargetEnv(env))
 }
 
 // BuildReadOnlyPinnedBDEnv returns env for a read-only bd subprocess pinned to
