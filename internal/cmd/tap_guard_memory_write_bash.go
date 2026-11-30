@@ -14,9 +14,14 @@ import (
 // This file finds the files a Bash command writes, so the memory-write guard
 // can judge them. It follows the ordinary ways an agent writes a file from the
 // shell: redirects, tee, in-place editors, and the copy, move and create
-// commands, including through cd, simple variables, command substitutions and
-// scripts fed to a shell. It is not a shell: a path computed at run time, or a
-// write made by another program (a Python or Node script, say), is not seen.
+// commands, removals, including through cd, simple variables, command
+// substitutions and scripts fed to a shell. It is not a shell: where a target is
+// only known at run time, or code goes to another language, a command that
+// names a memory path is blocked rather than read.
+//
+// This is a best-effort guard against accidental writes by well-meaning agents,
+// not a security boundary: more ways around a reading of shell text always
+// exist.
 //
 // The verdict only ever adds to that of the frozen detector in
 // memwritebaseline. Where text goes to another shell it is read both as bash
@@ -571,9 +576,10 @@ func scanShellTokens(toks []shellToken, scope shellScope) (string, bool) {
 			if isMemoryTarget(p) {
 				return p, true
 			}
+			scope.noteTarget(p)
 			scope.scan.written[p] = true
 		}
-		if name, _ := scope.commandName(words); isShell(name) {
+		if name, _ := scope.commandName(words); isShell(name) || memoryWriteInterpreterName.MatchString(name) {
 			for _, f := range input {
 				if scope.scan.written[scope.resolve(f)] {
 					scope.scan.unclear = true
@@ -647,7 +653,8 @@ var wrapperValueFlags = map[string]map[string]bool{
 	"nice":    {"-n": true},
 	"sudo":    {"-u": true, "-g": true},
 	"timeout": {"-s": true, "-k": true},
-	"xargs":   {"-I": true, "-n": true, "-P": true, "-L": true, "-d": true, "-E": true, "-s": true},
+	"xargs": {"-I": true, "-J": true, "-R": true, "-S": true, "-a": true, "-n": true, "-P": true,
+		"-L": true, "-d": true, "-E": true, "-s": true},
 }
 
 var shellKeywords = map[string]bool{
@@ -730,12 +737,33 @@ func (s *shellScope) run(words []string, stdin *string, piped bool) (string, boo
 		for i, a := range args {
 			expanded[i] = s.expand(a)
 		}
+		if memoryWriteInterpreterName.MatchString(name) {
+			if p, ok := s.interpreterWrite(words, stdin, piped); ok {
+				return p, true
+			}
+		}
+		if takesTargetsFromXargs(words, name, expanded) {
+			s.scan.unclear = true
+		}
+		switch name {
+		case "mv": // moving a file out removes it
+			if p, ok := s.moveSource(expanded); ok {
+				return p, true
+			}
+		case "rm", "rmdir", "unlink", "shred":
+			for _, a := range operands(expanded) {
+				if p := s.resolve(a); holdsMemory(p) {
+					return p, true
+				}
+			}
+		}
 		isMemory := func(word string) bool { return isMemoryTarget(s.resolve(word)) }
 		for _, target := range writtenFiles(name, expanded, isMemory) {
 			p := s.resolve(target)
 			if isMemoryTarget(p) {
 				return p, true
 			}
+			s.noteTarget(p)
 			s.scan.written[p] = true
 		}
 	}
@@ -862,7 +890,7 @@ func (s *shellScope) chdir(args []string) {
 // isMemory reports whether an argument names a memory path.
 func writtenFiles(name string, args []string, isMemory func(string) bool) []string {
 	switch name {
-	case "tee", "touch", "truncate":
+	case "tee", "touch", "truncate", "rm", "rmdir", "unlink", "shred":
 		return operands(args)
 	case "dd":
 		for _, a := range args {
@@ -885,21 +913,7 @@ func copyTargets(name string, args []string, isMemory func(string) bool) []strin
 	var sources []string
 	intoDir := false     // -t says the destination is a directory
 	if name != "rsync" { // rsync -t preserves times
-		for i, a := range args {
-			if a == "--" { // what follows are operands, whatever they look like
-				break
-			}
-			if dir, ok := strings.CutPrefix(a, "--target-directory="); ok {
-				dest, sources, intoDir = dir, operands(args), true
-				break
-			}
-			short := len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.HasSuffix(a, "t")
-			if (short || a == "--target-directory") && i+1 < len(args) {
-				dest, intoDir = args[i+1], true
-				sources = operands(append(append([]string{}, args[:i]...), args[i+2:]...))
-				break
-			}
-		}
+		dest, sources, intoDir = targetDirectory(args)
 	}
 	if dest == "" {
 		ops := operands(args)

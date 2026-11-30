@@ -45,19 +45,28 @@ regardless of the specific project hash. Windows (backslash) paths
 are out of scope — gastown is macOS/Linux only; if that changes, add
 a Windows-path case to the classifier test.
 
+The Bash side is a best-effort guard against accidental writes by
+well-meaning agents, not a security boundary: it reads shell text, and more
+ways around it always exist.
+
 In a Bash command the guard follows redirects, tee, sed -i, perl -i,
-cp, mv, ln, install, rsync, touch, truncate and dd, through cd, simple
-variables, command substitutions, sh -c and heredocs fed to a shell.
-Reading or removing memory files is allowed. This is a check on ordinary
-shell writes, not a sandbox. It does not see a path computed at run time
-or reached through a symlink, a write made by a script in another
-language or piped into a shell, or other writers such as curl -o,
-wget -O, tar -C, unzip -d, gawk -i inplace and find -exec.
+cp, mv, ln, install, rsync, touch, truncate, dd, rm, rmdir, unlink and
+shred, through cd, simple variables, command substitutions, sh -c and
+heredocs fed to a shell. Reading and copying memory files out is allowed;
+removing them, moving one out, or removing or moving a directory above them,
+by name or by glob, is not. Python, Node, Deno, Bun, Ruby, Perl, PHP and
+osascript are blocked when their code, arguments or directory name the parts
+of a .claude/projects/…/memory path, even to read it. It does not see a path
+reached through a symlink, a script file that holds the path itself, or other
+writers such as awk, curl -o, wget -O, tar -C, unzip -d and find -delete or
+-exec.
 
 A command that names a memory path is also blocked when the shell syntax
 cannot be read for certain: bash and zsh would read it differently,
-something is left unclosed, or a shell runs a pipe or a script that the
-same command produces.
+something is left unclosed, a shell runs a pipe, a shell or interpreter runs
+a script the same command produces, an interpreter is fed by a pipe or xargs
+or given something known only at run time, or a write or removal has such a
+target.
 
 Exit codes:
   0 - Operation allowed (not an agent, or path is not a memory file)
