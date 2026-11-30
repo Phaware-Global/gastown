@@ -20,7 +20,7 @@ Reviewer, which does not run PR code.
 
 It reads the command line, so it catches the usual test and build runners,
 scripts started as ./name, scripts handed to a shell or sourced, and the common
-interpreters, not every way of running code.
+interpreters, not every way of running code. "gt reviewer exec" is blocked too.
 
 Reads the tool input from stdin in the Claude Code hook protocol.
 
@@ -170,10 +170,15 @@ func prCodeInCommand(words []string, stdin *string, fed bool, depth int) (string
 	if line, ok := envString(words); ok {
 		return nested(line)
 	}
-	var scope shellScope
+	scope := shellScope{keepReviewerExec: true}
 	name, args := scope.commandName(words)
 	if name == "" {
 		return "", false
+	}
+	// The wrapper does not keep the Reviewer's credentials out of reach of
+	// code that looks for them, so it does not lift the ban.
+	if _, ok := reviewerExecArgs(name, args); ok {
+		return "gt reviewer exec", true
 	}
 	if name == "eval" {
 		return nested(strings.Join(args, " "))
