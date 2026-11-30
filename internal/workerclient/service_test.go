@@ -305,6 +305,7 @@ func TestTeardownFlushesFinalCheckpoint(t *testing.T) {
 	rigRepo := filepath.Join(townRoot, "demo", ".repo.git")
 	out := git(t, rigRepo, "show", "refs/checkpoints/polecat/furiosa:main.go")
 	assert.Equal(t, "final-words", out)
+	assert.NoDirExists(t, checkpointGitDir(worktree), "teardown removes the checkpoint repository too")
 }
 
 // silence unused import when worker types are only referenced indirectly.
