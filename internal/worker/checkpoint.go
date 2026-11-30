@@ -22,10 +22,11 @@ import (
 // Checkpoint commits are orphans (no parent) so a long session never
 // accumulates an interval-granularity commit chain — each force-move leaves
 // the previous checkpoint unreferenced for the host's periodic `git gc`.
-// Staging is tracked-only (`git add -u` semantics, .gitignore irrelevant by
-// construction): untracked trees like node_modules or build caches are never
-// swept in. Untracked-but-wanted files are the design's explicit rare
-// exception and are not handled here.
+// A checkpoint is tracked-only (.gitignore irrelevant by construction):
+// untracked trees like node_modules or build caches are never swept in.
+// "Tracked" means tracked in HEAD, so a new file the agent has staged but not
+// committed is not captured either. Untracked-but-wanted files are the
+// design's explicit rare exception (§9.2) and are not handled here.
 //
 // All git operations go through HostGit: they run in a repository of the
 // host's own, against a temporary index, so nothing the agent configured runs
@@ -83,54 +84,6 @@ func (c *Checkpointer) open(ctx context.Context) (*HostGit, error) {
 	return git, nil
 }
 
-// buildTree snapshots the tracked worktree state (current HEAD's tree plus
-// all tracked modifications/deletions) into a throwaway index and returns the
-// resulting tree hash. The agent's real index and HEAD are untouched.
-// Submodules stay at the commit HEAD records: looking inside one would read
-// its own agent-writable config.
-//
-// "Tracked" means tracked in HEAD: `add -u` only updates paths HEAD already
-// knows, so a NEW file the agent `git add`ed but has not yet committed
-// (staged-only) is NOT captured — that is the design's documented
-// untracked-but-wanted exception (§9.2), accepted so the checkpoint can never
-// sweep in untracked trees. TestCheckpoint_StagedNewFileNotCaptured pins the
-// boundary.
-func (c *Checkpointer) buildTree(ctx context.Context, git *HostGit) (string, error) {
-	// The index lives in a private 0700 temp dir: git recreates index files
-	// with umask perms at whatever path GIT_INDEX_FILE names, so the
-	// directory provides the isolation a shared /tmp path would lose.
-	tmpDir, err := os.MkdirTemp("", "gt-checkpoint-*")
-	if err != nil {
-		return "", fmt.Errorf("temp index dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-	idxEnv := []string{"GIT_INDEX_FILE=" + filepath.Join(tmpDir, "index")}
-
-	if _, err := git.Run(ctx, idxEnv, "read-tree", git.Head()); err != nil {
-		return "", err
-	}
-	staged, err := git.Run(ctx, idxEnv, "ls-files", "--stage", "-z")
-	if err != nil {
-		return "", err
-	}
-	var submodules []string
-	for entry := range strings.SplitSeq(staged, "\x00") {
-		if meta, path, ok := strings.Cut(entry, "\t"); ok && strings.HasPrefix(meta, "160000 ") {
-			submodules = append(submodules, path)
-		}
-	}
-	if len(submodules) > 0 {
-		args := append([]string{"update-index", "--skip-worktree", "--"}, submodules...)
-		if _, err := git.Run(ctx, idxEnv, args...); err != nil {
-			return "", err
-		}
-	}
-	if _, err := git.Run(ctx, idxEnv, "add", "-u"); err != nil {
-		return "", err
-	}
-	return git.Run(ctx, idxEnv, "write-tree")
-}
-
 // ErrCheckpointLocal marks a checkpoint that failed on this host, before the
 // remote was tried: it says nothing about whether the control plane is up.
 var ErrCheckpointLocal = errors.New("checkpoint failed before reaching the remote")
@@ -162,7 +115,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 			slog.Default().Warn("compacting the checkpoint repository", "dir", c.GitDir, "err", cerr)
 		}
 	}()
-	tree, err := c.buildTree(ctx, git)
+	tree, err := git.Snapshot(ctx)
 	if err != nil {
 		return false, localFailure(err)
 	}
@@ -177,7 +130,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 		case <-ctx.Done():
 			return false, ctx.Err()
 		}
-		again, err := c.buildTree(ctx, git)
+		again, err := git.Snapshot(ctx)
 		if err != nil {
 			return false, localFailure(err)
 		}
@@ -200,7 +153,7 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 		return false, localFailure(err)
 	}
 
-	if _, err := git.runRemote(ctx, nil, "push", "--force", "--no-verify", "--",
+	if err := git.runRemote(ctx, "push", "--force", "--no-verify", "--",
 		c.RemoteURL, c.Ref+":"+c.Ref); err != nil {
 		// lastTree is deliberately NOT recorded on a failed push: the same
 		// tree must be retried next tick until it actually lands remotely
@@ -228,8 +181,7 @@ func (c *Checkpointer) Probe(ctx context.Context) error {
 	if err := git.init(ctx); err != nil {
 		return err
 	}
-	_, err = git.runRemote(ctx, nil, "ls-remote", "--heads", "--", c.RemoteURL)
-	return err
+	return git.runRemote(ctx, "ls-remote", "--heads", "--", c.RemoteURL)
 }
 
 // CheckpointRefForPolecat returns the §9.2 checkpoint ref for a polecat name.

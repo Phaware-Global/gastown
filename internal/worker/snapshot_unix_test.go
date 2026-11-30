@@ -6,6 +6,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -75,4 +78,106 @@ func TestCheckpoint_SymlinkSwapRaceNeverLeaksCanary(t *testing.T) {
 
 	assertNoCanary(t, c.GitDir)
 	assertNoCanary(t, bare)
+}
+
+// swapBeforeOpen runs swap once, after name has passed its type check and
+// before it is opened.
+func swapBeforeOpen(t *testing.T, name string, swap func()) {
+	t.Helper()
+	var once sync.Once
+	testBeforeOpen = func(opening string) {
+		if opening == name {
+			once.Do(swap)
+		}
+	}
+	t.Cleanup(func() { testBeforeOpen = func(string) {} })
+}
+
+func TestCheckpoint_SwapBetweenCheckAndOpen(t *testing.T) {
+	for kind, plant := range map[string]func(t *testing.T, path string){
+		"link to a host file": func(t *testing.T, path string) {
+			require.NoError(t, os.Symlink(canaryFile(t), path))
+		},
+		"link within the worktree": func(t *testing.T, path string) {
+			require.NoError(t, os.WriteFile(path+".other", []byte("other\n"), 0644))
+			require.NoError(t, os.Symlink(filepath.Base(path)+".other", path))
+		},
+		"pipe": func(t *testing.T, path string) {
+			require.NoError(t, syscall.Mkfifo(path, 0644))
+		},
+	} {
+		t.Run(kind, func(t *testing.T) {
+			wt, bare, c := newCheckpointRepo(t)
+			path := filepath.Join(wt, "main.go")
+			swapBeforeOpen(t, "main.go", func() {
+				require.NoError(t, os.Remove(path))
+				plant(t, path)
+			})
+
+			pushed, err := c.Checkpoint(context.Background())
+			require.ErrorIs(t, err, ErrCheckpointLocal)
+			assert.False(t, pushed)
+			assertNoCanary(t, c.GitDir)
+			assertNoCanary(t, bare)
+		})
+	}
+}
+
+// Links already in place are recorded as links, or as the removal of what was
+// tracked beneath them.
+func TestCheckpoint_PlacedSymlinksAreNotFollowed(t *testing.T) {
+	wt, bare, c := newCheckpointRepo(t)
+	require.NoError(t, os.Mkdir(filepath.Join(wt, "dir"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(wt, "dir", "main.go"), []byte("v1\n"), 0644))
+	gitOut(t, wt, "add", "dir")
+	gitOut(t, wt, "commit", "-m", "dir")
+	secret := canaryFile(t)
+	require.NoError(t, os.Remove(filepath.Join(wt, "main.go")))
+	require.NoError(t, os.Symlink(secret, filepath.Join(wt, "main.go")))
+	require.NoError(t, os.RemoveAll(filepath.Join(wt, "dir")))
+	require.NoError(t, os.Symlink(filepath.Dir(secret), filepath.Join(wt, "dir")))
+
+	pushed, err := c.Checkpoint(context.Background())
+	require.NoError(t, err)
+	require.True(t, pushed)
+
+	assert.Equal(t, secret, gitOut(t, bare, "show", c.Ref+":main.go"))
+	assert.True(t, strings.HasPrefix(gitOut(t, bare, "ls-tree", c.Ref, "main.go"), modeSymlink))
+	assert.Equal(t, "main.go", gitOut(t, bare, "ls-tree", "-r", "--name-only", c.Ref))
+	assertNoCanary(t, bare)
+}
+
+// The snapshot is the tree git itself would have staged.
+func TestSnapshot_MatchesGitAddUpdate(t *testing.T) {
+	wt, bare, c := newCheckpointRepo(t)
+	write := func(name, content string) {
+		path := filepath.Join(wt, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0644))
+	}
+	for _, name := range []string{"same", "edit", "gone", "exec", "tolink", "todir", "tofile/f", "d/ space\nand é "} {
+		write(name, name)
+	}
+	require.NoError(t, os.Symlink("same", filepath.Join(wt, "link")))
+	gitOut(t, wt, "add", "-A")
+	gitOut(t, wt, "commit", "-m", "files")
+
+	write("edit", "edited\r\n")
+	write("d/ space\nand é ", "edited")
+	write("untracked", "u")
+	require.NoError(t, os.Chmod(filepath.Join(wt, "exec"), 0755))
+	for _, name := range []string{"gone", "tolink", "todir", "tofile", "link"} {
+		require.NoError(t, os.RemoveAll(filepath.Join(wt, name)))
+	}
+	require.NoError(t, os.Symlink("edit", filepath.Join(wt, "tolink")))
+	require.NoError(t, os.Symlink("edit", filepath.Join(wt, "link")))
+	write("todir/new", "n")
+	write("tofile", "now a file")
+
+	pushed, err := c.Checkpoint(context.Background())
+	require.NoError(t, err)
+	require.True(t, pushed)
+
+	gitOut(t, wt, "add", "-u")
+	assert.Equal(t, gitOut(t, wt, "write-tree"), gitOut(t, bare, "rev-parse", c.Ref+"^{tree}"))
 }
