@@ -3727,13 +3727,12 @@ func (d *Daemon) rigMaxRuntime(rigPath string) time.Duration {
 	return settings.Execution.MaxRuntime()
 }
 
-// teardownRemoteExecution releases the remote execution worker for a polecat,
-// if the rig uses a remote backend. It resolves the backend from rig config,
-// discovers the polecat's live endpoints by identity, and tears each down —
-// honoring the Backend.Teardown contract on the reap/max_runtime path
-// (remote-polecat-execution §9.5). No-op for local rigs. Best-effort: failures
-// are logged, never blocking the local session kill that follows.
-func (d *Daemon) teardownRemoteExecution(rigName, polecatName string) {
+// releaseRemoteExecution releases the remote execution worker for a polecat
+// whose pane the daemon has just killed, if the rig uses a remote backend
+// (remote-polecat-execution §9.5). A worker with unsaved work keeps its
+// session, which the paneless-session reaper then reports. No-op for local
+// rigs. Best-effort: failures are logged.
+func (d *Daemon) releaseRemoteExecution(rigName, polecatName string) {
 	rigPath := filepath.Join(d.config.TownRoot, rigName)
 	settings, err := agentconfig.LoadRigSettings(agentconfig.RigSettingsPath(rigPath))
 	if err != nil || settings == nil || !settings.Execution.IsRemote() {
@@ -3741,7 +3740,7 @@ func (d *Daemon) teardownRemoteExecution(rigName, polecatName string) {
 	}
 	backend, err := execution.ForConfig(settings.Execution)
 	if err != nil {
-		d.logger.Printf("Warning: resolving execution backend to tear down %s/%s: %v", rigName, polecatName, err)
+		d.logger.Printf("Warning: resolving execution backend to release %s/%s: %v", rigName, polecatName, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
@@ -3752,8 +3751,8 @@ func (d *Daemon) teardownRemoteExecution(rigName, polecatName string) {
 		return
 	}
 	for _, ep := range eps {
-		if err := backend.Teardown(ctx, ep); err != nil {
-			d.logger.Printf("Warning: tearing down remote worker %s for %s/%s: %v", ep.ID, rigName, polecatName, err)
+		if err := execution.ReleaseWhenIdle(ctx, backend, ep); err != nil {
+			d.logger.Printf("Warning: remote session %s of %s/%s not released: %s", oneLine(ep.ID), rigName, polecatName, quoteWorkerText(err.Error()))
 		}
 	}
 }
@@ -3910,15 +3909,16 @@ func (d *Daemon) killIdlePolecat(rigName, polecatName, sessionName string, idleD
 	d.logger.Printf("Reaping idle polecat %s/%s (state=%s, idle %v, threshold %v)",
 		rigName, polecatName, reason, idleDuration.Truncate(time.Second), timeout)
 
-	// Release any remote execution worker BEFORE killing the local pane. For a
-	// remote backend the tmux pane is only the launcher; killing it leaves the
-	// off-host worker running (remote-polecat-execution §9.5 Teardown contract).
-	// No-op for local rigs (LocalBackend.Teardown is a no-op, Discover empty).
-	d.teardownRemoteExecution(rigName, polecatName)
-
 	// Kill the tmux session (and all descendant processes)
-	if err := d.tmux.KillSessionWithProcesses(sessionName); err != nil {
-		d.logger.Printf("Warning: failed to kill idle polecat session %s: %v", sessionName, err)
+	killErr := d.tmux.KillSessionWithProcesses(sessionName)
+
+	// For a remote backend the pane is only the launcher, so the worker session
+	// is released too. After the kill: a worker releases no session whose agent
+	// is still running. No-op for local rigs.
+	d.releaseRemoteExecution(rigName, polecatName)
+
+	if killErr != nil {
+		d.logger.Printf("Warning: failed to kill idle polecat session %s: %v", sessionName, killErr)
 		return
 	}
 
