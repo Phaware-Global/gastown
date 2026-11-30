@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -41,5 +42,21 @@ func TestForcedDoltPortRefusesDaemonDoltLifecycle(t *testing.T) {
 	}
 	if got := (&Daemon{}).doltServerPort(); got != 4001 {
 		t.Errorf("doltServerPort without a manager = %d, want 4001", got)
+	}
+}
+
+// A town has one daemon, which spawns its agents and exports its backups, so a
+// forced tree may not be the one to start it.
+func TestForcedDoltPortRefusesNewDaemon(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "4001")
+	town := t.TempDir()
+
+	_, err := New(DefaultConfig(town))
+
+	if err == nil || !strings.Contains(err.Error(), doltport.ForceEnv) {
+		t.Errorf("New = %v, want a refusal naming %s", err, doltport.ForceEnv)
+	}
+	if entries, _ := os.ReadDir(town); len(entries) != 0 {
+		t.Errorf("New wrote to the town: %v", entries)
 	}
 }

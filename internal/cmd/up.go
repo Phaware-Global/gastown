@@ -523,6 +523,9 @@ func disableCurrentAgentDND(townRoot string) (bool, error) {
 	return true, nil
 }
 
+// daemonExecutable names the binary ensureDaemon runs; tests replace it.
+var daemonExecutable = os.Executable
+
 // ensureDaemon starts the daemon if not running.
 func ensureDaemon(townRoot string) error {
 	// GH#2656: Don't restart the daemon while gt down is running.
@@ -556,7 +559,10 @@ func ensureDaemon(townRoot string) error {
 	}
 
 	// Start daemon
-	gtPath, err := os.Executable()
+	if err := doltport.Refuse("starting the daemon"); err != nil {
+		return err
+	}
+	gtPath, err := daemonExecutable()
 	if err != nil {
 		return err
 	}

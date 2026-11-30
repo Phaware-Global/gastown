@@ -344,6 +344,12 @@ var cleanupLegacySocketsForDaemon = func(townRoot string) (int, int) {
 
 // New creates a new daemon instance.
 func New(config *Config) (*Daemon, error) {
+	// A town has one daemon, which spawns its agents and exports its backups
+	// with the environment it started in.
+	if err := doltport.Refuse("starting the daemon"); err != nil {
+		return nil, err
+	}
+
 	// Ensure daemon directory exists
 	daemonDir := filepath.Dir(config.LogFile)
 	if err := os.MkdirAll(daemonDir, 0755); err != nil {
@@ -467,9 +473,6 @@ func New(config *Config) (*Daemon, error) {
 			logger.Printf("Set BEADS_DOLT_SERVER_HOST=%s from Dolt config", doltCfg.Host)
 		}
 	}
-	// After the configuration loaded into the environment above.
-	doltport.Setenv()
-
 	// PATCH-006: Resolve binary paths at startup.
 	gtPath, err := exec.LookPath("gt")
 	if err != nil {

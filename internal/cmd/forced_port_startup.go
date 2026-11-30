@@ -51,12 +51,13 @@ func checkForcedDoltPort(cmd *cobra.Command) error {
 	return forcedPortRefusal(cmd)
 }
 
-// forcedPortRefusal refuses the commands outside gt dolt that stop the town's
-// services or create, remove or rewrite its databases.
+// forcedPortRefusal refuses the commands outside gt dolt that start or stop the
+// town's services or create, remove or rewrite its databases.
 func forcedPortRefusal(cmd *cobra.Command) error {
 	refused := false
 	switch cmd {
-	case downCmd, shutdownCmd, daemonStopCmd, rigAddCmd, rigRemoveCmd, installCmd, repairCmd:
+	case downCmd, shutdownCmd, daemonStartCmd, daemonRunCmd, daemonStopCmd, rigAddCmd, rigRemoveCmd,
+		installCmd, repairCmd, maintainCmd:
 		refused = true
 	case upgradeCmd:
 		refused = !upgradeDryRun
