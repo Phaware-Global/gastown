@@ -41,6 +41,9 @@ type Checkpointer struct {
 	// (used by the final shutdown flush, which must capture what's there).
 	Debounce time.Duration
 
+	// GitTimeout bounds each git command (default 2m).
+	GitTimeout time.Duration
+
 	lastTree string // tree hash of the last checkpoint taken (skip no-ops)
 }
 
