@@ -280,7 +280,7 @@ func (d *Daemon) exportTableToJsonl(table, query, dir, dataDir string) (int, err
 	// Prefer querying the running server (accurate, up-to-date data) over embedded
 	// mode (reads on-disk state which may lag behind server commits).
 	host := "127.0.0.1"
-	port := d.doltServerPort()
+	port := 3307
 	user := "root"
 	password := ""
 	useServer := false
