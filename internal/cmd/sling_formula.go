@@ -312,7 +312,7 @@ func runSlingFormula(ctx context.Context, args []string) error {
 		if err != nil {
 			// Rollback: unhook wisp, delete Dolt branch, clean up polecat worktree/agent bead
 			rollbackSlingArtifactsFn(resolved.NewPolecatInfo, wispRootID, "", "")
-			return fmt.Errorf("starting polecat session: %w", err)
+			return reportSessionRollback(resolved.NewPolecatInfo.PolecatName, wispRootID, err)
 		}
 		targetPane = pane
 	}

@@ -1495,6 +1495,8 @@ if [ "$1" = "sling" ]; then
   echo "$@" >> "` + slingLogPath + `"
   if [ ! -f "` + slingCountPath + `" ]; then
     echo "1" > "` + slingCountPath + `"
+    echo "WARNING: stale binary" >&2
+    echo "Polecat Toast spawned"
     echo "dispatch failed" >&2
     exit 1
   fi
@@ -1513,6 +1515,20 @@ exit 0
 	}
 
 	m := NewConvoyManager(townRoot, logger, "gt", 10*time.Minute, nil, nil, nil)
+
+	defer func() {
+		all := strings.Join(logged, "\n")
+		for _, want := range []string{
+			"sling gt-fail1 failed: exit status 1: dispatch failed",
+			"sling gt-fail1 warning: stale binary",
+			"sling gt-fail1 output: Polecat Toast spawned",
+			"sling gt-fail1 output: dispatch failed",
+		} {
+			if !strings.Contains(all, want) {
+				t.Errorf("log missing %q:\n%s", want, all)
+			}
+		}
+	}()
 
 	c := strandedConvoyInfo{
 		ID:          "hq-cv1",

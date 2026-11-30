@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -117,6 +118,8 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 		errMsg  string
 	}
 	results := make([]batchResult, 0, len(beadIDs))
+	rolledBack := 0
+	var lastRollback error
 	activeCount := 0 // Track active spawns for --max-concurrent throttling
 
 	var slingMode string
@@ -173,6 +176,11 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 
 		result, err := executeSling(params)
 		if err != nil {
+			var rollbackErr *sessionRollbackError
+			if errors.As(err, &rollbackErr) {
+				rolledBack++
+				lastRollback = err
+			}
 			errMsg := ""
 			if result != nil {
 				errMsg = result.ErrMsg
@@ -219,6 +227,13 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 				fmt.Printf("  %s %s: %s\n", style.Dim.Render("✗"), r.beadID, r.errMsg)
 			}
 		}
+	}
+	// Other partial failures exit zero; a rolled-back spawn must not, because
+	// its "spawned" line reads as success.
+	if rolledBack > 0 {
+		fmt.Printf("%s SLING FAILED: %d of %d beads rolled back after session start failed\n",
+			style.ErrorPrefix, rolledBack, len(beadIDs))
+		return fmt.Errorf("batch sling: %d of %d sessions failed to start: %w", rolledBack, len(beadIDs), lastRollback)
 	}
 	if successCount == 0 && len(beadIDs) > 0 {
 		return fmt.Errorf("batch sling failed: 0/%d succeeded", len(beadIDs))

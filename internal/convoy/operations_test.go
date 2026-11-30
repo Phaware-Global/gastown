@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1197,6 +1198,34 @@ func TestDispatchIssue_Failure(t *testing.T) {
 	err := dispatchIssue(context.Background(), townRoot, "test-fail", "myrig", gtPath, "")
 	if err == nil {
 		t.Fatal("dispatchIssue should return error when gt exits 1")
+	}
+}
+
+func TestLogDispatchFailure_LogsEveryLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping on windows")
+	}
+
+	gtPath := filepath.Join(t.TempDir(), "gt")
+	script := "#!/bin/sh\necho 'WARNING: stale binary' >&2\necho 'Polecat Toast spawned'\necho 'Error: no route to host' >&2\nexit 1\n"
+	if err := os.WriteFile(gtPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write gt stub: %v", err)
+	}
+
+	err := dispatchIssue(context.Background(), t.TempDir(), "test-fail", "myrig", gtPath, "")
+	var logged []string
+	logDispatchFailure(func(format string, args ...interface{}) {
+		logged = append(logged, fmt.Sprintf(format, args...))
+	}, "Convoy", "hq-cv1", "test-fail", err)
+
+	want := []string{
+		"Convoy: convoy hq-cv1: dispatch test-fail failed: exit status 1: Error: no route to host",
+		"Convoy: convoy hq-cv1: dispatch test-fail warning: stale binary",
+		"Convoy: convoy hq-cv1: dispatch test-fail output: Polecat Toast spawned",
+		"Convoy: convoy hq-cv1: dispatch test-fail error: no route to host",
+	}
+	if !slices.Equal(logged, want) {
+		t.Errorf("logged = %q, want %q", logged, want)
 	}
 }
 

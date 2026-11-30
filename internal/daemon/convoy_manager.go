@@ -854,11 +854,17 @@ func (m *ConvoyManager) feedFirstReady(c strandedConvoyInfo) {
 		cmd.Dir = m.townRoot
 		cmd.Env = bdMutationRoutingEnv(m.townRoot)
 		util.SetProcessGroup(cmd)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
+		// Both streams: sling reports its rollback on stdout.
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		cmd.Stderr = &output
 
 		if err := cmd.Run(); err != nil {
-			m.logger("Convoy %s: sling %s failed: %s", c.ID, issueID, util.FirstLine(stderr.String()))
+			summary, lines := util.FailureLog(err, output.String())
+			m.logger("Convoy %s: sling %s failed: %s", c.ID, issueID, summary)
+			for _, line := range lines {
+				m.logger("Convoy %s: sling %s %s", c.ID, issueID, line)
+			}
 			continue
 		}
 		return // Successfully dispatched one issue

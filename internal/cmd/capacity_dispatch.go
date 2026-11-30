@@ -232,6 +232,10 @@ func dispatchScheduledWork(townRoot, actor string, batchOverride int, dryRun boo
 					style.Dim.Render("○"), b.WorkBeadID, err)
 				return
 			} else {
+				// The daemon logs this command's output; without this line the
+				// cause reaches only the feed and the context bead.
+				fmt.Fprintf(os.Stderr, "%s Dispatch of %s to %s failed: %v\n",
+					style.ErrorPrefix, b.WorkBeadID, b.TargetRig, err)
 				_ = events.LogFeed(events.TypeSchedulerDispatchFailed, actor,
 					events.SchedulerDispatchFailedPayload(b.WorkBeadID, b.TargetRig, err.Error()))
 			}

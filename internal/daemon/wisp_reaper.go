@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -239,6 +240,10 @@ func (d *Daemon) noteReaperDispatchFailure(cause error) {
 	d.reaperDispatchEscalated = true
 }
 
+// reaperDispatchWaitDelay is how long to wait for sling's output to close after
+// sling itself has exited.
+const reaperDispatchWaitDelay = 10 * time.Second
+
 // dispatchReaperDog dispatches the mol-dog-reaper formula to a Dog via gt sling.
 func (d *Daemon) dispatchReaperDog(vars map[string]string) error {
 	args := []string{"sling", constants.MolDogReaper, "deacon/dogs"}
@@ -254,8 +259,17 @@ func (d *Daemon) dispatchReaperDog(vars map[string]string) error {
 	// daemon startup (PATCH-007) ensures the inherited env still finds
 	// gt/bd via os.Environ()'s PATH.
 	util.SetDetachedProcessGroup(cmd)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("gt sling: %w", err)
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	// A process sling leaves behind may hold the output pipe open.
+	cmd.WaitDelay = reaperDispatchWaitDelay
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		summary, lines := util.FailureLog(err, output.String())
+		for _, line := range lines {
+			d.logger.Printf("wisp_reaper: sling %s %s", constants.MolDogReaper, line)
+		}
+		return fmt.Errorf("gt sling: %s", summary)
 	}
 	return nil
 }

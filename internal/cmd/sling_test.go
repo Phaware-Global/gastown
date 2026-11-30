@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/config"
 )
@@ -946,9 +948,21 @@ exit /b 0
 		}
 	}
 
-	err = runSling(nil, []string{"gt-abc123", "gastown"})
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	out := captureStdout(t, func() {
+		err = runSling(cmd, []string{"gt-abc123", "gastown"})
+	})
 	if err == nil {
 		t.Fatalf("expected runSling to fail when the session never starts, not report success")
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if last := lines[len(lines)-1]; !strings.Contains(last, "SLING FAILED") ||
+		!strings.Contains(last, "gt-abc123") || !strings.Contains(last, "session died during startup") {
+		t.Errorf("stdout must end on the failure line, got %q", last)
+	}
+	if !cmd.SilenceUsage {
+		t.Errorf("flag usage would be printed after the failure")
 	}
 	if !strings.Contains(err.Error(), "starting polecat session") {
 		t.Fatalf("unexpected error: %v", err)
@@ -1247,6 +1261,57 @@ func TestBatchSlingRejectsMissingTargetRigDatabaseBeforeSpawn(t *testing.T) {
 	}
 	if spawnCalled {
 		t.Fatal("spawnPolecatForSling was called before target-rig database validation rejected the bead")
+	}
+}
+
+func TestBatchSlingEndsOnFailureLineWhenSessionsRollBack(t *testing.T) {
+	townRoot, _ := setupCrossDatabaseSlingGuardTest(t)
+	bdScript := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    show) echo '[{"title":"Test issue","status":"open","assignee":"","description":""}]'; exit 0 ;;
+  esac
+done
+exit 0
+`
+	bdScriptWindows := `@echo off
+for %%a in (%*) do (
+  if "%%a"=="show" (echo [{"title":"Test issue","status":"open","assignee":"","description":""}]& exit /b 0)
+)
+exit /b 0
+`
+	_ = writeBDStub(t, filepath.Join(townRoot, "bin"), bdScript, bdScriptWindows)
+
+	prevNoConvoy, prevNoBoot, prevHookRaw := slingNoConvoy, slingNoBoot, slingHookRawBead
+	prevSpawn, prevHook := spawnPolecatForSling, hookBeadWithRetryFn
+	prevStart, prevRollback := startPolecatSessionFn, rollbackSlingArtifactsFn
+	t.Cleanup(func() {
+		slingNoConvoy, slingNoBoot, slingHookRawBead = prevNoConvoy, prevNoBoot, prevHookRaw
+		spawnPolecatForSling, hookBeadWithRetryFn = prevSpawn, prevHook
+		startPolecatSessionFn, rollbackSlingArtifactsFn = prevStart, prevRollback
+	})
+	slingNoConvoy, slingNoBoot, slingHookRawBead = true, true, true
+
+	spawnPolecatForSling = func(rigName string, opts SlingSpawnOptions) (*SpawnedPolecatInfo, error) {
+		return &SpawnedPolecatInfo{RigName: rigName, PolecatName: "Toast", ClonePath: filepath.Join(townRoot, "fake-polecat")}, nil
+	}
+	hookBeadWithRetryFn = func(beadID, targetAgent, hookDir string) error { return nil }
+	startPolecatSessionFn = func(*SpawnedPolecatInfo) (string, error) {
+		return "", errors.New("simulated: session died during startup")
+	}
+	rollbackSlingArtifactsFn = func(*SpawnedPolecatInfo, string, string, string) {}
+
+	var err error
+	out := captureStdout(t, func() {
+		err = runBatchSling([]string{"gt-abc123"}, "gastown", filepath.Join(townRoot, ".beads"))
+	})
+	var rolledBack *sessionRollbackError
+	if !errors.As(err, &rolledBack) {
+		t.Fatalf("err = %v, want a session rollback error", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if last := lines[len(lines)-1]; !strings.Contains(last, "SLING FAILED: 1 of 1") {
+		t.Errorf("stdout must end on the failure line, got %q\n%s", last, out)
 	}
 }
 
