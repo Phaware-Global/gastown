@@ -18,6 +18,9 @@ var spawnPolecatForSling = SpawnPolecatForSling
 // resolveTargetAgentFn is a seam for tests. Production uses resolveTargetAgent.
 var resolveTargetAgentFn = resolveTargetAgent
 
+// namedPolecatRestartCheck is a seam for tests.
+var namedPolecatRestartCheck = checkPolecatRestart
+
 // resolveTargetAgent converts a target spec to agent ID, pane, and hook root.
 func resolveTargetAgent(target string) (agentID string, pane string, hookRoot string, err error) {
 	// First resolve to session name
@@ -150,6 +153,7 @@ type ResolveTargetOptions struct {
 	BaseBranch           string // Override base branch for polecat worktree
 	ResumeBranch         string // Existing branch to resume (e.g. PR head); mutually exclusive with BaseBranch
 	SkipPolecatAdmission bool   // Caller already holds a capacity reservation
+	TargetHoldsBead      bool   // The target already holds the bead, so its branch is left alone
 }
 
 // ResolvedTarget holds the results of target resolution.

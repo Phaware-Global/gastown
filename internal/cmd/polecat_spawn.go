@@ -63,6 +63,7 @@ type SlingSpawnOptions struct {
 	BaseBranch    string // Override base branch for polecat worktree (e.g., "develop", "release/v2")
 	ResumeBranch  string // Resume an existing branch (e.g. PR head) instead of creating polecat/<name>/<bead>@<ts>
 	SkipAdmission bool   // Caller already holds a polecat admission reservation
+	Polecat       string // Provision this existing polecat instead of picking or creating one
 }
 
 // slingPolecatManager is the part of polecat.Manager that spawning for sling uses.
