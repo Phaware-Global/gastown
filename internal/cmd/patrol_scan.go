@@ -81,6 +81,13 @@ func init() {
 
 var patrolScanProgressInterval = 10 * time.Second
 
+// The scan passes; vars so tests can observe the options they are given.
+var (
+	detectZombies       = witness.DetectZombiePolecatsWithOptions
+	detectStalls        = witness.DetectStalledPolecatsWithOptions
+	discoverCompletions = witness.DiscoverCompletionsWithOptions
+)
+
 // PatrolScanOutput is the JSON output format for patrol scan results.
 type PatrolScanOutput struct {
 	Rig         string                    `json:"rig"`
@@ -177,13 +184,13 @@ func runPatrolScan(cmd *cobra.Command, args []string) error {
 	// are sent exclusively below via --notify, avoiding double-send.
 	diagnostics := cmd.ErrOrStderr()
 	zombieResult := runPatrolScanPhase(diagnostics, "zombie detection", func() *witness.DetectZombiePolecatsResult {
-		return witness.DetectZombiePolecatsWithOptions(bd, workDir, rigName, router, witness.DetectZombieOptions{NoRestart: patrolScanNoRestart})
+		return detectZombies(bd, workDir, rigName, router, witness.DetectZombieOptions{NoRestart: patrolScanNoRestart})
 	})
 	stallResult := runPatrolScanPhase(diagnostics, "stall detection", func() *witness.DetectStalledPolecatsResult {
-		return witness.DetectStalledPolecats(workDir, rigName)
+		return detectStalls(workDir, rigName, witness.DetectStalledOptions{})
 	})
 	completionResult := runPatrolScanPhase(diagnostics, "completion discovery", func() *witness.DiscoverCompletionsResult {
-		return witness.DiscoverCompletions(bd, workDir, rigName, router)
+		return discoverCompletions(bd, workDir, rigName, router, witness.DiscoverCompletionsOptions{})
 	})
 
 	// Build patrol receipts for zombies

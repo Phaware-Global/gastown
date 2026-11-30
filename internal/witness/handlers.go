@@ -1170,6 +1170,8 @@ type DetectZombieOptions struct {
 	// no session restart and no archive-nuke of already-merged work. Used to
 	// enforce a detect-and-flag-only hold.
 	NoRestart bool
+	// NoKeystrokes withholds the nudges a scan would type into a session.
+	NoKeystrokes bool
 }
 
 // restartSuppressedAction is the Action recorded for a zombie whose restart
@@ -2467,6 +2469,18 @@ type DetectStalledPolecatsResult struct {
 // order changes between Claude Code releases (2.1.299 pre-selects "No, exit");
 // a dialog it cannot interpret is reported as an escalation, never guessed at.
 func DetectStalledPolecats(workDir, rigName string) *DetectStalledPolecatsResult {
+	return DetectStalledPolecatsWithOptions(workDir, rigName, DetectStalledOptions{})
+}
+
+// DetectStalledOptions tunes DetectStalledPolecats.
+type DetectStalledOptions struct {
+	// NoKeystrokes reports stalls without sending the session any key.
+	NoKeystrokes bool
+}
+
+// DetectStalledPolecatsWithOptions is DetectStalledPolecats with
+// caller-supplied options.
+func DetectStalledPolecatsWithOptions(workDir, rigName string, opts DetectStalledOptions) *DetectStalledPolecatsResult {
 	result := &DetectStalledPolecatsResult{}
 
 	// Find town root for path resolution and session naming
@@ -2608,6 +2622,18 @@ type DiscoverCompletionsResult struct {
 // This implements 'Discover Don't Track' (PRIMING.md principle #4): the witness
 // observes completion state from beads each cycle rather than relying on mail.
 func DiscoverCompletions(bd *BdCli, workDir, rigName string, router *mail.Router) *DiscoverCompletionsResult {
+	return DiscoverCompletionsWithOptions(bd, workDir, rigName, router, DiscoverCompletionsOptions{})
+}
+
+// DiscoverCompletionsOptions tunes DiscoverCompletions.
+type DiscoverCompletionsOptions struct {
+	// NoKeystrokes routes completions without nudging any session.
+	NoKeystrokes bool
+}
+
+// DiscoverCompletionsWithOptions is DiscoverCompletions with caller-supplied
+// options.
+func DiscoverCompletionsWithOptions(bd *BdCli, workDir, rigName string, router *mail.Router, opts DiscoverCompletionsOptions) *DiscoverCompletionsResult {
 	result := &DiscoverCompletionsResult{}
 
 	townRoot, err := workspace.Find(workDir)
