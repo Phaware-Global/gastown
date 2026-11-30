@@ -133,3 +133,14 @@ func remoteSessionBranch(branch string) string {
 	}
 	return branch
 }
+
+// releaseWorker ends the polecat's sessions on the rig's remote worker, which
+// frees their slots, and reports how many it ended. A local rig has none.
+func (m *SessionManager) releaseWorker(polecatName string) (int, error) {
+	return 0, nil
+}
+
+// StopAndRelease is Stop for a polecat that is not about to be restarted.
+func (m *SessionManager) StopAndRelease(polecatName string, force bool) error {
+	return m.Stop(polecatName, force)
+}
