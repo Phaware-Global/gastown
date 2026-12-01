@@ -89,6 +89,7 @@ func TestEnvDumpGuardBlocks(t *testing.T) {
 		"ps e",
 		"ps axeww",
 		"ps -wwE -p 1",
+		"ps -auxE",
 		"ps ewwp 123",
 		"ps axeo pid,command",
 		"ps -ax -o pid,command e",

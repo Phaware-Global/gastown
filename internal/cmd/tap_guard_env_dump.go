@@ -615,16 +615,14 @@ func psShowsEnvironment(args []envWord) bool {
 		switch {
 		case strings.HasPrefix(a, "--"):
 		case strings.HasPrefix(a, "-"):
-			// The first value letter ends the options in the word.
-			flags := a[1:]
-			if v := strings.IndexAny(flags, psValueFlags); v >= 0 {
-				if v == len(flags)-1 {
-					i++
-				}
-				flags = flags[:v]
-			}
-			if strings.Contains(flags, "E") {
+			// E counts even after a value letter: legacy ps reads -auxE as
+			// options, not as the user "xE".
+			if strings.Contains(a, "E") {
 				return true
+			}
+			// A value letter ending the word takes the next word.
+			if v := strings.IndexAny(a[1:], psValueFlags); v >= 0 && v == len(a)-2 {
+				i++
 			}
 		default:
 			// A BSD option word, which may end in a letter that takes the
