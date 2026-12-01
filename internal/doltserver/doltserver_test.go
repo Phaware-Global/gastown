@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 // =============================================================================
@@ -1841,6 +1843,7 @@ func TestEnsureMetadata_RepairsMissingDoltFields(t *testing.T) {
 // correct port from DefaultConfig. This is the root cause of "connection
 // refused" errors reported by community users after gt dolt fix-metadata.
 func TestEnsureMetadata_RepairsStalePort(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 
 	beadsDir := filepath.Join(townRoot, ".beads")
@@ -2289,6 +2292,7 @@ func TestIssuePrefixForRigInit_FallsBackToRigName(t *testing.T) {
 }
 
 func TestInitRigSeedsIssuePrefixEmbedded(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	if _, err := exec.LookPath("dolt"); err != nil {
 		t.Skip("dolt binary not available")
 	}
@@ -2437,7 +2441,8 @@ func TestListDatabases_MixedContent(t *testing.T) {
 // =============================================================================
 
 func TestGetConnectionString(t *testing.T) {
-	t.Setenv("GT_DOLT_PORT", "") // expects the built-in default; connects to nothing
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
+	t.Setenv("GT_DOLT_PORT", "")    // expects the built-in default; connects to nothing
 	townRoot := t.TempDir()
 	s := GetConnectionString(townRoot)
 	if s != "root@tcp(127.0.0.1:3307)/" {
@@ -2446,7 +2451,8 @@ func TestGetConnectionString(t *testing.T) {
 }
 
 func TestGetConnectionStringForRig(t *testing.T) {
-	t.Setenv("GT_DOLT_PORT", "") // expects the built-in default; connects to nothing
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
+	t.Setenv("GT_DOLT_PORT", "")    // expects the built-in default; connects to nothing
 	townRoot := t.TempDir()
 	s := GetConnectionStringForRig(townRoot, "hq")
 	if s != "root@tcp(127.0.0.1:3307)/hq" {
@@ -3609,6 +3615,7 @@ func TestCollectReferencedDatabases_NoRigsJSON(t *testing.T) {
 }
 
 func TestRemoveDatabase_RemovesDirectory(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	dataDir := filepath.Join(townRoot, ".dolt-data")
 
@@ -3633,6 +3640,7 @@ func TestRemoveDatabase_RemovesDirectory(t *testing.T) {
 }
 
 func TestRemoveDatabase_ErrorOnMissing(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	dataDir := filepath.Join(townRoot, ".dolt-data")
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
@@ -3649,6 +3657,7 @@ func TestRemoveDatabase_ErrorOnMissing(t *testing.T) {
 }
 
 func TestRemoveDatabase_RefusesProtectedSharedServerDatabase(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	dataDir := filepath.Join(townRoot, ".dolt-data")
 	dbPath := setupDoltDB(t, dataDir, "beads_global")
@@ -3718,6 +3727,7 @@ func TestDatabaseExists_FalseForMissing(t *testing.T) {
 }
 
 func TestFindOrphanedDatabases_EndToEnd(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Simulates the exact scenario from the bug report:
 	// .dolt-data/ contains beads_wy/ (old) and wyvern/ (new).
 	// Only wyvern is referenced. beads_wy should be detected as orphaned.
@@ -3880,6 +3890,7 @@ func TestHostPort(t *testing.T) {
 }
 
 func TestDefaultConfig_EnvVarOverrides(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 
 	t.Setenv("GT_DOLT_HOST", "10.0.0.5")
@@ -3904,7 +3915,8 @@ func TestDefaultConfig_EnvVarOverrides(t *testing.T) {
 }
 
 func TestDefaultConfig_EnvVarPartialOverride(t *testing.T) {
-	t.Setenv("GT_DOLT_PORT", "") // expects the built-in default; connects to nothing
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
+	t.Setenv("GT_DOLT_PORT", "")    // expects the built-in default; connects to nothing
 	townRoot := t.TempDir()
 
 	// Only override host, rest should keep defaults
@@ -3927,6 +3939,7 @@ func TestDefaultConfig_EnvVarPartialOverride(t *testing.T) {
 }
 
 func TestDefaultConfig_InvalidPortIgnored(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 
 	t.Setenv("GT_DOLT_PORT", "not-a-number")
@@ -3938,6 +3951,7 @@ func TestDefaultConfig_InvalidPortIgnored(t *testing.T) {
 }
 
 func TestDefaultConfig_ConfigYAMLBeatsDaemonJSON(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	dataDir := filepath.Join(townRoot, ".dolt-data")
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
@@ -3961,6 +3975,7 @@ func TestDefaultConfig_ConfigYAMLBeatsDaemonJSON(t *testing.T) {
 }
 
 func TestDefaultConfig_DaemonJSONFallbackWithoutConfigOrEnv(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	t.Setenv("GT_DOLT_PORT", "")
 	mayorDir := filepath.Join(townRoot, "mayor")
@@ -3978,6 +3993,7 @@ func TestDefaultConfig_DaemonJSONFallbackWithoutConfigOrEnv(t *testing.T) {
 }
 
 func TestDefaultConfig_IgnoreConfigUsesEnvPort(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	dataDir := filepath.Join(townRoot, ".dolt-data")
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
@@ -4131,6 +4147,7 @@ func TestWaitForReady_NoServerConfigured(t *testing.T) {
 }
 
 func TestWaitForReady_ServerAlreadyListening(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Start a TCP listener, then verify WaitForReady succeeds quickly.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -4207,6 +4224,7 @@ func TestWaitForReady_TimeoutWhenNoServer(t *testing.T) {
 }
 
 func TestWaitForReady_ServerBecomesReady(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Simulate the race: start WaitForReady, then start a listener after a delay.
 	// WaitForReady should eventually succeed.
 
@@ -4947,6 +4965,7 @@ func TestCountDoltDatabases(t *testing.T) {
 // refuses to delete databases with >1MB of data when the server is offline
 // and --force is not set. (gt-xvh)
 func TestRemoveDatabase_RefusesLargeDBWhenServerDown(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 
 	// Skip if a server answers on the configured port: IsRunning would detect
@@ -4985,6 +5004,7 @@ func TestRemoveDatabase_RefusesLargeDBWhenServerDown(t *testing.T) {
 // TestRemoveDatabase_AllowsSmallDBWhenServerDown verifies that small databases
 // (<1MB) can be removed even when the server is offline. (gt-xvh)
 func TestRemoveDatabase_AllowsSmallDBWhenServerDown(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	dataDir := filepath.Join(townRoot, ".dolt-data")
 	setupDoltDB(t, dataDir, "small_orphan")

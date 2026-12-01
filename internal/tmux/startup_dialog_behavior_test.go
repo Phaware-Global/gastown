@@ -201,7 +201,7 @@ func TestDismissStartupDialogsBlind_SelectsYesOnTrustDialog(t *testing.T) {
 				tm := newTestTmux(t)
 				session := layout.start(t, tm, claudeTrustTitle, 0, options...)
 
-				if err := tm.DismissStartupDialogsBlind(session); err != nil {
+				if _, err := tm.DismissStartupDialogsBlind(session); err != nil {
 					t.Fatalf("DismissStartupDialogsBlind: %v", err)
 				}
 				if got := chosen(t, tm, session); got != trustYes {

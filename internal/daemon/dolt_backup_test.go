@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 func TestDoltOffsiteEnabled(t *testing.T) {
@@ -64,6 +66,7 @@ func townDoltEndpoint(t *testing.T, listening bool) net.Listener {
 }
 
 func TestDoltServerAcceptingConnections(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var logs []string
 	logf := func(format string, v ...interface{}) { logs = append(logs, fmt.Sprintf(format, v...)) }
 	townRoot := t.TempDir()
@@ -195,6 +198,7 @@ func serverManager(t *testing.T, listening bool) *DoltServerManager {
 }
 
 func TestSyncBackupCycleSkipsWhenServerDown(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	calls := fakeDolt(t, "exit 0")
 	d, dataDir := newBackupTestDaemon(t, context.Background())
 	d.doltServer = serverManager(t, false)
@@ -240,6 +244,7 @@ func TestSyncBackupCycleAbortsAfterTimeout(t *testing.T) {
 }
 
 func TestSyncBackupCycleSkipsWhenUnmanagedServerDown(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	calls := fakeDolt(t, "exit 0")
 	d, dataDir := newBackupTestDaemon(t, context.Background())
 	townDoltEndpoint(t, false)
@@ -254,6 +259,7 @@ func TestSyncBackupCycleSkipsWhenUnmanagedServerDown(t *testing.T) {
 }
 
 func TestSyncBackupDoesNotRetryAfterServerStops(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	d, dataDir := newBackupTestDaemon(t, context.Background())
 	ln := townDoltEndpoint(t, true)
 	// The first attempt fails and takes the server down with it.

@@ -878,3 +878,12 @@ func TestProvision_SkipsAsyncTrafficMatchesExactID(t *testing.T) {
 	assert.Equal(t, "gt-MyRig-furiosa", ep.ID)
 	assert.Equal(t, "gt-MyRig-furiosa", signer.gotCN, "must still complete the CSR exchange through the noise")
 }
+
+// A worker that predates release_idle cannot release: the caller must be able
+// to tell that from a failure a retry would clear.
+func TestReleaseOnAWorkerWithoutReleaseIdle(t *testing.T) {
+	w := newFakeWorker(t)
+	b, _ := testBackend(t, w)
+	err := b.Release(context.Background(), execution.Endpoint{ID: "demo-furiosa"})
+	assert.ErrorIs(t, err, execution.ErrReleaseUnsupported)
+}
