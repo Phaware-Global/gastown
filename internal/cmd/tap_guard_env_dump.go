@@ -58,7 +58,9 @@ not a safe substitute: a pattern that does not match prints everything.
 
 Blocked:
   - env, printenv, set, export, export -p, declare, typeset and readonly when
-    they list variables, and ps forms that show process environments (e, -E)
+    they list variables
+  - ps with e or E among its option letters, dashed or not (axE, eww, -ef), or
+    with an output keyword naming the environment. Use ps -A rather than -e
   - printenv, declare -p, typeset or export -p of a secret variable
   - any of these prints, or echo and printf, of an indirect expansion or
     nameref (${!name}, ${name@P}, zsh ${(P)name} and ${(e)name}, declare -n),
@@ -73,9 +75,10 @@ Blocked:
   - echo, printf or print of a secret variable, and heredocs or here-strings
     that print one, including through a variable assigned from it
   - reading /proc/<pid>/environ
-  - pgrep -a, --list-full, or -f together with -l, and launchctl procinfo. On
-    macOS a process that rewrote its title (Node's process.title) makes
-    pgrep -fl print that process's environment
+  - pgrep -a or --list-full, pgrep or pkill with -f and -l, pkill with -f and
+    -I, and launchctl procinfo. On macOS a process that rewrote its title
+    (Node's process.title) makes these forms of pgrep and pkill print that
+    process's environment
   - any pipeline that starts with one of these, whatever filters follow
   - echo or printf of a secret piped into a program, which cannot be told apart
     from a program that displays its input
@@ -84,7 +87,7 @@ A secret variable is an upper-case name containing TOKEN, SECRET, PASSWORD,
 PASSWD or CREDENTIAL, or ending in KEY or PAT as its own word (API_KEY,
 GITHUB_PAT).
 
-Allowed: pgrep -l (process names), pgrep -f (IDs), ps without e or -E,
+Allowed: pgrep -l (process names), pgrep -f (IDs), pkill -f, ps without e or E,
 listing names only (compgen -e, which is a bash builtin: from zsh run
 bash -c 'compgen -e'), presence checks (test -n "$VAR" && echo set,
 "${VAR:+set}", ${#VAR}), listing names or array keys by indirection
@@ -162,7 +165,7 @@ var (
 	procEnviron = regexp.MustCompile(`^/proc/(\$\([^)]*\)|\S)*environ$`)
 	// suspiciousText decides whether a command that cannot be parsed is
 	// refused.
-	suspiciousText = regexp.MustCompile(`\b(env|printenv|set|export|declare|typeset|readonly|environ|pgrep|procinfo)\b|\$\{?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|KEY|PAT)`)
+	suspiciousText = regexp.MustCompile(`\b(env|printenv|set|export|declare|typeset|readonly|environ|pgrep|pkill|procinfo)\b|\$\{?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|KEY|PAT)`)
 )
 
 func isSecretVarName(name string) bool {
@@ -308,11 +311,11 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 		return s.declare(name, args)
 	case "ps":
 		if psShowsEnvironment(args) {
-			return "this ps form prints process environments"
+			return "this ps form can print process environments (to list every process use ps -A, not -e)"
 		}
-	case "pgrep":
-		if pgrepShowsArguments(args) {
-			return "this pgrep form can print other processes' arguments and environments (use pgrep -l name, or pgrep -f pattern for IDs)"
+	case "pgrep", "pkill":
+		if pgrepShowsArguments(name, args) {
+			return "this " + name + " form can print other processes' arguments and environments (use pgrep -l name, or pgrep -f pattern for IDs)"
 		}
 	case "launchctl":
 		if len(args) > 0 && args[0].text == "procinfo" {
@@ -605,39 +608,73 @@ func (s *envScan) declare(builtin string, args []envWord) string {
 	return ""
 }
 
-// psValueFlags are the ps option letters that take a value.
-const psValueFlags = "oOpuUgGt"
+// The ps option letters that take a value differ between a dash word and a
+// dashless BSD word, where u and g are plain options. psFlagLetters are the
+// letters that can stand together in an option word.
+const (
+	psValueFlags    = "oOpuUgGt"
+	psBSDValueFlags = "oOptU"
+	psFlagLetters   = "aAcCdeEfghHjlLmMnrsSTuvwxXZ"
+)
 
-// psShowsEnvironment reports macOS -E and the BSD-style e option.
+// psEnvKeyword matches an output keyword that names the environment, alone or
+// attached to the option that takes it.
+var psEnvKeyword = regexp.MustCompile(`(?i)^(--format=|-?[a-z]*o)?env(iron(ment)?)?(=.*)?$`)
+
+// psOptionWord returns the option letters of a ps word, given without its dash,
+// and reports whether its last letter takes the next word as its value.
+func psOptionWord(word, valueFlags string) (letters string, takesNext bool) {
+	if n := len(word); n > 0 && strings.IndexByte(valueFlags, word[n-1]) >= 0 {
+		word, takesNext = word[:n-1], true
+	}
+	v := strings.IndexAny(word, valueFlags)
+	if v < 0 {
+		return word, takesNext
+	}
+	// What follows o or O is always its value. After another value letter,
+	// legacy ps may still read option letters: -auxe is not the user "xe".
+	if word[v] != 'o' && word[v] != 'O' && strings.Trim(word[v+1:], psFlagLetters) == "" {
+		return word, takesNext
+	}
+	return word[:v], false
+}
+
+// psShowsEnvironment reports the forms with e or E among the option letters, in
+// a dash or a BSD word, and output keywords that name the environment. A dashed
+// -e selects every process in the default macOS mode but prints environments in
+// legacy mode, so it is reported too; -A selects the same processes.
 func psShowsEnvironment(args []envWord) bool {
+	for _, a := range args {
+		for _, k := range strings.FieldsFunc(a.text, func(r rune) bool { return r == ',' || r == ' ' }) {
+			if psEnvKeyword.MatchString(k) {
+				return true
+			}
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i].text
 		switch {
+		case a == "--format" || a == "--sort":
+			i++ // the value is a keyword list, not option letters
 		case strings.HasPrefix(a, "--"):
 		case strings.HasPrefix(a, "-"):
-			// E counts even after a value letter: legacy ps reads -auxE as
-			// options, not as the user "xE".
-			if strings.Contains(a, "E") {
+			// E counts even inside what looks like an attached value.
+			letters, takesNext := psOptionWord(a[1:], psValueFlags)
+			if strings.Contains(a, "E") || strings.Contains(letters, "e") {
 				return true
 			}
-			// A value letter ending the word takes the next word.
-			if v := strings.IndexAny(a[1:], psValueFlags); v >= 0 && v == len(a)-2 {
+			if takesNext {
 				i++
 			}
 		default:
-			// A BSD option word, which may end in a letter that takes the
-			// next word as its value (ewwo pid,command).
-			flags, takesValue := a, false
-			if n := len(a); n > 0 && strings.IndexByte("oOptU", a[n-1]) >= 0 {
-				flags, takesValue = a[:n-1], true
+			letters, takesNext := psOptionWord(a, psBSDValueFlags)
+			if strings.Trim(letters, psFlagLetters) != "" {
+				continue // a PID or another operand
 			}
-			if strings.Trim(flags, "aAcCeEfghjlLmMrsSTuvwxX") != "" {
-				continue
-			}
-			if strings.Contains(flags, "e") {
+			if strings.ContainsAny(letters, "eE") {
 				return true
 			}
-			if takesValue {
+			if takesNext {
 				i++
 			}
 		}
@@ -645,9 +682,18 @@ func psShowsEnvironment(args []envWord) bool {
 	return false
 }
 
-// pgrepShowsArguments reports the forms that list full argument lists: -a and
-// --list-full (procps), and -l with -f.
-func pgrepShowsArguments(args []envWord) bool {
+// signalOption matches a signal given as pkill's first argument, whose letters
+// are not options.
+var signalOption = regexp.MustCompile(`(?i)^-(SIG)?(HUP|INT|QUIT|ILL|TRAP|ABRT|EMT|FPE|KILL|BUS|SEGV|SYS|PIPE|ALRM|TERM|URG|STOP|TSTP|CONT|CHLD|TTIN|TTOU|IO|XCPU|XFSZ|VTALRM|PROF|WINCH|INFO|USR1|USR2)$`)
+
+// pgrepShowsArguments reports the pgrep and pkill forms that print full argument
+// lists: -l with -f, pkill -I with -f (the confirmation prompt), and pgrep -a or
+// --list-full (procps). On macOS -a means something else to pkill.
+func pgrepShowsArguments(name string, args []envWord) bool {
+	pkill := name == "pkill"
+	if pkill && len(args) > 0 && signalOption.MatchString(args[0].text) {
+		args = args[1:]
+	}
 	var full, long bool
 	for i := 0; i < len(args); i++ {
 		a := args[i].text
@@ -666,7 +712,11 @@ func pgrepShowsArguments(args []envWord) bool {
 			for j := 1; j < len(a); j++ {
 				switch a[j] {
 				case 'a':
-					return true
+					if !pkill {
+						return true
+					}
+				case 'I':
+					long = long || pkill
 				case 'f':
 					full = true
 				case 'l':
