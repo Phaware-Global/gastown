@@ -175,6 +175,9 @@ echo "gt-new$n"
 			"{{rig}}", "app",
 			"{{patrol_label}}", "patrol",
 			"{{max_open_beads}}", "20",
+			"{{sling_backoff_base_seconds}}", "300",
+			"{{sling_backoff_cap_seconds}}", "21600",
+			"{{sling_max_failures}}", "5",
 		).Replace(block)
 		cmd := exec.Command(shell, "-c", script)
 		cmd.Env = append(os.Environ(), "FIX="+dir, "TMPDIR="+dir,

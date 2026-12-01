@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -35,10 +36,20 @@ func patrolBlocks(t *testing.T, stepID string) []string {
 	return blocks
 }
 
-// runPatrolBlock runs a block with stub bd and gt on PATH, and returns its output
-// and the dispatch calls made. The bd stub, as bd 1.1.0 does, prints a text line
-// when --json is absent. $BD_OWNED names a label that has an existing bead, $BD_BASE
-// is the number of unclosed patrol beads before the run, and $BD_FAIL_COUNT fails only the patrol-wide count, and $GT_FAIL makes gt fail.
+// Settings the dispatch tests substitute into the formula: a cap of 2 unclosed
+// patrol beads, and a backoff of 100s doubling to a 1000s cap, halting at 3 failures.
+const (
+	testNow     = 1000000
+	testBackoff = 100
+)
+
+// runPatrolBlock runs a block with stub bd, gt and date on PATH, and returns its
+// output and the calls made. The stubs keep beads as files in $FIX/beads: the
+// first line is the status, the others the labels. The bd stub, as bd 1.1.0 does,
+// prints a text line when --json is absent. $BD_BASE is the number of unclosed
+// patrol beads other than the ones in $FIX/beads, $BD_FAIL fails every bd list,
+// $BD_FAIL_COUNT only the patrol-wide count, $BD_FAIL_UPDATE every bd update,
+// $GT_FAIL gt sling, $GT_FAIL_ESCALATE gt escalate, and $NOW is the clock.
 func runPatrolBlock(t *testing.T, shell, dir, block string, env ...string) (output, calls string) {
 	t.Helper()
 	for _, tool := range []string{shell, "jq"} {
@@ -49,46 +60,81 @@ func runPatrolBlock(t *testing.T, shell, dir, block string, env ...string) (outp
 	bin := t.TempDir()
 	for name, body := range map[string]string{
 		"bd": `#!/bin/sh
+mkdir -p "$FIX/beads"
 case "$1" in
   list)
     [ -z "$BD_FAIL" ] || exit 1
     case "$*" in *--status*) echo "bd list filtered by status" >&2; exit 1 ;; esac
     case "$*" in *--json*) ;; *) echo "No issues found."; exit 0 ;; esac
-    if [ -n "$BD_OWNED" ]; then
-      case "$*" in *"$BD_OWNED"*) echo '[{"id":"gt-old"}]'; exit 0 ;; esac
+    want=; prev=
+    for a in "$@"; do
+      [ "$prev" != --label ] || want="$want $a"
+      prev=$a
+    done
+    perpr=
+    case "$*" in *pr-num-*) perpr=1 ;; *) [ -z "$BD_FAIL_COUNT" ] || exit 1 ;; esac
+    out=
+    for f in "$FIX"/beads/*; do
+      [ -e "$f" ] || continue
+      [ "$(head -1 "$f")" != closed ] || continue
+      ok=1
+      for l in $want; do tail -n +2 "$f" | grep -qx -- "$l" || ok=; done
+      [ -n "$ok" ] || continue
+      out="$out$(jq -nc --arg id "$(basename "$f")" --arg st "$(head -1 "$f")" \
+        --arg labels "$(tail -n +2 "$f")" \
+        '{id: $id, status: $st, labels: ($labels | split("\n") | map(select(. != "")))}')
+"
+    done
+    if [ -z "$perpr" ]; then
+      i=0
+      while [ "$i" -lt "${BD_BASE:-0}" ]; do
+        out="$out"'{"id":"gt-base","status":"hooked","labels":[]}
+'
+        i=$((i+1))
+      done
     fi
-    # $FIX/state has a line for each bead this run created and has not closed. A
-    # per-PR lookup counts the lines naming that PR and type; the patrol-wide count
-    # is $BD_BASE plus every line.
-    case "$*" in
-      *pr-num-*)
-        num=$(echo "$*" | sed 's/.*\(pr-num-[^ ]*\).*/\1/')
-        typ=$(echo "$*" | sed 's/.*\(pr-type-[^ ]*\).*/\1/')
-        n=$(cat "$FIX/state" 2>/dev/null | grep -c -- "$num $typ") ;;
-      *)
-        [ -z "$BD_FAIL_COUNT" ] || exit 1
-        n=$(( ${BD_BASE:-0} + $(cat "$FIX/state" 2>/dev/null | grep -c .) )) ;;
-    esac
-    printf '['; i=0
-    while [ "$i" -lt "$n" ]; do [ "$i" -eq 0 ] || printf ','; printf '{}'; i=$((i+1)); done
-    echo ']' ;;
+    printf '%s' "$out" | jq -s . ;;
   create)
     case " $* " in *" --silent "*) ;; *) echo "Created issue: gt-new" ;; esac
-    num=; typ=
+    n=$(( $(cat "$FIX/seq" 2>/dev/null || echo 0) + 1 )); echo $n > "$FIX/seq"
+    id=gt-new$n
+    echo open > "$FIX/beads/$id"
+    prev=
     for a in "$@"; do
-      case "$a" in
-        pr-num-*) num=$a ;;
-        pr-type-*) typ=$a; echo "$a" >> "$FIX/calls" ;;
-      esac
+      if [ "$prev" = --label ]; then
+        echo "$a" >> "$FIX/beads/$id"
+        case "$a" in pr-type-*) echo "$a" >> "$FIX/calls" ;; esac
+      fi
+      prev=$a
     done
-    echo "$num $typ" >> "$FIX/state"
-    echo gt-new ;;
+    echo "$id" ;;
+  update)
+    [ -z "$BD_FAIL_UPDATE" ] || exit 1
+    f="$FIX/beads/$2"; shift 2
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --add-label) echo "$2" >> "$f" ;;
+        --remove-label) grep -vx -- "$2" "$f" > "$f.tmp"; mv "$f.tmp" "$f" ;;
+      esac
+      shift 2
+    done ;;
   close)
-    echo "bd close $2" >> "$FIX/calls"
-    sed '$d' "$FIX/state" > "$FIX/state.tmp" && mv "$FIX/state.tmp" "$FIX/state" ;;
+    echo "bd close $2" >> "$FIX/calls" ;;
 esac
 `,
-		"gt": "#!/bin/sh\necho \"gt $*\" >> \"$FIX/calls\"\n[ -z \"$GT_FAIL\" ] || exit 1\n",
+		"gt": `#!/bin/sh
+case "$1" in
+  sling)
+    echo "gt $*" >> "$FIX/calls"
+    [ -z "$GT_FAIL" ] || exit 1
+    sed -i.bak '1s/.*/hooked/' "$FIX/beads/$2"; rm -f "$FIX/beads/$2.bak" ;;
+  escalate)
+    echo "gt escalate" >> "$FIX/calls"
+    echo "$*" >> "$FIX/escalations"
+    [ -z "$GT_FAIL_ESCALATE" ] || exit 1 ;;
+esac
+`,
+		"date": "#!/bin/sh\n[ \"$1\" = +%s ] && { echo \"${NOW:-" + strconv.Itoa(testNow) + "}\"; exit 0; }\nexec /bin/date \"$@\"\n",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
@@ -99,6 +145,9 @@ esac
 		"{{rig}}", "app",
 		"{{patrol_label}}", "patrol",
 		"{{max_open_beads}}", "2",
+		"{{sling_backoff_base_seconds}}", strconv.Itoa(testBackoff),
+		"{{sling_backoff_cap_seconds}}", "1000",
+		"{{sling_max_failures}}", "3",
 	).Replace(block)
 	cmd := exec.Command(shell, "-c", script)
 	cmd.Env = append(append(os.Environ(), "FIX="+dir,
@@ -114,20 +163,35 @@ esac
 	return string(out), string(b)
 }
 
+// patrolBead returns a bead's lines from the stub store: its status, then labels.
+func patrolBead(t *testing.T, dir, id string) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "beads", id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
 func TestPRFeedbackPatrolDispatch(t *testing.T) {
 	blocks := patrolBlocks(t, "dispatch-work")
 	if len(blocks) != 1 {
 		t.Fatalf("dispatch-work has %d bash blocks, want the dispatch loop alone", len(blocks))
 	}
 	loop := blocks[0]
-	const findings = `{"type":"review-feedback","number":7,"url":"u","title":"t","checks":[],"feedback":[]}
+	const both = `{"type":"review-feedback","number":7,"url":"u","title":"t","checks":[],"feedback":[]}
 {"type":"ci-failure","number":7,"url":"u","title":"t","checks":["lint"]}
 `
-	const review = "pr-type-review-feedback\ngt sling gt-new app\n"
-	const ci = "pr-type-ci-failure\ngt sling gt-new app\n"
-	const closed = "bd close gt-new\n"
+	const reviewOnly = `{"type":"review-feedback","number":7,"url":"u","title":"t","checks":[],"feedback":[]}
+`
+	const (
+		review   = "pr-type-review-feedback\ngt sling gt-new1 app\n"
+		ci       = "pr-type-ci-failure\ngt sling gt-new2 app\n"
+		resling  = "gt sling gt-new1 app\n"
+		escalate = "gt escalate\n"
+	)
 
-	write := func(t *testing.T) string {
+	setup := func(t *testing.T, findings string) string {
 		t.Helper()
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "patrol-findings.txt"), []byte(findings), 0o600); err != nil {
@@ -135,22 +199,55 @@ func TestPRFeedbackPatrolDispatch(t *testing.T) {
 		}
 		return dir
 	}
+	// seed stores a bead for PR 7's review feedback in the stub store.
+	seed := func(t *testing.T, dir, id string, lines ...string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(dir, "beads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, "patrol", "pr-num-7", "pr-type-review-feedback")
+		if err := os.WriteFile(filepath.Join(dir, "beads", id), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// cycle runs the loop once and returns the calls of that run alone.
+	cycle := func(t *testing.T, shell, dir string, env ...string) (out, calls string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(dir, "calls")); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return runPatrolBlock(t, shell, dir, loop, env...)
+	}
+	has := func(lines []string, want ...string) bool {
+		for _, w := range want {
+			found := false
+			for _, l := range lines {
+				found = found || l == w
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	retryAt := func(delay int) string { return "sling-retry-" + strconv.Itoa(testNow+delay) }
 
 	for _, shell := range []string{"bash", "zsh"} {
 		// The test cap is 2 unclosed patrol beads.
 		for _, tc := range []struct{ name, env, calls, out string }{
 			{"no existing beads", "", review + ci, ""},
-			{"dedup is per type", "BD_OWNED=pr-type-ci-failure", review, ""},
 			{"failed dedup lookup dispatches nothing", "BD_FAIL=1", "", ""},
 			{"failed count dispatches nothing", "BD_FAIL_COUNT=1", "", "cannot count patrol beads"},
 			{"at the cap", "BD_BASE=2", "", "2 unclosed patrol beads"},
-			// The count is taken before each dispatch, so a cycle that starts
+			// The count is taken before each bead, so a cycle that starts
 			// under the cap stops at it.
-			{"one under the cap dispatches exactly one", "BD_BASE=1", review, "2 unclosed patrol beads"},
-			{"failed sling closes its bead", "GT_FAIL=1", review + closed + ci + closed, ""},
+			{"one under the cap creates exactly one", "BD_BASE=1", review, "2 unclosed patrol beads"},
+			// A failed sling keeps its bead: nothing is closed, and the PR
+			// is not dispatched again before the backoff is over.
+			{"failed sling keeps its bead", "GT_FAIL=1", review + ci, "next try in 100s"},
 		} {
 			t.Run(shell+"/"+tc.name, func(t *testing.T) {
-				out, calls := runPatrolBlock(t, shell, write(t), loop, tc.env)
+				out, calls := runPatrolBlock(t, shell, setup(t, both), loop, tc.env)
 				if calls != tc.calls {
 					t.Errorf("calls = %q, want %q\n%s", calls, tc.calls, out)
 				}
@@ -160,15 +257,160 @@ func TestPRFeedbackPatrolDispatch(t *testing.T) {
 			})
 		}
 
-		t.Run(shell+"/next cycle retries after a failed sling", func(t *testing.T) {
-			dir := write(t)
-			runPatrolBlock(t, shell, dir, loop, "GT_FAIL=1")
-			if err := os.Remove(filepath.Join(dir, "calls")); err != nil {
-				t.Fatal(err)
-			}
+		t.Run(shell+"/dedup is per type", func(t *testing.T) {
+			dir := setup(t, both)
+			seed(t, dir, "gt-old", "hooked") // a slung review bead
 			out, calls := runPatrolBlock(t, shell, dir, loop)
-			if calls != review+ci {
-				t.Errorf("calls = %q, want %q\n%s", calls, review+ci, out)
+			if want := "pr-type-ci-failure\ngt sling gt-new1 app\n"; calls != want {
+				t.Errorf("calls = %q, want %q\n%s", calls, want, out)
+			}
+		})
+
+		t.Run(shell+"/repeated failure creates no new bead and backs off", func(t *testing.T) {
+			dir := setup(t, reviewOnly)
+			out, calls := cycle(t, shell, dir, "GT_FAIL=1")
+			if calls != review {
+				t.Fatalf("first cycle calls = %q, want %q\n%s", calls, review, out)
+			}
+			if got := patrolBead(t, dir, "gt-new1"); !has(got, "open", "sling-failures-1", retryAt(100)) {
+				t.Errorf("bead = %q, want open with failure 1 and retry at +100s", got)
+			}
+
+			// Inside the backoff: no new bead, no sling.
+			out, calls = cycle(t, shell, dir, "GT_FAIL=1", "NOW="+strconv.Itoa(testNow+99))
+			if calls != "" || !strings.Contains(out, "backing off") {
+				t.Errorf("cycle inside backoff: calls = %q\n%s", calls, out)
+			}
+
+			// After it: the same bead is slung again, and the wait doubles.
+			out, calls = cycle(t, shell, dir, "GT_FAIL=1", "NOW="+strconv.Itoa(testNow+100))
+			if calls != resling {
+				t.Errorf("retry calls = %q, want %q\n%s", calls, resling, out)
+			}
+			got := patrolBead(t, dir, "gt-new1")
+			if !has(got, "open", "sling-failures-2", "sling-retry-"+strconv.Itoa(testNow+300)) ||
+				has(got, "sling-failures-1", retryAt(100)) {
+				t.Errorf("bead = %q, want failure 2 retrying at +300s and the old labels replaced", got)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "beads", "gt-new2")); err == nil {
+				t.Error("a second bead was created")
+			}
+		})
+
+		t.Run(shell+"/backoff stops growing at the cap", func(t *testing.T) {
+			dir := setup(t, reviewOnly)
+			seed(t, dir, "gt-new1", "open", "sling-failures-2", retryAt(0))
+			// The test halts at 3 failures; raise the limit to reach the cap.
+			loopCap := strings.ReplaceAll(loop, "{{sling_max_failures}}", "9")
+			runPatrolBlock(t, shell, dir, loopCap, "GT_FAIL=1")
+			if got := patrolBead(t, dir, "gt-new1"); !has(got, "sling-failures-3", retryAt(400)) {
+				t.Errorf("bead = %q, want failure 3 waiting 400s", got)
+			}
+			now := 9999999
+			for i := 4; i <= 6; i++ {
+				now += 5000
+				runPatrolBlock(t, shell, dir, loopCap, "GT_FAIL=1", "NOW="+strconv.Itoa(now))
+			}
+			if got := patrolBead(t, dir, "gt-new1"); !has(got, "sling-failures-6", "sling-retry-"+strconv.Itoa(now+1000)) {
+				t.Errorf("bead = %q, want failure 6 waiting the 1000s cap", got)
+			}
+		})
+
+		t.Run(shell+"/recovery slings the same bead", func(t *testing.T) {
+			dir := setup(t, reviewOnly)
+			cycle(t, shell, dir, "GT_FAIL=1")
+			out, calls := cycle(t, shell, dir, "NOW="+strconv.Itoa(testNow+100))
+			if calls != resling {
+				t.Fatalf("recovery calls = %q, want %q\n%s", calls, resling, out)
+			}
+			got := patrolBead(t, dir, "gt-new1")
+			if got[0] != "hooked" || len(got) != 4 {
+				t.Errorf("bead = %q, want hooked with only its three dedup labels", got)
+			}
+			// A slung bead is being handled like any other.
+			if _, calls = cycle(t, shell, dir, "NOW="+strconv.Itoa(testNow+99999)); calls != "" {
+				t.Errorf("slung bead dispatched again: %q", calls)
+			}
+		})
+
+		t.Run(shell+"/halts and escalates once", func(t *testing.T) {
+			dir := setup(t, reviewOnly)
+			now := testNow
+			if _, calls := cycle(t, shell, dir, "GT_FAIL=1"); calls != review {
+				t.Fatalf("calls = %q", calls)
+			}
+			for _, wait := range []int{100, 200} {
+				now += wait
+				cycle(t, shell, dir, "GT_FAIL=1", "NOW="+strconv.Itoa(now))
+			}
+			got := patrolBead(t, dir, "gt-new1")
+			if !has(got, "open", "sling-failures-3", "sling-halted", "sling-escalated") {
+				t.Errorf("bead = %q, want halted and escalated", got)
+			}
+			for _, l := range got {
+				if strings.HasPrefix(l, "sling-retry-") {
+					t.Errorf("halted bead still has %s", l)
+				}
+			}
+			b, _ := os.ReadFile(filepath.Join(dir, "escalations"))
+			if n := strings.Count(string(b), "\n"); n != 1 || !strings.Contains(string(b), "PR #7 (review-feedback)") ||
+				!strings.Contains(string(b), "gt-new1") {
+				t.Errorf("escalations = %q, want exactly one for PR #7 and gt-new1", b)
+			}
+			// Later cycles, however late, neither sling nor escalate.
+			for _, later := range []int{1000, 100000, 10000000} {
+				out, calls := cycle(t, shell, dir, "GT_FAIL=1", "NOW="+strconv.Itoa(now+later))
+				if calls != "" || !strings.Contains(out, "halted") {
+					t.Errorf("cycle %d after the halt: calls = %q\n%s", later, calls, out)
+				}
+			}
+		})
+
+		t.Run(shell+"/failed escalation is tried again", func(t *testing.T) {
+			dir := setup(t, reviewOnly)
+			seed(t, dir, "gt-new1", "open", "sling-failures-2", retryAt(0))
+			_, calls := cycle(t, shell, dir, "GT_FAIL=1", "GT_FAIL_ESCALATE=1")
+			if calls != resling+escalate {
+				t.Fatalf("calls = %q, want a sling and an escalation", calls)
+			}
+			if got := patrolBead(t, dir, "gt-new1"); has(got, "sling-escalated") || !has(got, "sling-halted") {
+				t.Errorf("bead = %q, want halted and not escalated", got)
+			}
+			// The next cycle escalates without slinging, then never again.
+			if _, calls = cycle(t, shell, dir, "GT_FAIL=1"); calls != escalate {
+				t.Errorf("calls = %q, want only the escalation", calls)
+			}
+			if _, calls = cycle(t, shell, dir, "GT_FAIL=1"); calls != "" {
+				t.Errorf("calls = %q, want none after the escalation", calls)
+			}
+		})
+
+		t.Run(shell+"/retry is not held back by the cap", func(t *testing.T) {
+			dir := setup(t, reviewOnly)
+			seed(t, dir, "gt-new1", "open", "sling-failures-1", retryAt(0))
+			out, calls := cycle(t, shell, dir, "BD_BASE=5")
+			if calls != resling {
+				t.Errorf("calls = %q, want %q\n%s", calls, resling, out)
+			}
+		})
+
+		t.Run(shell+"/closing a halted bead dispatches the PR again", func(t *testing.T) {
+			dir := setup(t, reviewOnly)
+			seed(t, dir, "gt-old", "open", "sling-failures-3", "sling-halted", "sling-escalated")
+			if _, calls := cycle(t, shell, dir); calls != "" {
+				t.Fatalf("halted bead dispatched: %q", calls)
+			}
+			seed(t, dir, "gt-old", "closed", "sling-failures-3", "sling-halted", "sling-escalated")
+			if _, calls := cycle(t, shell, dir); calls != "pr-type-review-feedback\ngt sling gt-new1 app\n" {
+				t.Errorf("calls = %q, want a new bead slung", calls)
+			}
+		})
+
+		t.Run(shell+"/failure that cannot be recorded is reported", func(t *testing.T) {
+			dir := setup(t, reviewOnly)
+			out, _ := cycle(t, shell, dir, "GT_FAIL=1", "BD_FAIL_UPDATE=1")
+			if !strings.Contains(out, "could not record the failure on gt-new1") {
+				t.Errorf("output = %q", out)
 			}
 		})
 	}
