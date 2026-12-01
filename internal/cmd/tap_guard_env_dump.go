@@ -39,7 +39,7 @@ import (
 //
 //   - zsh flag delimiters that hide the name, e.g. ${(s:):)NAME}
 //   - command names, and arguments other than names and scripts, that are built
-//     at run time ($cmd, ps $flags)
+//     at run time ($cmd, pkill $flags)
 //   - values passed on through anything but a direct assignment: function
 //     arguments, loop variables, read, printf -v, files
 //   - launchctl print, which includes a service's configured environment
@@ -59,8 +59,10 @@ not a safe substitute: a pattern that does not match prints everything.
 Blocked:
   - env, printenv, set, export, export -p, declare, typeset and readonly when
     they list variables
-  - ps with e or E among its option letters, dashed or not (axE, eww, -ef), or
-    with an output keyword naming the environment. Use ps -A rather than -e
+  - ps in any form but these: the options -A -a -x -c -r -m -f -l -j, -p PIDS,
+    -u and -U USERS, -o and -O FIELDS. So dashless BSD words (aux), long
+    options, any dash word holding e or E (-ef; use -Af) and fields naming the
+    environment are blocked
   - printenv, declare -p, typeset or export -p of a secret variable
   - any of these prints, or echo and printf, of an indirect expansion or
     nameref (${!name}, ${name@P}, zsh ${(P)name} and ${(e)name}, declare -n),
@@ -87,8 +89,8 @@ A secret variable is an upper-case name containing TOKEN, SECRET, PASSWORD,
 PASSWD or CREDENTIAL, or ending in KEY or PAT as its own word (API_KEY,
 GITHUB_PAT).
 
-Allowed: pgrep -l (process names), pgrep -f (IDs), pkill -f, ps without e or E,
-listing names only (compgen -e, which is a bash builtin: from zsh run
+Allowed: pgrep -l (process names), pgrep -f (IDs), pkill -f, the ps forms
+not excluded above, listing names only (compgen -e, which is a bash builtin: from zsh run
 bash -c 'compgen -e'), presence checks (test -n "$VAR" && echo set,
 "${VAR:+set}", ${#VAR}), listing names or array keys by indirection
 (${!prefix*}, ${!array[@]}) and passing a secret to a program that uses it. Cutting
@@ -310,8 +312,8 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 	case "export", "declare", "typeset", "readonly", "local":
 		return s.declare(name, args)
 	case "ps":
-		if psShowsEnvironment(args) {
-			return "this ps form can print process environments (to list every process use ps -A, not -e)"
+		if !psAllowed(args) {
+			return "this ps form is not on the allowed list, since ps can print process environments. Allowed: " + psAllowedForms
 		}
 	case "pgrep", "pkill":
 		if pgrepShowsArguments(name, args) {
@@ -608,78 +610,82 @@ func (s *envScan) declare(builtin string, args []envWord) string {
 	return ""
 }
 
-// The ps option letters that take a value differ between a dash word and a
-// dashless BSD word, where u and g are plain options. psFlagLetters are the
-// letters that can stand together in an option word.
+// ps is denied by default. These are the option letters that are accepted: the
+// ones that stand alone and the ones that take a value.
 const (
-	psValueFlags    = "oOpuUgGt"
-	psBSDValueFlags = "oOptU"
-	psFlagLetters   = "aAcCdeEfghHjlLmMnrsSTuvwxXZ"
+	psFlags      = "Aaxcrmflj"
+	psValueFlags = "poOUu"
 )
 
-// psEnvKeyword matches an output keyword that names the environment, alone or
-// attached to the option that takes it.
-var psEnvKeyword = regexp.MustCompile(`(?i)^(--format=|-?[a-z]*o)?env(iron(ment)?)?(=.*)?$`)
+const psAllowedForms = "the options -A -a -x -c -r -m -f -l -j, -p PIDS, -u and -U USERS, " +
+	"-o and -O FIELDS (no environment fields); no dashless BSD words such as aux, " +
+	"no long options, and no e or E anywhere in a dash word (use -A, not -e)"
 
-// psOptionWord returns the option letters of a ps word, given without its dash,
-// and reports whether its last letter takes the next word as its value.
-func psOptionWord(word, valueFlags string) (letters string, takesNext bool) {
-	if n := len(word); n > 0 && strings.IndexByte(valueFlags, word[n-1]) >= 0 {
-		word, takesNext = word[:n-1], true
+var (
+	psPIDList  = regexp.MustCompile(`^[0-9]+([, ]+[0-9]+)*$`)
+	psUserList = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*([, ]+[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
+	// psFieldName is an output keyword, with the width procps accepts.
+	psFieldName = regexp.MustCompile(`^[%A-Za-z0-9_]*(:[0-9]+)?$`)
+	psEnvField  = regexp.MustCompile(`(?i)^env(iron(ment)?)?(:[0-9]+)?$`)
+)
+
+// psAllowed reports whether every word of a ps command is an accepted dash
+// option or the value of one. Anything else is refused, because ps reads a
+// dashless word as BSD options, where E prints process environments, even with
+// a PID attached (E1, eww$$). A dash word holding e or E is refused whole: -E
+// prints environments, and so does -e in legacy mode.
+func psAllowed(args []envWord) bool {
+	for i := 0; i < len(args); i++ {
+		word := args[i].text
+		if len(word) < 2 || word[0] != '-' || strings.ContainsAny(word, "eE") {
+			return false
+		}
+		flags, value, letter := word[1:], args[i], byte(0)
+		if v := strings.IndexAny(flags, psValueFlags); v >= 0 {
+			flags, value.text, letter = flags[:v], flags[v+1:], flags[v]
+		}
+		if strings.Trim(flags, psFlags) != "" {
+			return false
+		}
+		if letter == 0 {
+			continue
+		}
+		if value.text == "" {
+			if i+1 == len(args) {
+				// xargs supplies the PIDs or users; a field list has to be seen.
+				return letter != 'o' && letter != 'O'
+			}
+			i++
+			value = args[i]
+		}
+		if !psValueAllowed(letter, value) {
+			return false
+		}
 	}
-	v := strings.IndexAny(word, valueFlags)
-	if v < 0 {
-		return word, takesNext
-	}
-	// What follows o or O is always its value. After another value letter,
-	// legacy ps may still read option letters: -auxe is not the user "xe".
-	if word[v] != 'o' && word[v] != 'O' && strings.Trim(word[v+1:], psFlagLetters) == "" {
-		return word, takesNext
-	}
-	return word[:v], false
+	return true
 }
 
-// psShowsEnvironment reports the forms with e or E among the option letters, in
-// a dash or a BSD word, and output keywords that name the environment. A dashed
-// -e selects every process in the default macOS mode but prints environments in
-// legacy mode, so it is reported too; -A selects the same processes.
-func psShowsEnvironment(args []envWord) bool {
-	for _, a := range args {
-		for _, k := range strings.FieldsFunc(a.text, func(r rune) bool { return r == ',' || r == ' ' }) {
-			if psEnvKeyword.MatchString(k) {
-				return true
+// psValueAllowed judges the value of a ps option. PIDs and users may be built
+// at run time, if the word starts with the expansion; a field list may not.
+func psValueAllowed(letter byte, value envWord) bool {
+	switch {
+	case letter == 'o' || letter == 'O':
+		if value.dynamic {
+			return false
+		}
+		for _, field := range strings.FieldsFunc(value.text, func(r rune) bool { return strings.ContainsRune(", \t\n", r) }) {
+			name, _, _ := strings.Cut(field, "=")
+			if !psFieldName.MatchString(name) || psEnvField.MatchString(name) {
+				return false
 			}
 		}
+		return true
+	case value.dynamic:
+		return strings.HasPrefix(value.text, "$") || strings.HasPrefix(value.text, "`")
+	case letter == 'p':
+		return psPIDList.MatchString(value.text)
 	}
-	for i := 0; i < len(args); i++ {
-		a := args[i].text
-		switch {
-		case a == "--format" || a == "--sort":
-			i++ // the value is a keyword list, not option letters
-		case strings.HasPrefix(a, "--"):
-		case strings.HasPrefix(a, "-"):
-			// E counts even inside what looks like an attached value.
-			letters, takesNext := psOptionWord(a[1:], psValueFlags)
-			if strings.Contains(a, "E") || strings.Contains(letters, "e") {
-				return true
-			}
-			if takesNext {
-				i++
-			}
-		default:
-			letters, takesNext := psOptionWord(a, psBSDValueFlags)
-			if strings.Trim(letters, psFlagLetters) != "" {
-				continue // a PID or another operand
-			}
-			if strings.ContainsAny(letters, "eE") {
-				return true
-			}
-			if takesNext {
-				i++
-			}
-		}
-	}
-	return false
+	return psUserList.MatchString(value.text)
 }
 
 // signalOption matches a signal given as pkill's first argument, whose letters
