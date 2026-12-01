@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 func TestBdError_Error(t *testing.T) {
@@ -376,6 +378,7 @@ func TestIsMailBdReadCommand(t *testing.T) {
 }
 
 func TestBdSubprocessEnv_AllowsRoutingWhenBeadsDirEmpty(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	got := bdSubprocessEnv([]string{
 		"PATH=/usr/bin",
 		"GT_DOLT_HOST=127.0.0.2",

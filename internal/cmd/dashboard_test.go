@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
@@ -74,6 +75,7 @@ func TestDashboardCmd_RequiresWorkspace(t *testing.T) {
 }
 
 func TestEnsureDoltPortEnv_ReadsStateFile(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Create a temporary town root with dolt-state.json
 	townRoot := t.TempDir()
 	daemonDir := filepath.Join(townRoot, "daemon")
@@ -105,6 +107,7 @@ func TestEnsureDoltPortEnv_ReadsStateFile(t *testing.T) {
 }
 
 func TestEnsureDoltPortEnv_FallsBackToDefault(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Use a temp dir with no dolt-state.json
 	townRoot := t.TempDir()
 
@@ -123,6 +126,7 @@ func TestEnsureDoltPortEnv_FallsBackToDefault(t *testing.T) {
 }
 
 func TestEnsureDoltPortEnv_OverridesWrongPort(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Simulate the bug: BEADS_DOLT_PORT set to dashboard HTTP port (8080)
 	t.Setenv("GT_DOLT_PORT", "8080")
 	t.Setenv("BEADS_DOLT_PORT", "8080")
