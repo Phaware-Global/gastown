@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
@@ -147,6 +148,7 @@ func TestBuildDoltDSNFromConfig_LocalHostFallbackPreserved(t *testing.T) {
 // TestLocalDoltSocketPath_RealSocket verifies the actual probe (not the
 // test mock) recognizes a live unix socket.
 func TestLocalDoltSocketPath_RealSocket(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	if runtime.GOOS == "windows" {
 		t.Skip("unix domain sockets not supported on Windows")
 	}

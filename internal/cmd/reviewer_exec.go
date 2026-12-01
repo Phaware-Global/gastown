@@ -15,14 +15,17 @@ var reviewerExecCmd = &cobra.Command{
 	Long: `Run a command that executes code from a pull request checkout, such as its
 tests or build scripts, without the town's secrets or services.
 
-The Reviewer does not run PR code: that stays forbidden to it, and its guard
-blocks this command.
+This is the only way the Reviewer runs PR code, and its guard allows only tests
+and builds named directly (see "gt tap guard reviewer-exec --help").
 
 The command starts in a private temporary directory, not in the checkout, so
 name the checkout: it is in GT_PR_CHECKOUT, and "$PWD" in your own shell.
 
   gt reviewer exec -- go -C "$PWD" test ./...
-  gt reviewer exec -- sh -c 'cd "$GT_PR_CHECKOUT" && go vet ./...'
+  gt reviewer exec -- npm --prefix "$PWD" test
+
+The gt on PATH must honor GT_DOLT_FORCE_PORT: an older one that PR code starts
+would still reach the town's Dolt server.
 
 It inherits only the variables builds and tests need (PATH, locale, TMPDIR, Go
 and cgo settings), so no tokens, SSH agent or askpass program. HOME and

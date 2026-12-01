@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 // TestBdReadOnlyEnv verifies that bdReadOnlyEnv returns an environment slice
@@ -39,6 +41,7 @@ func TestBdReadOnlyEnv(t *testing.T) {
 }
 
 func TestBdReadOnlyPinnedEnvUsesSelectedBeadsDir(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	beadsDir := filepath.Join(t.TempDir(), ".beads")
 	if err := os.MkdirAll(beadsDir, 0755); err != nil {
 		t.Fatal(err)
@@ -63,6 +66,7 @@ func TestBdReadOnlyPinnedEnvUsesSelectedBeadsDir(t *testing.T) {
 }
 
 func TestBdReadOnlyRoutingEnvDoesNotPinDatabase(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 	beadsDir := filepath.Join(townRoot, ".beads")
 	if err := os.MkdirAll(beadsDir, 0755); err != nil {
