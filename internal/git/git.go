@@ -2626,14 +2626,20 @@ func (g *Git) GhPrApprovedBy(prNumber int, user string) (bool, error) {
 	return false, nil
 }
 
-// GhPrApprovalTimes maps each lower-cased login whose newest verdict on the PR
-// is APPROVED to the time that review was submitted.
-func (g *Git) GhPrApprovalTimes(prNumber int) (map[string]time.Time, error) {
+// PRApproval is a PR's newest APPROVED verdict from one reviewer.
+type PRApproval struct {
+	At       time.Time
+	CommitID string // the commit the review names, as GitHub reports it
+}
+
+// GhPrApprovals maps each lower-cased login whose newest verdict on the PR is
+// APPROVED to that review's submission time and the commit it names.
+func (g *Git) GhPrApprovals(prNumber int) (map[string]PRApproval, error) {
 	reviews, err := g.ghFetchReviews(prNumber)
 	if err != nil {
 		return nil, err
 	}
-	times := map[string]time.Time{}
+	approvals := map[string]PRApproval{}
 	for _, r := range reviews {
 		login := strings.ToLower(r.Author.Login)
 		switch r.State {
@@ -2642,12 +2648,12 @@ func (g *Git) GhPrApprovalTimes(prNumber int) (map[string]time.Time, error) {
 			if err != nil {
 				return nil, fmt.Errorf("parsing approval time on PR #%d: %w", prNumber, err)
 			}
-			times[login] = at
+			approvals[login] = PRApproval{At: at, CommitID: r.Commit.OID}
 		case "CHANGES_REQUESTED", "DISMISSED":
-			delete(times, login)
+			delete(approvals, login)
 		}
 	}
-	return times, nil
+	return approvals, nil
 }
 
 // GhPrApprovalTimeAtSHA returns when user's newest verdict on the PR was

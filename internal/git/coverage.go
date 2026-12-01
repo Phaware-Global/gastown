@@ -72,30 +72,69 @@ func (g *Git) IsFirstParentAncestor(ancestor, head string) (bool, error) {
 	return false, nil
 }
 
-// CommitsNotMergedFromBase describes each commit on head's first-parent line
-// after since that is anything other than a merge of commits already in base.
-// since must be a first-parent ancestor of head.
-func (g *Git) CommitsNotMergedFromBase(since, head, base string) ([]string, error) {
-	out, err := g.run("log", "--first-parent", "--format=%H%x09%P%x09%h %s", since+".."+head)
+// CommitsNotCleanlyMergedFromBase names, by abbreviated SHA only, each commit
+// on head's first-parent line after since that is anything other than an
+// untouched merge of commits already in base: a commit with other than two
+// parents, a merge whose second parent is not in base, or a merge whose tree
+// differs from what git itself merges its parents to (a conflict resolved by
+// hand, or content changed in the merge). Commit subjects are PR-authored
+// text and are never returned. since must be a first-parent ancestor of head.
+func (g *Git) CommitsNotCleanlyMergedFromBase(since, head, base string) ([]string, error) {
+	out, err := g.run("log", "--first-parent", "--format=%H%x09%P%x09%T%x09%h", since+".."+head)
 	if err != nil {
 		return nil, err
 	}
 	var offending []string
 	for _, line := range strings.Split(out, "\n") {
-		parts := strings.SplitN(line, "\t", 3)
-		if len(parts) != 3 {
+		parts := strings.SplitN(line, "\t", 4)
+		if len(parts) != 4 {
 			continue
 		}
 		parents := strings.Fields(parts[1])
-		fromBase := len(parents) > 1
-		for i := 1; fromBase && i < len(parents); i++ {
-			if fromBase, err = g.IsAncestor(parents[i], base); err != nil {
+		clean := len(parents) == 2
+		if clean {
+			if clean, err = g.IsAncestor(parents[1], base); err != nil {
 				return nil, err
 			}
 		}
-		if !fromBase {
-			offending = append(offending, parts[2])
+		if clean {
+			if clean, err = g.mergeTreeIs(parents[0], parents[1], parts[2]); err != nil {
+				return nil, err
+			}
+		}
+		if !clean {
+			offending = append(offending, parts[3])
 		}
 	}
 	return offending, nil
+}
+
+// mergeTreeIs reports whether merging b into a without conflicts yields tree.
+// A merge that conflicts cannot match: whatever was committed was resolved by
+// hand.
+func (g *Git) mergeTreeIs(a, b, tree string) (bool, error) {
+	out, err := g.run("merge-tree", "--write-tree", a, b)
+	if err != nil {
+		// Exit status 1 is a conflicted merge; anything else is a failure.
+		if strings.Contains(err.Error(), "exit status 1") {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.TrimSpace(out) == tree, nil
+}
+
+// EnsureCommit makes sure sha is present locally, fetching it from remote when
+// it is not. A fetch failure is returned for the caller to treat as "cannot
+// inspect".
+func (g *Git) EnsureCommit(remote, sha string) error {
+	if _, err := g.run("cat-file", "-e", sha+"^{commit}"); err == nil {
+		return nil
+	}
+	_, err := g.run("fetch", "--no-tags", remote, sha)
+	if err != nil {
+		return err
+	}
+	_, err = g.run("cat-file", "-e", sha+"^{commit}")
+	return err
 }

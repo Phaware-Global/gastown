@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -12,14 +13,18 @@ import (
 	"github.com/steveyegge/gastown/internal/git"
 )
 
-// An APPROVED review says nothing reliable about which commit was approved:
-// GitHub keeps it active across later pushes, and a clean update-branch moves
-// its commit_id to the new head. What an approval covers is therefore proven
-// from our own record of what the approver was handed: the head SHA, its
-// own-diff fingerprint and the time, kept on the MR bead. An approval counts
-// only if it was submitted after that record, every later commit is a merge
-// from the base branch, and the own diff is unchanged. The review's commit_id
-// is never consulted.
+// An APPROVED review alone says little about which code was approved: GitHub
+// keeps it active across later pushes, and a clean update-branch moves its
+// commit_id to the new head. What an approval covers is therefore proven from
+// our own record of what the approver was handed: the head SHA, its own-diff
+// fingerprint and the time, kept on the MR bead. An approval counts only if
+//   - it was submitted after that record,
+//   - every later commit is an untouched merge from the base branch (its tree
+//     is what git merges its parents to, so no hand-resolved conflict), and
+//   - the own-diff fingerprint of the commit the review names (its commit_id)
+//     equals that of the head being merged.
+// The last rule stops an approver on a stale page, who approves commit X after
+// a re-handoff for Y, from covering Y.
 
 // ApprovalHandoff is what the approver was asked to review, and when.
 type ApprovalHandoff struct {
@@ -39,9 +44,9 @@ type HandoffStore interface {
 // needs. A provider without it cannot prove coverage, so the gate fails closed.
 type approvalCoverageProvider interface {
 	BaseBranch(prNumber int) (string, error)
-	// ApprovalTimes maps each lower-cased login whose newest verdict is
-	// APPROVED to the time that review was submitted.
-	ApprovalTimes(prNumber int) (map[string]time.Time, error)
+	// Approvals maps each lower-cased login whose newest verdict is APPROVED
+	// to that review's submission time and the commit it names.
+	Approvals(prNumber int) (map[string]git.PRApproval, error)
 }
 
 // ApprovalCoverage checks that a PR's approvals cover the code about to merge.
@@ -99,28 +104,65 @@ func (c *ApprovalCoverage) Check(prNumber int) (string, error) {
 		return "", c.rehandoff(prNumber, state, now, stale)
 	}
 
-	times, err := cp.ApprovalTimes(prNumber)
+	approvals, err := cp.Approvals(prNumber)
 	if err != nil {
-		return "", fmt.Errorf("reading approval times on PR #%d: %w", prNumber, err)
+		return "", fmt.Errorf("reading approvals on PR #%d: %w", prNumber, err)
 	}
-	covering := 0
-	for _, at := range times {
-		if at.After(record.At) {
-			covering++
+	covering := map[string]bool{}
+	var uncovered []string
+	for login, approval := range approvals {
+		if !approval.At.After(record.At) {
+			continue
+		}
+		covers, why := c.approvalCoversHead(approval, state)
+		if covers {
+			covering[login] = true
+		} else {
+			uncovered = append(uncovered, login+"'s approval "+why)
 		}
 	}
-	since := record.At.UTC().Format(time.RFC3339)
-	if c.Approver != "" && !times[strings.ToLower(c.Approver)].After(record.At) {
-		return "", &NeedsApprovalError{PRNumber: prNumber, Detail: fmt.Sprintf(
-			"PR #%d requires an approving review from %s submitted after the review handoff at %s (head %s)",
-			prNumber, c.Approver, since, shortSHA(record.SHA))}
+	sort.Strings(uncovered)
+	note := ""
+	if len(uncovered) > 0 {
+		note = ": " + strings.Join(uncovered, "; ")
 	}
-	if covering < c.MinApprovals {
+	since := record.At.UTC().Format(time.RFC3339)
+	if c.Approver != "" && !covering[strings.ToLower(c.Approver)] {
 		return "", &NeedsApprovalError{PRNumber: prNumber, Detail: fmt.Sprintf(
-			"PR #%d has %d of %d required approvals submitted after the review handoff at %s (head %s)",
-			prNumber, covering, c.MinApprovals, since, shortSHA(record.SHA))}
+			"PR #%d requires an approving review from %s of head %s, submitted after the review handoff at %s%s",
+			prNumber, c.Approver, shortSHA(state.head), since, note)}
+	}
+	if len(covering) < c.MinApprovals {
+		return "", &NeedsApprovalError{PRNumber: prNumber, Detail: fmt.Sprintf(
+			"PR #%d has %d of %d required approvals of head %s submitted after the review handoff at %s%s",
+			prNumber, len(covering), c.MinApprovals, shortSHA(state.head), since, note)}
 	}
 	return state.head, nil
+}
+
+// approvalCoversHead reports whether an approval submitted after the handoff
+// is of the code being merged: the commit it names has the same own diff as
+// head. Otherwise it returns why, naming commits by short SHA only. A commit
+// that cannot be inspected does not cover.
+func (c *ApprovalCoverage) approvalCoversHead(a git.PRApproval, s coverageState) (bool, string) {
+	id := strings.ToLower(a.CommitID)
+	if id == s.head {
+		return true, ""
+	}
+	if !fullSHAPattern.MatchString(id) {
+		return false, "names no usable commit"
+	}
+	if err := c.Git.EnsureCommit("origin", id); err != nil {
+		return false, fmt.Sprintf("names commit %s, which could not be fetched", shortSHA(id))
+	}
+	patchID, err := c.Git.OwnDiffID(s.base, id)
+	if err != nil {
+		return false, fmt.Sprintf("names commit %s, which could not be inspected", shortSHA(id))
+	}
+	if patchID != s.patchID {
+		return false, fmt.Sprintf("names commit %s, whose own diff differs from head %s", shortSHA(id), shortSHA(s.head))
+	}
+	return true, ""
 }
 
 // RecordHandoff records the current head as what the approver is being asked to
@@ -196,13 +238,13 @@ func (c *ApprovalCoverage) staleReason(record *ApprovalHandoff, s coverageState)
 			return fmt.Sprintf("the branch was rewritten: head %s no longer builds on the handed-off %s",
 				shortSHA(s.head), shortSHA(record.SHA)), nil
 		}
-		commits, err := c.Git.CommitsNotMergedFromBase(record.SHA, s.head, s.base)
+		commits, err := c.Git.CommitsNotCleanlyMergedFromBase(record.SHA, s.head, s.base)
 		if err != nil {
 			return "", err
 		}
 		if len(commits) > 0 {
-			return fmt.Sprintf("commits other than base-branch merges were pushed after the handoff at %s: %s",
-				shortSHA(record.SHA), strings.Join(commits, "; ")), nil
+			return fmt.Sprintf("commits other than clean merges of the base branch were pushed after the handoff at %s: %s",
+				shortSHA(record.SHA), strings.Join(commits, ", ")), nil
 		}
 	}
 	if record.PatchID != s.patchID {

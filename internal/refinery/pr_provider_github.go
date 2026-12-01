@@ -51,8 +51,8 @@ func (p *githubPRProvider) BaseBranch(prNumber int) (string, error) {
 	return p.git.GhPrBaseBranch(prNumber)
 }
 
-func (p *githubPRProvider) ApprovalTimes(prNumber int) (map[string]time.Time, error) {
-	return p.git.GhPrApprovalTimes(prNumber)
+func (p *githubPRProvider) Approvals(prNumber int) (map[string]git.PRApproval, error) {
+	return p.git.GhPrApprovals(prNumber)
 }
 
 func (p *githubPRProvider) CreatePR(opts CreatePROptions) (int, string, error) {

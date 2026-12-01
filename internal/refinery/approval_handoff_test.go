@@ -26,13 +26,13 @@ type coverageFixture struct {
 type coverageProvider struct {
 	PRProvider // nil: any other method is unexpected
 	head       func() string
-	approvals  map[string]time.Time
+	approvals  map[string]gitpkg.PRApproval
 	requested  []string
 }
 
 func (p *coverageProvider) CurrentHeadSHA(int) (string, error) { return p.head(), nil }
 func (p *coverageProvider) BaseBranch(int) (string, error)     { return "main", nil }
-func (p *coverageProvider) ApprovalTimes(int) (map[string]time.Time, error) {
+func (p *coverageProvider) Approvals(int) (map[string]gitpkg.PRApproval, error) {
 	return p.approvals, nil
 }
 func (p *coverageProvider) RequestReview(_ int, users []string) error {
@@ -68,7 +68,7 @@ func newCoverageFixture(t *testing.T) *coverageFixture {
 
 	f.prov = &coverageProvider{
 		head:      func() string { return f.git(work, "rev-parse", "feature") },
-		approvals: map[string]time.Time{},
+		approvals: map[string]gitpkg.PRApproval{},
 	}
 	f.store = &memHandoffStore{}
 	f.gate = &ApprovalCoverage{
@@ -121,8 +121,13 @@ func (f *coverageFixture) advanceMain(name, body string) {
 func (f *coverageFixture) handoffThenApprove() {
 	f.t.Helper()
 	f.refused("no record")
+	f.approve("kevin", f.prov.head())
+}
+
+// approve has login approve commit, an hour after the last thing that happened.
+func (f *coverageFixture) approve(login, commit string) {
 	f.now = f.now.Add(time.Hour)
-	f.prov.approvals["kevin"] = f.now
+	f.prov.approvals[login] = gitpkg.PRApproval{At: f.now, CommitID: commit}
 	f.prov.requested = nil
 }
 
@@ -185,8 +190,13 @@ func TestApprovalCoverage_NonMergeCommitRefused(t *testing.T) {
 	f.write("app.txt", fileBody)
 	f.commit("auto-save reverts the fix")
 	f.push()
-	// The review's commit_id plays no part, wherever GitHub has moved it.
-	f.refused("auto-save reverts the fix", "re-requested review from Kevin")
+	sha := f.prov.head()
+	// Neither the PR-authored subject nor anything but the SHA is repeated.
+	f.refused("clean merges", sha[:7], "re-requested review from Kevin")
+	f.gate.Out = nil
+	if _, err := f.gate.Check(1); err != nil && strings.Contains(err.Error(), "auto-save") {
+		t.Errorf("refusal repeats a PR-authored commit subject: %v", err)
+	}
 	if len(f.prov.requested) != 1 {
 		t.Errorf("requested = %v, want one re-request", f.prov.requested)
 	}
@@ -195,8 +205,7 @@ func TestApprovalCoverage_NonMergeCommitRefused(t *testing.T) {
 	if len(f.prov.requested) != 1 {
 		t.Errorf("requested = %v, want no repeat while waiting", f.prov.requested)
 	}
-	f.now = f.now.Add(time.Hour)
-	f.prov.approvals["kevin"] = f.now
+	f.approve("kevin", f.prov.head())
 	f.passes()
 }
 
@@ -212,7 +221,7 @@ func TestApprovalCoverage_ConflictResolvingMergeRefused(t *testing.T) {
 	f.write("app.txt", strings.Replace(fileBody, "two\n", "two (resolved)\n", 1))
 	f.commit("merge main, resolving")
 	f.push()
-	f.refused("own diff changed")
+	f.refused("clean merges")
 }
 
 func TestApprovalCoverage_EvilMergeChangesRefused(t *testing.T) {
@@ -235,7 +244,7 @@ func TestApprovalCoverage_EvilMergeChangesRefused(t *testing.T) {
 			}
 			f.git(f.work, "commit", "-m", "merge main")
 			f.push()
-			f.refused("own diff changed")
+			f.refused("clean merges")
 		})
 	}
 }
@@ -257,12 +266,12 @@ func TestApprovalCoverage_MergeOfNonBaseBranchRefused(t *testing.T) {
 	f.git(f.work, "checkout", "feature")
 	f.git(f.work, "merge", "--no-ff", "--no-edit", "side")
 	f.push()
-	f.refused("Merge branch 'side'")
+	f.refused("clean merges")
 }
 
 func TestApprovalCoverage_ApprovalBeforeHandoffDoesNotCount(t *testing.T) {
 	f := newCoverageFixture(t)
-	f.prov.approvals["kevin"] = f.now.Add(-time.Hour)
+	f.prov.approvals["kevin"] = gitpkg.PRApproval{At: f.now.Add(-time.Hour), CommitID: f.prov.head()}
 	f.refused("no record")
 	f.refused("submitted after the review handoff")
 }
@@ -271,11 +280,12 @@ func TestApprovalCoverage_CountGate(t *testing.T) {
 	f := newCoverageFixture(t)
 	f.gate.Approver, f.gate.MinApprovals = "", 2
 	f.refused("no record")
+	head := f.prov.head()
 	f.now = f.now.Add(time.Hour)
-	f.prov.approvals["a"] = f.now
-	f.prov.approvals["b"] = f.now.Add(-2 * time.Hour)
+	f.prov.approvals["a"] = gitpkg.PRApproval{At: f.now, CommitID: head}
+	f.prov.approvals["b"] = gitpkg.PRApproval{At: f.now.Add(-2 * time.Hour), CommitID: head}
 	f.refused("1 of 2")
-	f.prov.approvals["b"] = f.now
+	f.prov.approvals["b"] = gitpkg.PRApproval{At: f.now, CommitID: head}
 	f.passes()
 }
 
@@ -302,4 +312,87 @@ func TestApprovalCoverage_NoGateAndUnprovableProvider(t *testing.T) {
 	if !errors.Is(err, ErrUnsupported) {
 		t.Errorf("provider without coverage support: err = %v, want ErrUnsupported", err)
 	}
+}
+
+// An approver on a stale page approves X after the re-handoff for Y. The
+// approval is newer than the handoff but names code that is not being merged.
+func TestApprovalCoverage_StalePageApprovalOfOlderHeadRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	x := f.prov.head()
+	f.write("app.txt", strings.Replace(fileBody, "nine\n", "nine (unreviewed)\n", 1))
+	f.commit("push after the first handoff")
+	f.push()
+	y := f.prov.head()
+	f.refused("re-requested review from Kevin")
+	f.approve("kevin", x) // the stale page
+	f.refused("approval names commit "+x[:7], "own diff differs from head "+y[:7])
+	f.approve("kevin", y)
+	f.passes()
+}
+
+func TestApprovalCoverage_StalePageApprovalCountsNoTowardsMinimum(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.gate.Approver, f.gate.MinApprovals = "", 1
+	f.refused("no record")
+	x := f.prov.head()
+	f.write("app.txt", strings.Replace(fileBody, "nine\n", "nine (unreviewed)\n", 1))
+	f.commit("push")
+	f.push()
+	f.refused("clean merges") // re-handoff for Y
+	f.approve("someone", x)
+	f.refused("0 of 1")
+	f.approve("someone", f.prov.head())
+	f.passes()
+}
+
+func TestApprovalCoverage_ApprovalNamingUnknownCommitRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.refused("no record")
+	for _, id := range []string{strings.Repeat("0", 40), "not-a-sha", "--upload-pack=x", ""} {
+		f.approve("kevin", id)
+		f.refused("submitted after the review handoff")
+	}
+}
+
+// A hand-resolved base merge that relocates the PR's added lines keeps the
+// -U0 own-diff fingerprint, so only the tree comparison catches it.
+func TestApprovalCoverage_ManuallyResolvedMergeThatRelocatesLinesRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.write("app.txt", strings.Replace(strings.Replace(fileBody, "two\n", "two (feature)\n", 1), "four\n", "four\nadded by the PR\n", 1))
+	f.commit("add a line")
+	f.push()
+	before := f.prov.head()
+	f.handoffThenApprove()
+
+	f.advanceMain("other.txt", "unrelated\n")
+	f.git(f.work, "merge", "--no-commit", "main")
+	f.write("app.txt", strings.Replace(strings.Replace(fileBody, "two\n", "two (feature)\n", 1), "ten\n", "ten\nadded by the PR\n", 1))
+	f.git(f.work, "add", "app.txt")
+	f.git(f.work, "commit", "-m", "merge main")
+	f.push()
+
+	f.refused("clean merges", f.prov.head()[:7]) // also fetches the new head
+
+	// The premise: the own-diff fingerprint cannot tell these apart.
+	g := f.gate.Git
+	base := "refs/remotes/origin/main"
+	a, errA := g.OwnDiffID(base, before)
+	b, errB := g.OwnDiffID(base, f.prov.head())
+	if errA != nil || errB != nil || a != b {
+		t.Fatalf("fingerprints %q (%v) and %q (%v) should be equal for this case", a, errA, b, errB)
+	}
+}
+
+func TestApprovalCoverage_OctopusMergeRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	f.advanceMain("one.txt", "1\n")
+	f.git(f.work, "checkout", "-b", "other-main", "main~1")
+	f.write("two.txt", "2\n")
+	f.commit("other")
+	f.git(f.work, "checkout", "feature")
+	f.git(f.work, "merge", "--no-edit", "main", "other-main")
+	f.push()
+	f.refused("clean merges")
 }
