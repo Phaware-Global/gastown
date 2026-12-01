@@ -326,7 +326,7 @@ func TestApprovalCoverage_StalePageApprovalOfOlderHeadRefused(t *testing.T) {
 	y := f.prov.head()
 	f.refused("re-requested review from Kevin")
 	f.approve("kevin", x) // the stale page
-	f.refused("approval names commit "+x[:7], "own diff differs from head "+y[:7])
+	f.refused("approval names commit "+x[:7], "after which commits other than clean merges", y[:7])
 	f.approve("kevin", y)
 	f.passes()
 }
@@ -395,4 +395,86 @@ func TestApprovalCoverage_OctopusMergeRefused(t *testing.T) {
 	f.git(f.work, "merge", "--no-edit", "main", "other-main")
 	f.push()
 	f.refused("clean merges")
+}
+
+// addedLine is what the relocation tests add to the PR, at different places.
+const addedLine = "added by the PR\n"
+
+func (f *coverageFixture) bodyWithLineAfter(anchor string) string {
+	return strings.Replace(strings.Replace(fileBody, "two\n", "two (feature)\n", 1), anchor+"\n", anchor+"\n"+addedLine, 1)
+}
+
+// A force-push that relocates the PR's lines keeps the -U0 fingerprint, so an
+// approval of the old commit from a stale page must be refused by ancestry.
+func TestApprovalCoverage_ForcePushRelocationApprovedFromStalePageRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.write("app.txt", f.bodyWithLineAfter("four"))
+	f.commit("add a line")
+	f.push()
+	x := f.prov.head()
+	f.handoffThenApprove()
+
+	f.git(f.work, "reset", "--hard", "HEAD~1")
+	f.write("app.txt", f.bodyWithLineAfter("ten"))
+	f.commit("add a line, elsewhere")
+	f.push()
+	y := f.prov.head()
+	if x == y {
+		t.Fatal("force-push did not change the head")
+	}
+	f.refused("rewritten", "re-requested review from Kevin")
+
+	// The premise: the fingerprint alone cannot tell X from Y.
+	base := "refs/remotes/origin/main"
+	a, errA := f.gate.Git.OwnDiffID(base, x)
+	b, errB := f.gate.Git.OwnDiffID(base, y)
+	if errA != nil || errB != nil || a != b {
+		t.Fatalf("fingerprints %q (%v) and %q (%v) should be equal for this case", a, errA, b, errB)
+	}
+
+	f.approve("kevin", x) // the stale page
+	f.refused("approval names commit "+x[:7], "does not build on", y[:7])
+	f.approve("kevin", y)
+	f.passes()
+}
+
+// An approval of the commit the approver was handed still covers a head that
+// has since taken only clean base merges.
+func TestApprovalCoverage_ApprovalOfAncestorBehindCleanBaseMergeCovers(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.refused("no record")
+	x := f.prov.head()
+	f.advanceMain("other.txt", "unrelated\n")
+	f.git(f.work, "merge", "--no-edit", "main")
+	f.push()
+	f.approve("kevin", x) // the approver's page predates the clean merge
+	f.passes()
+	if len(f.prov.requested) != 0 {
+		t.Errorf("re-requested %v after a clean base merge", f.prov.requested)
+	}
+}
+
+// A hand-resolved merge after the approved commit that keeps the fingerprint
+// is not covered by an approval of the commit before it.
+func TestApprovalCoverage_ApprovalOfAncestorBehindHandResolvedMergeRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.write("app.txt", f.bodyWithLineAfter("four"))
+	f.commit("add a line")
+	f.push()
+	x := f.prov.head()
+	f.refused("no record")
+
+	f.advanceMain("other.txt", "unrelated\n")
+	f.git(f.work, "merge", "--no-commit", "main")
+	f.write("app.txt", f.bodyWithLineAfter("ten"))
+	f.git(f.work, "add", "app.txt")
+	f.git(f.work, "commit", "-m", "merge main")
+	f.push()
+	y := f.prov.head()
+	f.refused("clean merges", "re-requested review from Kevin") // re-handoff for Y
+
+	f.approve("kevin", x) // the stale page
+	f.refused("approval names commit "+x[:7], "after which commits other than clean merges", y[:7])
+	f.approve("kevin", y)
+	f.passes()
 }

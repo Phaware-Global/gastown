@@ -21,10 +21,12 @@ import (
 //   - it was submitted after that record,
 //   - every later commit is an untouched merge from the base branch (its tree
 //     is what git merges its parents to, so no hand-resolved conflict), and
-//   - the own-diff fingerprint of the commit the review names (its commit_id)
-//     equals that of the head being merged.
+//   - the commit the review names (its commit_id) is the head, or is on the
+//     head's first-parent line with only untouched base merges after it, and
+//     has the same own-diff fingerprint as the head.
 // The last rule stops an approver on a stale page, who approves commit X after
-// a re-handoff for Y, from covering Y.
+// a re-handoff for Y, from covering Y, including when Y is a force-push of X's
+// lines to other places.
 
 // ApprovalHandoff is what the approver was asked to review, and when.
 type ApprovalHandoff struct {
@@ -141,9 +143,14 @@ func (c *ApprovalCoverage) Check(prNumber int) (string, error) {
 }
 
 // approvalCoversHead reports whether an approval submitted after the handoff
-// is of the code being merged: the commit it names has the same own diff as
-// head. Otherwise it returns why, naming commits by short SHA only. A commit
-// that cannot be inspected does not cover.
+// is of the code being merged. An approval of the head itself is. An approval of
+// another commit X is only if X is on head's first-parent line and everything
+// after it is an untouched merge of the base branch: the same rule the handoff
+// record is held to. The own-diff fingerprint is then an extra check, not the
+// proof, because it ignores where a hunk sits and so cannot tell a force-push
+// that relocates lines from the commit that was reviewed. Otherwise it returns
+// why, naming commits by short SHA only. A commit that cannot be inspected does
+// not cover.
 func (c *ApprovalCoverage) approvalCoversHead(a git.PRApproval, s coverageState) (bool, string) {
 	id := strings.ToLower(a.CommitID)
 	if id == s.head {
@@ -154,6 +161,21 @@ func (c *ApprovalCoverage) approvalCoversHead(a git.PRApproval, s coverageState)
 	}
 	if err := c.Git.EnsureCommit("origin", id); err != nil {
 		return false, fmt.Sprintf("names commit %s, which could not be fetched", shortSHA(id))
+	}
+	descends, err := c.Git.IsFirstParentAncestor(id, s.head)
+	if err != nil {
+		return false, fmt.Sprintf("names commit %s, whose place in head %s's history could not be inspected", shortSHA(id), shortSHA(s.head))
+	}
+	if !descends {
+		return false, fmt.Sprintf("names commit %s, which head %s does not build on", shortSHA(id), shortSHA(s.head))
+	}
+	commits, err := c.Git.CommitsNotCleanlyMergedFromBase(id, s.head, s.base)
+	if err != nil {
+		return false, fmt.Sprintf("names commit %s, whose later commits could not be inspected", shortSHA(id))
+	}
+	if len(commits) > 0 {
+		return false, fmt.Sprintf("names commit %s, after which commits other than clean merges of the base branch were pushed: %s",
+			shortSHA(id), strings.Join(commits, ", "))
 	}
 	patchID, err := c.Git.OwnDiffID(s.base, id)
 	if err != nil {
