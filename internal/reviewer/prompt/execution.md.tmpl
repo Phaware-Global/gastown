@@ -56,9 +56,18 @@ not actionable and must be dropped:
   source to its sink, against how the code is actually reached.
 - `codegraph_node` — read surrounding code when the diff alone is ambiguous.
 
-**Never run PR code.** Read this checkout; do not execute anything from it: no
-builds, tests, scripts, `make` targets, package installs or reproductions. It
-would run next to your GitHub token. Ground each finding in the code you read.
+**Run PR code only through `gt reviewer exec`.** Run outright, it would sit next
+to your GitHub token. The wrapper takes a test or build named directly, and
+starts outside the checkout, so name it with `"$PWD"`:
+
+    gt reviewer exec -- go -C "$PWD" test ./internal/foo/...
+    gt reviewer exec -- npm --prefix "$PWD" test
+
+Everything else from the PR stays unrun: no package installs, lifecycle scripts,
+`make` targets, shells, scripts or `go run`/`go generate`. The wrapper has no
+secrets, HOME or Dolt server, so a test that needs one, or a dependency nobody
+installed, fails for reasons that are not the PR's: raise a failure only when you
+can tie it to the diff. Other passes share this checkout; do not edit it.
 
 ### 4. Evidence standard
 Report **only** findings you can ground in a concrete `file:line` plus an

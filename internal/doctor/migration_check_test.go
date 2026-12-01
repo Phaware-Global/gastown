@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
@@ -99,7 +100,8 @@ func setupRigsJSON(t *testing.T, townRoot string, rigNames []string) {
 }
 
 func TestGetServerAddr(t *testing.T) {
-	t.Setenv("GT_DOLT_PORT", "") // expects the built-in default; connects to nothing
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
+	t.Setenv("GT_DOLT_PORT", "")    // expects the built-in default; connects to nothing
 	check := NewDoltServerReachableCheck()
 
 	tests := []struct {
@@ -189,6 +191,7 @@ func TestGetServerAddr_NoMetadata(t *testing.T) {
 }
 
 func TestGetServerAddr_UsesConfigYAMLPort(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	check := NewDoltServerReachableCheck()
 	townRoot := t.TempDir()
 
@@ -217,6 +220,7 @@ func TestGetServerAddr_UsesConfigYAMLPort(t *testing.T) {
 }
 
 func TestDoltServerReachableCheck_FailsWhenExpectedRigDatabaseMissing(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	check := NewDoltServerReachableCheck()
 	townRoot := t.TempDir()
 
@@ -262,6 +266,7 @@ func TestDoltServerReachableCheck_FailsWhenExpectedRigDatabaseMissing(t *testing
 }
 
 func TestDoltServerReachableCheck_FailsWhenDatabaseVerificationErrors(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	check := NewDoltServerReachableCheck()
 	townRoot := t.TempDir()
 
@@ -307,6 +312,7 @@ func TestDoltServerReachableCheck_FailsWhenDatabaseVerificationErrors(t *testing
 }
 
 func TestDoltServerReachableCheck_UsesConfiguredDatabaseNameNotRigName(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	check := NewDoltServerReachableCheck()
 	townRoot := t.TempDir()
 
@@ -419,6 +425,7 @@ func TestDoltOrphanedDatabaseCheck_DetectsOrphans(t *testing.T) {
 }
 
 func TestDoltOrphanedDatabaseCheck_Fix(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := t.TempDir()
 
 	setupDoltDB(t, townRoot, "hq")

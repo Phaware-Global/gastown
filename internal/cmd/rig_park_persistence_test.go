@@ -14,6 +14,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/testutil"
 )
 
@@ -69,6 +70,8 @@ func setupRigBeadsDB(t *testing.T, rigPath, prefix string) *beads.Beads {
 // Regression test for gt-6ju:
 // Parked state should survive wisp cleanup when persisted in bead layer.
 func TestIsRigParked_WhenOnlyBeadLabelPresent(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "")        // asserts another port source
+	t.Setenv("BEADS_DOLT_SERVER_PORT", "") // outranks the test container port
 	townRoot := t.TempDir()
 	rigName := "testrig"
 	rigPath := filepath.Join(townRoot, rigName)

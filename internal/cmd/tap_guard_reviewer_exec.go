@@ -16,11 +16,16 @@ var tapGuardReviewerExecCmd = &cobra.Command{
 	Use:   "reviewer-exec",
 	Short: "Block commands that run PR code",
 	Long: `Block the common ways of running a pull request's code. Registered for the
-Reviewer, which does not run PR code.
+Reviewer, which runs PR tests and builds only through "gt reviewer exec".
 
 It reads the command line, so it catches the usual test and build runners,
 scripts started as ./name, scripts handed to a shell or sourced, and the common
-interpreters, not every way of running code. "gt reviewer exec" is blocked too.
+interpreters, not every way of running code.
+
+"gt reviewer exec" is allowed when what it wraps is a test or build named
+directly: go test, build or vet; cargo test or build; pytest; and the test and
+build scripts of npm, pnpm, yarn and bun. Installs, make, shells and scripts
+stay blocked, wrapped or not.
 
 Reads the tool input from stdin in the Claude Code hook protocol.
 
@@ -37,9 +42,11 @@ Exit codes:
 		if !found {
 			return nil
 		}
-		fmt.Fprintf(os.Stderr, "❌ BLOCKED (%s). Do not run PR code: "+
-			"it would run next to your GitHub token.\n"+
-			"Read the code instead.\n", what)
+		fmt.Fprintf(os.Stderr, "❌ BLOCKED (%s). Do not run PR code next to your "+
+			"GitHub token.\n"+
+			"Tests and builds run only through the wrapper, e.g.\n"+
+			"  gt reviewer exec -- go -C \"$PWD\" test ./...\n"+
+			"Installs, lifecycle scripts, make, shells and scripts stay forbidden.\n", what)
 		return NewSilentExit(2)
 	},
 }
@@ -68,6 +75,56 @@ var interpreterName = regexp.MustCompile(`^(python[0-9.]*|node|nodejs|ruby|perl|
 
 // toolValueFlags are flags that may precede the subcommand and take a value.
 var toolValueFlags = map[string]bool{"-C": true, "--prefix": true, "--cwd": true, "--dir": true}
+
+// wrappedSubcommands are the subcommands of each tool that "gt reviewer exec"
+// may run: those that test or build.
+var wrappedSubcommands = map[string][]string{
+	"go":    {"test", "build", "vet"},
+	"cargo": {"test", "build"},
+	"npm":   {"test", "t"},
+	"pnpm":  {"test", "t"},
+	"yarn":  {"test", "build"},
+	"bun":   {"test"},
+}
+
+// testOrBuildScript matches the package.json scripts that may be run by name,
+// which leaves out the install lifecycle ones.
+var testOrBuildScript = regexp.MustCompile(`^(test|build)(:[\w.:-]+)?$`)
+
+// mayWrap reports whether "gt reviewer exec" may run argv. It is an allow list,
+// and the program must be a bare name: a path may be a file from the PR.
+func mayWrap(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	name, args := argv[0], argv[1:]
+	switch name {
+	case "--help", "-h":
+		return len(args) == 0
+	case "pytest":
+		return true
+	case "python", "python3":
+		return len(args) > 1 && args[0] == "-m" && args[1] == "pytest"
+	}
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case toolValueFlags[a]:
+			i++
+		case !strings.HasPrefix(a, "-"):
+			positional = append(positional, a)
+		}
+	}
+	if len(positional) == 0 {
+		return false
+	}
+	if slices.Contains(wrappedSubcommands[name], positional[0]) {
+		return true
+	}
+	runsScripts := name == "npm" || name == "pnpm" || name == "yarn" || name == "bun"
+	return runsScripts && positional[0] == "run" && len(positional) > 1 &&
+		testOrBuildScript.MatchString(positional[1])
+}
 
 // envString returns the command line that "env -S" packs into one argument,
 // followed by the words after it.
@@ -175,10 +232,12 @@ func prCodeInCommand(words []string, stdin *string, fed bool, depth int) (string
 	if name == "" {
 		return "", false
 	}
-	// The wrapper does not keep the Reviewer's credentials out of reach of
-	// code that looks for them, so it does not lift the ban.
-	if _, ok := reviewerExecArgs(name, args); ok {
-		return "gt reviewer exec", true
+	if wrapped, ok := reviewerExecArgs(name, args); ok {
+		// Only the gt on PATH is the wrapper: ./gt may be a file from the PR.
+		if words[len(words)-len(args)-1] == name && mayWrap(wrapped) {
+			return "", false
+		}
+		return "gt reviewer exec with something other than a test or build", true
 	}
 	if name == "eval" {
 		return nested(strings.Join(args, " "))

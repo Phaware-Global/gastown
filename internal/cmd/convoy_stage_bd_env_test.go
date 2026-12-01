@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 type bdEnvLogEntry struct {
@@ -24,6 +26,7 @@ type bdEnvLogEntry struct {
 }
 
 func TestConvoyStageBDHelpersPinRouteMetadataUnderStaleEnv(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	if runtime.GOOS == "windows" {
 		t.Skip("skipping on windows - shell stubs")
 	}
@@ -52,6 +55,7 @@ func TestConvoyStageBDHelpersPinRouteMetadataUnderStaleEnv(t *testing.T) {
 }
 
 func TestSlingAutoConvoyCheckPinsTrackerShowToHQUnderStaleEnv(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	if runtime.GOOS == "windows" {
 		t.Skip("skipping on windows - shell stubs")
 	}

@@ -860,6 +860,18 @@ Checkpointing must stay cheap and must not pollute the branch or bloat the repo:
   — avoid committing `node_modules`, build/compiler caches, and logs (bandwidth
   + bloat through the proxy). Untracked-but-wanted files are the rare exception,
   handled explicitly.
+- **Host git never opens the agent's repository.** The agent can write the
+  whole worktree, so checkpoints are built and pushed from a host-owned
+  repository (`HostGit`) that copies the worktree's object files and takes
+  only HEAD and file contents from it; links and alternates there are not
+  followed. Unreferenced objects are dropped after every attempt. A worktree
+  that cannot be checkpointed (an object store over the copy limit, say) is
+  reported and does not count against the dead-man switch (§9.5) while the
+  control plane still answers. No hook, filter, remote or other setting of
+  the worktree applies: the push URL is passed explicitly, submodules stay at
+  the commit HEAD records, and files are stored without the repository's
+  filters (a Git LFS file is stored whole). The local checkpoint ref lives in
+  that host-owned repository.
 - **Quiescence guard.** Trigger a checkpoint only when the worktree is
   momentarily settled (no in-flight writes for a short debounce), so a
   half-written file is not captured mid-flush. The interval is a ceiling, not a
