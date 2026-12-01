@@ -346,24 +346,28 @@ For each finding in $PATROL_DIR/patrol-findings.txt, create a work bead and slin
 Count beads from `--json` output only: the text output of an empty `bd list` is a
 line of its own. Without `--status`, `bd list` returns every unclosed bead.
 
-**Safety valve — check unclosed bead count first.** If this block skips dispatch,
-do not run the loop below.
-```bash
-if ! LIST=$(bd list --label "{{patrol_label}}" --limit 0 --json) ||
-   ! OPEN_COUNT=$(printf '%s\\n' "$LIST" | jq -e 'arrays | length'); then
-  echo "Safety valve: cannot count patrol beads. Skipping dispatch."
-  exit 0
-fi
-if [ "$OPEN_COUNT" -ge {{max_open_beads}} ]; then
-  echo "Safety valve: ${OPEN_COUNT} unclosed patrol beads already exist (max {{max_open_beads}}). Skipping dispatch."
-  exit 0
-fi
-```
+**Safety valve — the loop below counts unclosed patrol beads before EACH dispatch**
+and stops at {{max_open_beads}}, so one cycle cannot dispatch past the cap. A count
+that fails stops the loop too.
 
 **For each finding:**
 ```bash
 PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
 [ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
+# True when no more beads may be dispatched: the cap is reached or the count failed.
+at_cap() {
+  if ! LIST=$(bd list --label "{{patrol_label}}" --limit 0 --json) ||
+     ! OPEN_COUNT=$(printf '%s\\n' "$LIST" | jq -e 'arrays | length'); then
+    echo "Safety valve: cannot count patrol beads. Skipping dispatch."
+    return 0
+  fi
+  if [ "$OPEN_COUNT" -ge {{max_open_beads}} ]; then
+    echo "Safety valve: ${OPEN_COUNT} unclosed patrol beads already exist (max {{max_open_beads}}). Skipping dispatch."
+    return 0
+  fi
+  return 1
+}
+
 # printf, not echo: zsh's echo would rewrite the backslashes in the JSON.
 while IFS= read -r FINDING; do
   TYPE=$(printf '%s\\n' "$FINDING" | jq -r '.type')
@@ -441,6 +445,8 @@ ${NOTICE}
 ${EXTERNAL}
 --- END EXTERNAL CONTENT ---"
 
+  at_cap && break
+
   # Create the bead with dedup labels
   BEAD_ID=$(bd create \
     --title "$TITLE" \
@@ -460,13 +466,19 @@ ${EXTERNAL}
   echo "Created bead ${BEAD_ID} for PR #${PR_NUM} (${TYPE})"
 
   # Sling a polecat to handle it
-  gt sling "$BEAD_ID" {{rig}} || echo "Warning: sling failed for ${BEAD_ID}"
+  # A failed sling leaves the bead open and unassigned, still carrying the dedup
+  # labels, so no later cycle would dispatch this PR. Close it so the next cycle retries.
+  if ! gt sling "$BEAD_ID" {{rig}}; then
+    echo "Warning: sling failed for ${BEAD_ID}; closing it so the next cycle retries"
+    bd close "$BEAD_ID" --reason "sling failed" || echo "Warning: could not close ${BEAD_ID}; close it by hand"
+  fi
 
 done < "$PATROL_DIR/patrol-findings.txt"
 ```
 
 **Exit criteria:** All actionable PRs have either a newly created+slung bead, or were
-skipped because an unclosed bead already exists or the lookup failed.
+skipped because an unclosed bead already exists or the lookup failed. A bead whose
+sling failed is closed. The loop stops at the safety valve.
 """
 
 [[steps]]
