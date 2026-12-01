@@ -251,7 +251,7 @@ func (s *Service) registerExec(c *connState, sess *session, name, container stri
 	s.mu.Lock()
 	for {
 		switch {
-		case sess.tearingDown || sess.stopping:
+		case sess.tearingDown || sess.stopping || sess.releasing:
 			s.mu.Unlock()
 			_ = c.writeExit(125)
 			return nil, fmt.Errorf("session %s is being torn down", name)

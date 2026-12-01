@@ -1,16 +1,14 @@
 package worker
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/steveyegge/gastown/internal/util"
 )
 
 // Checkpointer implements the continuous work-checkpoint protocol
@@ -29,12 +27,18 @@ import (
 // swept in. Untracked-but-wanted files are the design's explicit rare
 // exception and are not handled here.
 //
-// All git operations run against a TEMPORARY index file, so the agent's real
-// index, HEAD, and branch state are never disturbed by a checkpoint.
+// All git operations go through HostGit: they run in a repository of the
+// host's own, against a temporary index, so nothing the agent configured runs
+// and the agent's repository is never written.
 type Checkpointer struct {
 	Worktree string // polecat worktree path
 	Ref      string // checkpoint ref, e.g. refs/checkpoints/polecat/furiosa
-	Remote   string // git remote to push to (default "origin")
+	// GitDir is the host-owned repository checkpoints are built in, outside
+	// Worktree. It holds the local checkpoint ref.
+	GitDir string
+	// RemoteURL is where checkpoints are pushed: a URL or an absolute path,
+	// never a remote name, which the worktree's config would define.
+	RemoteURL string
 
 	// Debounce is the quiescence window: a checkpoint is taken only when the
 	// worktree status is unchanged across this pause, so a half-written file
@@ -50,56 +54,40 @@ type Checkpointer struct {
 	lastTree string // tree hash of the last checkpoint taken (skip no-ops)
 }
 
-const defaultGitTimeout = 2 * time.Minute
-
-// git runs a local git command under GitTimeout: the agent owns the worktree,
-// and a FIFO at a path git opens (.gitattributes, say) blocks it until
-// something writes.
-func (c *Checkpointer) git(ctx context.Context, extraEnv []string, args ...string) (string, error) {
-	timeout := c.GitTimeout
-	if timeout <= 0 {
-		timeout = defaultGitTimeout
+// ValidateRemoteURL accepts the checkpoint remotes host git can push to: an
+// http, https or file URL, or an absolute path. A relative path or a remote
+// name would resolve to a repository the agent can write, and pushing to a
+// local repository runs its hooks.
+func ValidateRemoteURL(remote string) error {
+	if filepath.IsAbs(remote) {
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	return c.run(ctx, extraEnv, args...)
-}
-
-// run runs a git command in the worktree with optional extra env, returning
-// trimmed stdout. Network commands call it directly: a transfer on a slow link
-// may need the caller's whole deadline, and a killed push keeps nothing.
-func (c *Checkpointer) run(ctx context.Context, extraEnv []string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	// A canceled command takes its transport helpers with it (SIGTERM first,
-	// so git removes its lock files), and WaitDelay stops one that escapes the
-	// group from holding the output pipes open.
-	util.SetGracefulProcessGroup(cmd, time.Second)
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Dir = c.Worktree
-	cmd.Env = append(os.Environ(), extraEnv...)
-	var out, errb bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errb
-	if err := cmd.Run(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			err = fmt.Errorf("%w (%w)", ctxErr, err)
+	for _, scheme := range []string{"http://", "https://", "file://"} {
+		if strings.HasPrefix(remote, scheme) {
+			return nil
 		}
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
-	return strings.TrimSpace(out.String()), nil
+	return fmt.Errorf("checkpoint remote %q must be an http, https or file URL or an absolute path", remote)
 }
 
-// remote returns the effective remote name.
-func (c *Checkpointer) remote() string {
-	if c.Remote == "" {
-		return "origin"
+// open prepares the host-side repository and reads the worktree's HEAD.
+func (c *Checkpointer) open(ctx context.Context) (*HostGit, error) {
+	if err := ValidateRemoteURL(c.RemoteURL); err != nil {
+		return nil, err
 	}
-	return c.Remote
+	git, err := OpenHostGit(ctx, c.GitDir, c.Worktree)
+	if err != nil {
+		return nil, err
+	}
+	git.timeout = c.GitTimeout
+	return git, nil
 }
 
 // buildTree snapshots the tracked worktree state (current HEAD's tree plus
 // all tracked modifications/deletions) into a throwaway index and returns the
 // resulting tree hash. The agent's real index and HEAD are untouched.
+// Submodules stay at the commit HEAD records: looking inside one would read
+// its own agent-writable config.
 //
 // "Tracked" means tracked in HEAD: `add -u` only updates paths HEAD already
 // knows, so a NEW file the agent `git add`ed but has not yet committed
@@ -107,7 +95,7 @@ func (c *Checkpointer) remote() string {
 // untracked-but-wanted exception (§9.2), accepted so the checkpoint can never
 // sweep in untracked trees. TestCheckpoint_StagedNewFileNotCaptured pins the
 // boundary.
-func (c *Checkpointer) buildTree(ctx context.Context) (string, error) {
+func (c *Checkpointer) buildTree(ctx context.Context, git *HostGit) (string, error) {
 	// The index lives in a private 0700 temp dir: git recreates index files
 	// with umask perms at whatever path GIT_INDEX_FILE names, so the
 	// directory provides the isolation a shared /tmp path would lose.
@@ -118,14 +106,36 @@ func (c *Checkpointer) buildTree(ctx context.Context) (string, error) {
 	defer os.RemoveAll(tmpDir)
 	idxEnv := []string{"GIT_INDEX_FILE=" + filepath.Join(tmpDir, "index")}
 
-	if _, err := c.git(ctx, idxEnv, "read-tree", "HEAD"); err != nil {
+	if _, err := git.Run(ctx, idxEnv, "read-tree", git.Head()); err != nil {
 		return "", err
 	}
-	if _, err := c.git(ctx, idxEnv, "add", "-u"); err != nil {
+	staged, err := git.Run(ctx, idxEnv, "ls-files", "--stage", "-z")
+	if err != nil {
 		return "", err
 	}
-	return c.git(ctx, idxEnv, "write-tree")
+	var submodules []string
+	for entry := range strings.SplitSeq(staged, "\x00") {
+		if meta, path, ok := strings.Cut(entry, "\t"); ok && strings.HasPrefix(meta, "160000 ") {
+			submodules = append(submodules, path)
+		}
+	}
+	if len(submodules) > 0 {
+		args := append([]string{"update-index", "--skip-worktree", "--"}, submodules...)
+		if _, err := git.Run(ctx, idxEnv, args...); err != nil {
+			return "", err
+		}
+	}
+	if _, err := git.Run(ctx, idxEnv, "add", "-u"); err != nil {
+		return "", err
+	}
+	return git.Run(ctx, idxEnv, "write-tree")
 }
+
+// ErrCheckpointLocal marks a checkpoint that failed on this host, before the
+// remote was tried: it says nothing about whether the control plane is up.
+var ErrCheckpointLocal = errors.New("checkpoint failed before reaching the remote")
+
+func localFailure(err error) error { return fmt.Errorf("%w: %w", ErrCheckpointLocal, err) }
 
 // Checkpoint captures the current tracked worktree state into the checkpoint
 // ref and force-pushes it. Returns pushed=false with a nil error when there
@@ -137,14 +147,24 @@ func (c *Checkpointer) buildTree(ctx context.Context) (string, error) {
 func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) {
 	// Guard against a misconfigured ref being parsed as a git option; the
 	// argv builders also use `--` end-of-options (defense-in-depth — Ref and
-	// Remote come from our own flags, never from relayed input).
+	// RemoteURL come from our own flags, never from relayed input).
 	if !strings.HasPrefix(c.Ref, "refs/") {
 		return false, fmt.Errorf("checkpoint ref %q must start with refs/", c.Ref)
 	}
 
-	tree, err := c.buildTree(ctx)
+	git, err := c.open(ctx)
 	if err != nil {
-		return false, err
+		return false, localFailure(err)
+	}
+	// Every attempt writes objects, including ones that push nothing.
+	defer func() {
+		if cerr := git.Compact(ctx); cerr != nil {
+			slog.Default().Warn("compacting the checkpoint repository", "dir", c.GitDir, "err", cerr)
+		}
+	}()
+	tree, err := c.buildTree(ctx, git)
+	if err != nil {
+		return false, localFailure(err)
 	}
 
 	// Quiescence guard: the tree must be CONTENT-stable across the debounce
@@ -157,9 +177,9 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 		case <-ctx.Done():
 			return false, ctx.Err()
 		}
-		again, err := c.buildTree(ctx)
+		again, err := c.buildTree(ctx, git)
 		if err != nil {
-			return false, err
+			return false, localFailure(err)
 		}
 		if again != tree {
 			return false, nil // busy worktree; the next tick will retry
@@ -171,17 +191,17 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 	}
 
 	// Orphan commit: no parent (see type comment).
-	commit, err := c.git(ctx, nil, "commit-tree", tree, "-m",
+	commit, err := git.Run(ctx, nil, "commit-tree", tree, "-m",
 		fmt.Sprintf("checkpoint %s", time.Now().UTC().Format(time.RFC3339)))
 	if err != nil {
-		return false, err
+		return false, localFailure(err)
 	}
-	if _, err := c.git(ctx, nil, "update-ref", "--", c.Ref, commit); err != nil {
-		return false, err
+	if _, err := git.Run(ctx, nil, "update-ref", "--", c.Ref, commit); err != nil {
+		return false, localFailure(err)
 	}
 
-	if _, err := c.run(ctx, nil, "push", "--force", "--", c.remote(),
-		c.Ref+":"+c.Ref); err != nil {
+	if _, err := git.runRemote(ctx, nil, "push", "--force", "--no-verify", "--",
+		c.RemoteURL, c.Ref+":"+c.Ref); err != nil {
 		// lastTree is deliberately NOT recorded on a failed push: the same
 		// tree must be retried next tick until it actually lands remotely
 		// (§9.6 — a push outage delays durability, it must not drop it).
@@ -193,9 +213,22 @@ func (c *Checkpointer) Checkpoint(ctx context.Context) (pushed bool, err error) 
 
 // Probe cheaply verifies the remote (the control plane, in production) is
 // reachable — used to feed the dead-man's switch on ticks with nothing to
-// push.
+// push. It does not touch the worktree, so no state of the worktree can make
+// a reachable control plane look lost.
 func (c *Checkpointer) Probe(ctx context.Context) error {
-	_, err := c.run(ctx, nil, "ls-remote", "--heads", "--", c.remote())
+	if err := ValidateRemoteURL(c.RemoteURL); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "gt-probe-*")
+	if err != nil {
+		return fmt.Errorf("probe dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	git := &HostGit{gitDir: filepath.Join(dir, "probe.git"), timeout: c.GitTimeout}
+	if err := git.init(ctx); err != nil {
+		return err
+	}
+	_, err = git.runRemote(ctx, nil, "ls-remote", "--heads", "--", c.RemoteURL)
 	return err
 }
 

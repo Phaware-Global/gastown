@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
@@ -17,6 +18,7 @@ import (
 // sql-server from a .beads/dolt dir) must not read as a healthy server, even
 // when the town's state file still names the canonical data dir.
 func TestDoltStatus_ForeignListenerIsUnhealthy(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// A state-file PID that is not the listener, both dead (the server went
 	// down) and alive (PID reuse, or any live process), must not vouch for it.
 	for name, pid := range map[string]int{

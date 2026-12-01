@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 func TestExtractBeadIDFromArgs(t *testing.T) {
@@ -45,6 +47,7 @@ func TestExtractBeadIDFromArgs(t *testing.T) {
 }
 
 func TestBdShowInvocationPinsRoutedMetadataDatabase(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townRoot := setupShowInvocationTown(t)
 	rigDir := filepath.Join(townRoot, "gastown", "mayor", "rig")
 

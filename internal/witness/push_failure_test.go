@@ -344,6 +344,20 @@ func TestPushFailedHandlersFollowTheAssessment(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("withheld nudge keeps the completion for a later scan", func(t *testing.T) {
+		sent := captureMayorNudges(t)
+		f := newPushFixture(t)
+		f.polecatBranch("polecat/nux-al-1", "feature.txt")
+
+		d := &CompletionDiscovery{noKeystrokes: true}
+		processDiscoveredCompletion(noBeads(), f.town, pfRig, &PolecatDonePayload{
+			PolecatName: pfPolecat, Exit: string(ExitTypeCompleted), IssueID: "al-1", PushFailed: true,
+		}, d)
+		if len(*sent) != 0 || d.Error == nil || !strings.Contains(d.Action, "push-failed-recovery-needed") {
+			t.Errorf("nudges = %q, discovery = %+v, want it reported and kept without a nudge", *sent, d)
+		}
+	})
 }
 
 // resolvedMergeOnTop pushes a polecat branch, then merges a conflicting main

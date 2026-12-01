@@ -246,7 +246,7 @@ func TestDismissStartupDialogsBlind_NoDialog(t *testing.T) {
 
 	// Should complete quickly — a single capture, no polling
 	start := time.Now()
-	err := tm.DismissStartupDialogsBlind(sessionName)
+	_, err := tm.DismissStartupDialogsBlind(sessionName)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -264,7 +264,7 @@ func TestDismissStartupDialogsBlind_NoDialog(t *testing.T) {
 func TestDismissStartupDialogsBlind_InvalidSession(t *testing.T) {
 	tm := newTestTmux(t)
 
-	err := tm.DismissStartupDialogsBlind("gt-nonexistent-session-blind-xyz")
+	_, err := tm.DismissStartupDialogsBlind("gt-nonexistent-session-blind-xyz")
 	// Should return an error since the session doesn't exist
 	if err == nil {
 		t.Error("expected error for nonexistent session, got nil")

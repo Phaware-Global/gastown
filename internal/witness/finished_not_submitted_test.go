@@ -128,7 +128,7 @@ func TestDetectFinishedNotSubmitted_BranchOwnership(t *testing.T) {
 			hb := &polecat.SessionHeartbeat{Timestamp: time.Now().Add(-time.Hour)}
 			snap := &agentBeadSnapshot{HookBead: hook}
 
-			_, got := detectFinishedNotSubmitted(bd, townRoot, townRoot, rig, polecatName, "gt-test-nonexistent-session", tmux.NewTmux(), hb, snap, 15*time.Minute)
+			_, got := detectFinishedNotSubmitted(bd, townRoot, townRoot, rig, polecatName, "gt-test-nonexistent-session", tmux.NewTmux(), hb, snap, 15*time.Minute, false)
 			if got != tc.want {
 				t.Fatalf("branch %q: nudged=%v, want %v", tc.branch, got, tc.want)
 			}
