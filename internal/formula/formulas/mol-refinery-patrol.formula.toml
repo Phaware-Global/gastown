@@ -1483,7 +1483,7 @@ the distinct-approver count meets `pr_required_approvals`. On timeout it
 returns non-zero with a message naming the unmet gate.
 
 An approval must also cover what will merge. `wait-approval` records the head
-SHA and own-diff patch-id on the MR bead the first time it runs, and
+SHA and context-free own-diff patch-id on the MR bead the first time it runs, and
 `pr merge` enforces the same record: an approval counts only if it was
 submitted after the record, every later commit is a merge from the base
 branch, and the own diff is unchanged. Otherwise the commands record the new

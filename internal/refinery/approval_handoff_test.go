@@ -167,6 +167,18 @@ func TestApprovalCoverage_CleanBaseMergePasses(t *testing.T) {
 	}
 }
 
+// A base merge that changes only the lines around the PR's entry, as a busy
+// CHANGELOG does, leaves the approval standing.
+func TestApprovalCoverage_BaseMergeMovingOnlyContextPasses(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	// Line 4 is inside the three-line context of the PR's change to line 2.
+	f.advanceMain("app.txt", strings.Replace(fileBody, "four\n", "four (main)\n", 1))
+	f.git(f.work, "merge", "--no-edit", "main")
+	f.push()
+	f.passes()
+}
+
 func TestApprovalCoverage_NonMergeCommitRefused(t *testing.T) {
 	f := newCoverageFixture(t)
 	f.handoffThenApprove()

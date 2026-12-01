@@ -16,7 +16,8 @@ func (g *Git) FetchPRForCoverage(remote, base string, prNumber int) error {
 }
 
 // OwnDiffID fingerprints what head changes relative to its merge base with
-// base. It is the patch-id of that diff, kept whitespace-sensitive because
+// base. It is the patch-id of that diff taken without context lines, so a base
+// change next to the PR's lines does not move it. It is whitespace-sensitive because
 // indentation is meaning in YAML, Python and Makefiles, plus a digest of each
 // path's status and mode, which patch-id ignores.
 func (g *Git) OwnDiffID(base, head string) (string, error) {
@@ -28,7 +29,7 @@ func (g *Git) OwnDiffID(base, head string) (string, error) {
 		args := []string{"-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"}
 		return append(append(args, format...), mergeBase, head, "--")
 	}
-	patch, err := g.runRaw(nil, diffArgs("--full-index", "--src-prefix=a/", "--dst-prefix=b/")...)
+	patch, err := g.runRaw(nil, diffArgs("-U0", "--inter-hunk-context=0", "--full-index", "--src-prefix=a/", "--dst-prefix=b/")...)
 	if err != nil {
 		return "", err
 	}
