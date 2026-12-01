@@ -19,17 +19,19 @@ per rig, or configure a single instance to scan multiple repos.
 ## Dispatch Strategy
 
 For each actionable PR finding, the patrol:
-1. Checks for an existing open bead tagged with the PR number (dedup guard)
+1. Checks for an unclosed bead tagged with the PR number and finding type (dedup guard)
 2. If no existing bead, creates a new bead with PR context (URL, type, check names)
 3. Slings a polecat to the appropriate rig to address the finding
 
-One bead per PR item. If a bead already exists for that PR, it is skipped.
+One bead per PR and finding type. Slung beads are hooked or in progress, so any
+status other than closed counts as existing.
 
 ## PR Actionability Criteria
 
 A PR is actionable if any of the following are true:
 - reviewDecision == "CHANGES_REQUESTED"
-- statusCheckRollup contains any check with state FAILURE or ERROR
+- statusCheckRollup contains a check run with conclusion FAILURE, TIMED_OUT or
+  STARTUP_FAILURE, or a status context with state FAILURE or ERROR
 - Any unresolved review thread (requires additional gh api call)
 
 Draft PRs are excluded from actionability by default.
@@ -74,11 +76,11 @@ start the cycle again from list-open-prs. Never use another cycle's directory.
 | base_branch | main | Base branch filter for open PRs |
 | scan_interval_seconds | 300 | Seconds to sleep between patrol cycles |
 | exclude_drafts | true | Whether to skip draft PRs |
-| max_open_beads | 20 | Stop dispatching if this many open PR-patrol beads exist (safety valve) |
+| max_open_beads | 20 | Stop dispatching if this many unclosed PR-patrol beads exist (safety valve) |
 | patrol_label | pr-feedback-patrol | Label applied to dispatched beads for dedup tracking |"""
 
 formula = "mol-pr-feedback-patrol"
-version = 2
+version = 3
 
 [vars]
 [vars.wisp_type]
@@ -106,7 +108,7 @@ description = "Whether to skip draft PRs (true/false)"
 default = "true"
 
 [vars.max_open_beads]
-description = "Safety valve — stop dispatching if this many pr-feedback-patrol beads are already open"
+description = "Safety valve — stop dispatching if this many pr-feedback-patrol beads are not yet closed"
 default = "20"
 
 [vars.patrol_label]
@@ -303,10 +305,10 @@ Identify PRs where CI checks have failed or errored.
 ```bash
 PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
 [ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
-jq '[.[] | select(
-  .statusCheckRollup != null and
-  (.statusCheckRollup | map(select(.state == "FAILURE" or .state == "ERROR")) | length > 0)
-)]' "$PATROL_DIR/open-prs-filtered.json" > "$PATROL_DIR/prs-ci-failing.json"
+# Check runs report .conclusion and .name; status contexts report .state and .context.
+jq 'def failed: (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE"))
+    or (.state | IN("FAILURE", "ERROR"));
+  [.[] | select(any(.statusCheckRollup[]?; failed))]' "$PATROL_DIR/open-prs-filtered.json" > "$PATROL_DIR/prs-ci-failing.json"
 
 CI_COUNT=$(jq length "$PATROL_DIR/prs-ci-failing.json")
 echo "PRs with failing CI: ${CI_COUNT}"
@@ -318,16 +320,18 @@ PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
 [ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
 jq -c '
   def clean(n): gsub("[\\\\p{Cc}\\\\p{Cf}\\\\p{Zl}\\\\p{Zp}]+"; " ") | .[0:n];
+  def failed: (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE"))
+    or (.state | IN("FAILURE", "ERROR"));
   .[] | {type: "ci-failure", number, url, title: (.title | clean(200)),
-         checks: [.statusCheckRollup[] | select(.state == "FAILURE" or .state == "ERROR")
-                  | .name // "" | clean(100)][0:10]}
+         checks: [.statusCheckRollup[] | select(failed)
+                  | .name // .context // "" | clean(100)][0:10]}
 ' "$PATROL_DIR/prs-ci-failing.json" >> "$PATROL_DIR/patrol-findings.txt"
 ```
 
 **3. Dedup findings:**
 A PR may appear in both review-feedback and ci-failure categories. That is fine —
 each creates a separate, distinctly-typed bead. The dedup guard (next step)
-checks for existing open beads by PR number AND type.
+checks for unclosed beads by PR number AND type.
 
 **Exit criteria:** $PATROL_DIR/patrol-findings.txt contains all actionable PRs (review + CI).
 """
@@ -339,11 +343,19 @@ needs = ["check-review-status", "check-ci-status"]
 description = """
 For each finding in $PATROL_DIR/patrol-findings.txt, create a work bead and sling a polecat.
 
-**Safety valve — check open bead count first:**
+Count beads from `--json` output only: the text output of an empty `bd list` is a
+line of its own. Without `--status`, `bd list` returns every unclosed bead.
+
+**Safety valve — check unclosed bead count first.** If this block skips dispatch,
+do not run the loop below.
 ```bash
-OPEN_COUNT=$(bd list --label {{patrol_label}} --status open 2>/dev/null | wc -l || echo "0")
+if ! LIST=$(bd list --label "{{patrol_label}}" --limit 0 --json) ||
+   ! OPEN_COUNT=$(printf '%s\\n' "$LIST" | jq -e 'arrays | length'); then
+  echo "Safety valve: cannot count patrol beads. Skipping dispatch."
+  exit 0
+fi
 if [ "$OPEN_COUNT" -ge {{max_open_beads}} ]; then
-  echo "Safety valve: ${OPEN_COUNT} open patrol beads already exist (max {{max_open_beads}}). Skipping dispatch."
+  echo "Safety valve: ${OPEN_COUNT} unclosed patrol beads already exist (max {{max_open_beads}}). Skipping dispatch."
   exit 0
 fi
 ```
@@ -361,10 +373,15 @@ while IFS= read -r FINDING; do
   REVIEWERS=$(printf '%s\\n' "$FINDING" | jq -r '[.reviewers[]? | "@" + .] | join(", ")')
   OMITTED=$(printf '%s\\n' "$FINDING" | jq -r '.omitted // 0')
 
-  # Dedup guard: check for existing open bead for this PR + type
-  EXISTING=$(bd list --label "pr-num-${PR_NUM}" --label "{{patrol_label}}" --status open 2>/dev/null | wc -l || echo "0")
+  # Dedup guard: check for an unclosed bead for this PR + type. A failed lookup
+  # skips the finding rather than risk a duplicate.
+  if ! LIST=$(bd list --label "pr-num-${PR_NUM}" --label "pr-type-${TYPE}" --label "{{patrol_label}}" --limit 0 --json) ||
+     ! EXISTING=$(printf '%s\\n' "$LIST" | jq -e 'arrays | length'); then
+    echo "Skipping PR #${PR_NUM} (${TYPE}): dedup lookup failed"
+    continue
+  fi
   if [ "$EXISTING" -gt 0 ]; then
-    echo "Skipping PR #${PR_NUM} (${TYPE}): open bead already exists"
+    echo "Skipping PR #${PR_NUM} (${TYPE}): unclosed bead already exists"
     continue
   fi
 
@@ -431,8 +448,9 @@ ${EXTERNAL}
     --priority 2 \
     --label "{{patrol_label}}" \
     --label "pr-num-${PR_NUM}" \
+    --label "pr-type-${TYPE}" \
     --description "$BODY" \
-    --format id 2>/dev/null)
+    --silent)
 
   if [ -z "$BEAD_ID" ]; then
     echo "Failed to create bead for PR #${PR_NUM} (${TYPE})"
@@ -442,13 +460,13 @@ ${EXTERNAL}
   echo "Created bead ${BEAD_ID} for PR #${PR_NUM} (${TYPE})"
 
   # Sling a polecat to handle it
-  gt sling {{rig}} "$BEAD_ID" 2>/dev/null || echo "Warning: sling failed for ${BEAD_ID}"
+  gt sling "$BEAD_ID" {{rig}} || echo "Warning: sling failed for ${BEAD_ID}"
 
 done < "$PATROL_DIR/patrol-findings.txt"
 ```
 
 **Exit criteria:** All actionable PRs have either a newly created+slung bead, or were
-skipped because an open bead already exists.
+skipped because an unclosed bead already exists or the lookup failed.
 """
 
 [[steps]]

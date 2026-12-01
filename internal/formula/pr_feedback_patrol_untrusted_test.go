@@ -150,6 +150,7 @@ case "$*" in
 esac
 `)
 	write(filepath.Join(bin, "bd"), `#!/bin/sh
+[ "$1" = list ] && { echo "[]"; exit 0; }
 [ "$1" = create ] || exit 0
 n=$(ls "$FIX" | grep -c '^title-')
 while [ $# -gt 0 ]; do
