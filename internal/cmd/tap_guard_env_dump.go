@@ -35,6 +35,12 @@ import (
 //
 // Expanding a literal name that is not secret stays allowed (echo $HOME).
 //
+// Process listings (ps, pgrep, pkill, launchctl procinfo) carry a narrower
+// claim: the guard blocks the common accidental forms of listing other
+// processes' environments. It judges the words as typed, so it is not a security
+// boundary: shell expansion, eval and scripts can get past it. A real boundary
+// has to be enforced somewhere other than a check on command text.
+//
 // Known limits, which are the residual risk:
 //
 //   - zsh flag delimiters that hide the name, e.g. ${(s:):)NAME}
@@ -63,6 +69,9 @@ Blocked:
     -u and -U USERS, -o and -O FIELDS. So dashless BSD words (aux), long
     options, any dash word holding e or E (-ef; use -Af) and fields naming the
     environment are blocked
+  - ps with any argument built at run time ($VAR, $$, $(...), backticks, globs,
+    braces): look the PID up first and pass it as a literal
+  - ps run by xargs, parallel or find -exec, which add words to it
   - printenv, declare -p, typeset or export -p of a secret variable
   - any of these prints, or echo and printf, of an indirect expansion or
     nameref (${!name}, ${name@P}, zsh ${(P)name} and ${(e)name}, declare -n),
@@ -97,8 +106,9 @@ bash -c 'compgen -e'), presence checks (test -n "$VAR" && echo set,
 env output down to names is blocked: the continuation lines of a multi-line value
 get through cut and awk.
 
-This is a check on ordinary shell commands, not a sandbox: a script in another
-language, or a command name built at run time, is not seen.
+For process listings the guard blocks the common accidental forms of listing
+other processes' environments. It is not a security boundary: it reads the
+command as typed, so shell expansion, eval and scripts can bypass it.
 
 The guard fails closed: an unreadable hook payload, an unterminated quote in a
 command that mentions the environment, and nesting too deep to follow are all
@@ -184,6 +194,7 @@ func envDumpReason(command string) string {
 type envScan struct {
 	tainted  map[string]bool // variables assigned from a secret
 	namerefs map[string]bool // variables declared with -n
+	appended bool            // the command gets words from xargs or find
 }
 
 // secretRef returns the first secret variable w expands.
@@ -278,12 +289,19 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 		valueFlags, wrapper = envWrappers[name]
 	}
 	if wrapper && name != "env" {
+		if name == "xargs" {
+			defer func(was bool) { s.appended = was }(s.appended)
+			s.appended = true
+		}
 		for len(args) > 0 && strings.HasPrefix(args[0].text, "-") {
 			flag := args[0].text
 			if name == "command" && (flag == "-v" || flag == "-V") {
 				return ""
 			}
-			if valueFlags[flag] && len(args) > 1 {
+			// xargs also takes a cluster that ends in a value letter (-0n 1).
+			clustered := name == "xargs" && len(flag) > 2 && !strings.HasPrefix(flag, "--") &&
+				strings.Trim(flag[1:len(flag)-1], "0oprtx") == "" && valueFlags["-"+flag[len(flag)-1:]]
+			if (valueFlags[flag] || clustered) && len(args) > 1 {
 				args = args[1:]
 			}
 			args = args[1:]
@@ -311,7 +329,17 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 		}
 	case "export", "declare", "typeset", "readonly", "local":
 		return s.declare(name, args)
+	case "parallel":
+		// parallel takes its command as words or as one string.
+		if slices.ContainsFunc(args, func(a envWord) bool { return psInText.MatchString(a.text) }) {
+			return psAppendedReason
+		}
+	case "find":
+		return s.findExec(args, c, depth)
 	case "ps":
+		if s.appended {
+			return psAppendedReason
+		}
 		if !psAllowed(args) {
 			return "this ps form is not on the allowed list, since ps can print process environments. Allowed: " + psAllowedForms
 		}
@@ -351,6 +379,33 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 			text[i] = a.text
 		}
 		return s.script(strings.Join(text, " "), depth+1)
+	}
+	return ""
+}
+
+const psAppendedReason = "xargs, parallel and find -exec add words to ps that the guard cannot see (run ps by itself with literal PIDs)"
+
+// psInText matches ps standing as a word of a command string.
+var psInText = regexp.MustCompile(`(^|[\s;&|(/])ps($|[\s;&|)])`)
+
+// findExec judges the commands find runs, each of which gets file names added.
+func (s *envScan) findExec(args []envWord, c envCommand, depth int) string {
+	defer func(was bool) { s.appended = was }(s.appended)
+	s.appended = true
+	for i := 0; i < len(args); i++ {
+		switch args[i].text {
+		case "-exec", "-execdir", "-ok", "-okdir":
+		default:
+			continue
+		}
+		end := i + 1
+		for end < len(args) && args[end].text != ";" && args[end].text != "+" {
+			end++
+		}
+		if reason := s.run(args[i+1:end], c, depth); reason != "" {
+			return reason
+		}
+		i = end
 	}
 	return ""
 }
@@ -619,7 +674,8 @@ const (
 
 const psAllowedForms = "the options -A -a -x -c -r -m -f -l -j, -p PIDS, -u and -U USERS, " +
 	"-o and -O FIELDS (no environment fields); no dashless BSD words such as aux, " +
-	"no long options, and no e or E anywhere in a dash word (use -A, not -e)"
+	"no long options, no e or E anywhere in a dash word (use -A, not -e), and " +
+	"no $, backticks or other expansions (look the PID up first and type it)"
 
 var (
 	psPIDList  = regexp.MustCompile(`^[0-9]+([, ]+[0-9]+)*$`)
@@ -629,12 +685,21 @@ var (
 	psEnvField  = regexp.MustCompile(`(?i)^env(iron(ment)?)?(:[0-9]+)?$`)
 )
 
-// psAllowed reports whether every word of a ps command is an accepted dash
-// option or the value of one. Anything else is refused, because ps reads a
+// psAllowed reports whether every word of a ps command, as typed, is literal and
+// is an accepted dash option or the value of one. A word built at run time is
+// refused wherever it stands, since an unquoted expansion can split into more
+// options. Anything else is refused, because ps reads a
 // dashless word as BSD options, where E prints process environments, even with
 // a PID attached (E1, eww$$). A dash word holding e or E is refused whole: -E
 // prints environments, and so does -e in legacy mode.
+//
+// This catches the common accidental forms of listing other processes'
+// environments. It is not a security boundary: shell expansion, eval and scripts
+// can bypass a check on typed words.
 func psAllowed(args []envWord) bool {
+	if slices.ContainsFunc(args, func(a envWord) bool { return a.dynamic || strings.ContainsAny(a.text, "$`") }) {
+		return false
+	}
 	for i := 0; i < len(args); i++ {
 		word := args[i].text
 		if len(word) < 2 || word[0] != '-' || strings.ContainsAny(word, "eE") {
@@ -652,8 +717,7 @@ func psAllowed(args []envWord) bool {
 		}
 		if value.text == "" {
 			if i+1 == len(args) {
-				// xargs supplies the PIDs or users; a field list has to be seen.
-				return letter != 'o' && letter != 'O'
+				return false
 			}
 			i++
 			value = args[i]
@@ -665,14 +729,10 @@ func psAllowed(args []envWord) bool {
 	return true
 }
 
-// psValueAllowed judges the value of a ps option. PIDs and users may be built
-// at run time, if the word starts with the expansion; a field list may not.
+// psValueAllowed judges the literal value of a ps option.
 func psValueAllowed(letter byte, value envWord) bool {
 	switch {
 	case letter == 'o' || letter == 'O':
-		if value.dynamic {
-			return false
-		}
 		for _, field := range strings.FieldsFunc(value.text, func(r rune) bool { return strings.ContainsRune(", \t\n", r) }) {
 			name, _, _ := strings.Cut(field, "=")
 			if !psFieldName.MatchString(name) || psEnvField.MatchString(name) {
@@ -680,8 +740,6 @@ func psValueAllowed(letter byte, value envWord) bool {
 			}
 		}
 		return true
-	case value.dynamic:
-		return strings.HasPrefix(value.text, "$") || strings.HasPrefix(value.text, "`")
 	case letter == 'p':
 		return psPIDList.MatchString(value.text)
 	}
