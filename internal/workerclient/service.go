@@ -170,6 +170,10 @@ type Service struct {
 	// session's agent has been ended, before the supervisor takes the final
 	// checkpoint — a test seam for observing that window. nil in production.
 	stopWorkHook func(session string)
+
+	// execHoldHook, when set, becomes every new exec's ring.onHold — a test
+	// seam for observing output backing up behind a reader. nil in production.
+	execHoldHook func(readPos uint64)
 }
 
 // orphan is the record of a session that stopped itself. ContainerID is the
