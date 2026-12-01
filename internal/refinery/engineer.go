@@ -1400,8 +1400,6 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 	}
 }
 
-// beadShower returns the function used to read MR and source beads, or nil
-// when the engineer has no beads client.
 // ApprovalCoverage builds the coverage gate over this rig's git and beads. An
 // empty mrID looks the MR up by PR number.
 func (e *Engineer) ApprovalCoverage(mrID, approver string, minApprovals int) *ApprovalCoverage {
@@ -1414,6 +1412,8 @@ func (e *Engineer) ApprovalCoverage(mrID, approver string, minApprovals int) *Ap
 	}
 }
 
+// beadShower returns the function used to read MR and source beads, or nil
+// when the engineer has no beads client.
 func (e *Engineer) beadShower() BeadShower {
 	if e.showBead != nil {
 		return e.showBead
