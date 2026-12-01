@@ -106,9 +106,11 @@ type execStream struct{ c *connState }
 
 func (s *Service) newExec(sess *session, name, container string) *agentExec {
 	ctx, cancel := context.WithCancel(context.Background())
+	ring := newOutRing(s.cfg.ExecBuffer, s.cfg.DetachTimeout == 0)
+	ring.onHold = s.execHoldHook
 	return &agentExec{
 		s: s, sess: sess, name: name, container: container,
-		ring: newOutRing(s.cfg.ExecBuffer, s.cfg.DetachTimeout == 0),
+		ring: ring,
 		ctx:  ctx, cancel: cancel,
 		startDone:    make(chan struct{}),
 		leaderExited: make(chan struct{}),
@@ -245,6 +247,11 @@ func (x *agentExec) start(c *connState, m *sockproto.Message, worktree, proxyURL
 	x.started = true
 	s.log.Info("agent started", "session", x.name, "pid", cmd.Process.Pid,
 		"container", x.container, "tty", m.TTY)
+
+	// The launcher that started this exec reads from offset 0, so it counts as
+	// attached before the first byte is read: a holding ring must not drop
+	// output that arrives before serve begins copying it.
+	x.ring.attachReader(0)
 
 	// One goroutine per output stream reads the master (or pipe) into the
 	// ring, for as long as the agent lives and whether or not a launcher is
@@ -696,8 +703,7 @@ func (x *agentExec) serve(ctx context.Context, c *connState, st *execStream) err
 	finishing := make(chan struct{})
 
 	// Copy the ring into frames. connState serializes writers, so frames never
-	// interleave.
-	x.ring.attachReader(0)
+	// interleave. start has already attached this reader to the ring.
 	delivered := make(chan struct{})
 	go func() {
 		var pos uint64
