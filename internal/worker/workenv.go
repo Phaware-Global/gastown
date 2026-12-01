@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // WorkEnv prepares and supervises the polecat's CONTAINER-mode execution
@@ -27,6 +28,11 @@ import (
 type WorkEnv struct {
 	cfg  WorkEnvConfig
 	name string
+
+	// idMu guards id: Prepare sets it while other goroutines may already be
+	// asking for it (the service persists every session, ready or not).
+	idMu sync.Mutex
+	id   string // container ID, once Prepare has started one
 }
 
 // WorkEnvConfig configures the container work environment.
@@ -161,6 +167,27 @@ func NewWorkEnv(cfg WorkEnvConfig) (*WorkEnv, error) {
 // backend's WrapCommand needs to `docker exec` the agent into it.
 func (w *WorkEnv) ContainerName() string { return w.name }
 
+// ContainerID returns the ID docker printed when Prepare started this
+// session's container, or "" before that. Unlike the name, which every later
+// session of the polecat reuses, the ID addresses this container only: a late
+// command for a container that has since been replaced fails on it and
+// reaches nothing.
+func (w *WorkEnv) ContainerID() string {
+	w.idMu.Lock()
+	defer w.idMu.Unlock()
+	return w.id
+}
+
+// ref is how this WorkEnv addresses its container: by ID once it has started
+// one. Before that there is no container of its own, and the name can only
+// be a leftover that Prepare would replace anyway.
+func (w *WorkEnv) ref() string {
+	if id := w.ContainerID(); id != "" {
+		return id
+	}
+	return w.name
+}
+
 // ProxyURL returns the relay address the agent inside the container must use
 // (§6.1.1): the container's loopback IS the host's under host networking;
 // under bridge it reaches the host via the host-gateway alias.
@@ -256,8 +283,12 @@ while :; do sleep 60 & wait $!; done
 	}
 
 	// Replace, never reuse: a fresh Prepare means a fresh environment; a
-	// same-name leftover (crashed worker-agent) is stale by definition.
-	_, _ = w.docker(ctx, "rm", "-f", w.name)
+	// same-name leftover (crashed worker-agent) is stale by definition. If it
+	// cannot be removed nothing is started: it may still be running, with the
+	// worktree mounted.
+	if _, err := w.docker(ctx, "rm", "-f", w.name); err != nil && !noSuchContainer(err) {
+		return fmt.Errorf("remove stale work container: %w", err)
+	}
 
 	args := []string{
 		"run", "-d", "--name", w.name,
@@ -267,6 +298,10 @@ while :; do sleep 60 & wait $!; done
 		"-v", w.cfg.GTDir + ":/opt/gt:ro",
 		"-v", w.cfg.Worktree + ":/work",
 		"-w", "/work",
+		// The host runs git on the worktree, so a device node the agent made
+		// there would be opened on the host. Docker cannot mount a bind
+		// nodev; without this capability no node can be created.
+		"--cap-drop", "MKNOD",
 		"-e", "GT_PROXY_URL=" + w.ProxyURL(),
 		// The relay a container reaches is the bridge gateway, not loopback, so
 		// gt-proxy-client needs this to use relay mode (it refuses plaintext to
@@ -285,9 +320,16 @@ while :; do sleep 60 & wait $!; done
 	// never a docker run flag.
 	args = append(args, "--", w.cfg.Image, idleEntrypoint)
 
-	if _, err := w.docker(ctx, args...); err != nil {
+	id, err := w.docker(ctx, args...)
+	if err != nil {
 		return fmt.Errorf("start idle work container: %w", err)
 	}
+	if id == "" {
+		return fmt.Errorf("start idle work container: docker printed no container id")
+	}
+	w.idMu.Lock()
+	w.id = id
+	w.idMu.Unlock()
 
 	if err := w.preflight(ctx); err != nil {
 		// Fail fast BEFORE any agent launch (§6.3), and don't leave the
@@ -389,7 +431,7 @@ func (w *WorkEnv) preflight(ctx context.Context) error {
 // the Supervisor calls before its final checkpoint flush. docker stop sends
 // TERM and escalates to KILL after the timeout.
 func (w *WorkEnv) StopWork(ctx context.Context) error {
-	if _, err := w.docker(ctx, "stop", "-t", "30", w.name); err != nil {
+	if _, err := w.docker(ctx, "stop", "-t", "30", w.ref()); err != nil {
 		return fmt.Errorf("stop work container: %w", err)
 	}
 	return nil
@@ -398,7 +440,7 @@ func (w *WorkEnv) StopWork(ctx context.Context) error {
 // Teardown removes the work container entirely (the container half of the
 // §9.5 release; the worker machine's fate is the provider's concern).
 func (w *WorkEnv) Teardown(ctx context.Context) error {
-	if _, err := w.docker(ctx, "rm", "-f", w.name); err != nil {
+	if _, err := w.docker(ctx, "rm", "-f", w.ref()); err != nil {
 		return fmt.Errorf("remove work container: %w", err)
 	}
 	return nil
@@ -410,20 +452,59 @@ func WorkContainerName(rig, polecat string) string {
 	return "gt-work-" + rig + "-" + polecat
 }
 
-// RemoveWorkContainer force-removes a polecat's work container by name.
-// Idempotent by intent: a missing container just yields a docker error the
-// caller can ignore. dockerBin defaults to "docker".
+// RemoveWorkContainer force-removes whatever container holds a polecat's
+// work-container name. It is for the one case where the name is the right
+// handle: a leftover that a new session of that polecat is about to replace.
+// A container that does not exist is not an error. dockerBin defaults to
+// "docker".
 func RemoveWorkContainer(ctx context.Context, dockerBin, rig, polecat string) error {
+	return RemoveContainer(ctx, dockerBin, WorkContainerName(rig, polecat))
+}
+
+// RemoveContainer force-removes a container by ID (or name). A container that
+// does not exist is not an error.
+func RemoveContainer(ctx context.Context, dockerBin, ref string) error {
 	if dockerBin == "" {
 		dockerBin = "docker"
 	}
-	cmd := exec.CommandContext(ctx, dockerBin, "rm", "-f", WorkContainerName(rig, polecat))
+	cmd := exec.CommandContext(ctx, dockerBin, "rm", "-f", ref)
 	var errb bytes.Buffer
 	cmd.Stderr = &errb
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("remove work container %s: %w: %s", WorkContainerName(rig, polecat), err, strings.TrimSpace(errb.String()))
+		err = fmt.Errorf("remove work container %s: %w: %s", ref, err, strings.TrimSpace(errb.String()))
+		if noSuchContainer(err) {
+			return nil
+		}
+		return err
 	}
 	return nil
+}
+
+// noSuchContainer reports whether a docker error says the container is
+// absent, which older CLIs report as a failure of `rm -f`.
+func noSuchContainer(err error) bool {
+	return strings.Contains(err.Error(), "No such container")
+}
+
+// ContainerRunning reports whether docker positively says the container is
+// running. An error means the question went unanswered, not "no". dockerBin
+// defaults to "docker".
+func ContainerRunning(ctx context.Context, dockerBin, ref string) (bool, error) {
+	if dockerBin == "" {
+		dockerBin = "docker"
+	}
+	out, err := exec.CommandContext(ctx, dockerBin, "inspect", "--type", "container", "-f", "{{.State.Running}}", ref).Output()
+	if err != nil {
+		return false, fmt.Errorf("inspect container %s: %w", ref, err)
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("inspect container %s: unexpected output %q", ref, strings.TrimSpace(string(out)))
+	}
 }
 
 // shellQuoteToken single-quotes a token for the sh -c preflight probe.

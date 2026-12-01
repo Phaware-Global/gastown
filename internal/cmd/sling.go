@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -215,6 +216,11 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 		ctx = cmd.Context()
 	}
 	defer func() {
+		// Flag help after the error would bury the failure.
+		var rolledBack *sessionRollbackError
+		if cmd != nil && errors.As(retErr, &rolledBack) {
+			cmd.SilenceUsage = true
+		}
 		bead, target := "", ""
 		if len(args) > 0 {
 			bead = args[0]
@@ -749,6 +755,8 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 		TownRoot:     townRoot,
 		BaseBranch:   slingBaseBranch,
 		ResumeBranch: slingResumeBranch,
+		TargetHoldsBead: (info.Status == "pinned" || info.Status == "hooked" || info.Status == "in_progress") &&
+			slingTargetIsHolder(target, info.Assignee),
 	})
 	if err != nil {
 		return err
@@ -774,6 +782,13 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	}
 	delayedDogInfo := resolved.DelayedDogInfo
 	newPolecatInfo := resolved.NewPolecatInfo
+	// A named polecat that was moved to a work branch but never got its session
+	// is returned to the idle pool, or it cannot be slung to again.
+	defer func() {
+		if retErr != nil && newPolecatInfo != nil && newPolecatInfo.Existing && !newPolecatInfo.SessionStarted() {
+			releaseNamedPolecatFn(townRoot, newPolecatInfo)
+		}
+	}()
 	isSelfSling := resolved.IsSelfSling
 	rollbackSpawnedPolecat := func(reason string) {
 		if newPolecatInfo == nil {
@@ -1157,7 +1172,7 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 			// Without rollback, next sling attempt fails with "bead already hooked" (gt-jn40ft).
 			fmt.Printf("%s Session failed, rolling back spawned polecat %s...\n", style.Warning.Render("⚠"), newPolecatInfo.PolecatName)
 			rollbackSlingArtifactsFn(newPolecatInfo, beadID, hookWorkDir, "")
-			return fmt.Errorf("starting polecat session: %w", err)
+			return reportSessionRollback(newPolecatInfo.PolecatName, beadID, err)
 		}
 		targetPane = pane
 	}
@@ -1258,6 +1273,25 @@ func checkCrossRigGuard(beadID, targetAgent, townRoot string) error {
 	}
 
 	return nil
+}
+
+// sessionRollbackError is a sling undone because the polecat's deferred session
+// start failed.
+type sessionRollbackError struct{ cause error }
+
+func (e *sessionRollbackError) Error() string {
+	return fmt.Sprintf("starting polecat session: %v", e.cause)
+}
+
+func (e *sessionRollbackError) Unwrap() error { return e.cause }
+
+// reportSessionRollback prints the closing line of a rolled-back sling and
+// returns its error. Call it after the rollback: the spawn success lines are
+// already on stdout, and this must be what stdout ends on.
+func reportSessionRollback(polecatName, beadID string, cause error) error {
+	fmt.Printf("%s SLING FAILED: %s was not dispatched; rollback of polecat %s attempted (see warnings above): %v\n",
+		style.ErrorPrefix, beadID, polecatName, cause)
+	return &sessionRollbackError{cause: cause}
 }
 
 // rollbackSlingArtifactsFn is a seam for tests. Production uses rollbackSlingArtifacts.

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -345,7 +346,7 @@ func feedNextReadyIssue(ctx context.Context, store beadsdk.Storage, townRoot, co
 
 		logger("%s: convoy %s: feeding next ready issue %s to %s", caller, convoyID, issue.ID, rig)
 		if err := dispatchIssue(ctx, townRoot, issue.ID, rig, gtPath, baseBranch); err != nil {
-			logger("%s: convoy %s: dispatch %s failed: %s", caller, convoyID, issue.ID, util.FirstLine(err.Error()))
+			logDispatchFailure(logger, caller, convoyID, issue.ID, err)
 			continue // Try next issue on dispatch failure
 		}
 		return // Successfully dispatched one issue
@@ -622,12 +623,40 @@ func dispatchIssue(ctx context.Context, townRoot, issueID, rig, gtPath, baseBran
 	cmd := exec.CommandContext(ctx, gtPath, args...)
 	cmd.Dir = townRoot
 	util.SetProcessGroup(cmd)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	// Both streams: sling reports its rollback on stdout.
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
 
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
+		return &dispatchError{cause: err, output: output.String()}
 	}
 
 	return nil
+}
+
+// dispatchError is a failed gt sling, keeping its exit status apart from its
+// output so each can be logged.
+type dispatchError struct {
+	cause  error
+	output string
+}
+
+func (e *dispatchError) Error() string {
+	return fmt.Sprintf("%v: %s", e.cause, strings.TrimSpace(e.output))
+}
+
+func (e *dispatchError) Unwrap() error { return e.cause }
+
+func logDispatchFailure(logger func(format string, args ...interface{}), caller, convoyID, issueID string, err error) {
+	cause, output := err, ""
+	var failed *dispatchError
+	if errors.As(err, &failed) {
+		cause, output = failed.cause, failed.output
+	}
+	summary, lines := util.FailureLog(cause, output)
+	logger("%s: convoy %s: dispatch %s failed: %s", caller, convoyID, issueID, summary)
+	for _, line := range lines {
+		logger("%s: convoy %s: dispatch %s %s", caller, convoyID, issueID, line)
+	}
 }

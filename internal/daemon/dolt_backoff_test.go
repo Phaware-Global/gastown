@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 const (
@@ -395,6 +397,7 @@ func TestHealthCheckInterval_NilConfig(t *testing.T) {
 }
 
 func TestRestartingFlag_PreventsConcurrentRestarts(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Verify the restarting flag prevents concurrent calls to EnsureRunning
 	// from both entering restartWithBackoff.
 	var callCount atomic.Int32
@@ -712,6 +715,7 @@ func newTestManager(t *testing.T) *DoltServerManager {
 // goroutines call EnsureRunning concurrently and the server is not running,
 // only one goroutine enters restartWithBackoff and starts the server.
 func TestConcurrentEnsureRunning_OnlyOneRestart(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var startCount atomic.Int32
 
 	m := newTestManager(t)
@@ -748,6 +752,7 @@ func TestConcurrentEnsureRunning_OnlyOneRestart(t *testing.T) {
 // the backoff sleep in restartWithBackoff, the mutex is released, allowing
 // concurrent callers to check the restarting flag and return immediately.
 func TestConcurrentEnsureRunning_BackoffSleepReleasesLock(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	sleepStarted := make(chan struct{})
 	sleepDone := make(chan struct{})
 
@@ -798,6 +803,7 @@ func TestConcurrentEnsureRunning_BackoffSleepReleasesLock(t *testing.T) {
 // TestEnsureRunning_UnhealthyTriggersRestart verifies the full flow:
 // server running but unhealthy -> stop -> restart with backoff.
 func TestEnsureRunning_UnhealthyTriggersRestart(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var stopCount, startCount atomic.Int32
 	var running atomic.Bool
 	running.Store(true) // Server starts as running
@@ -837,6 +843,7 @@ func TestEnsureRunning_UnhealthyTriggersRestart(t *testing.T) {
 // TestEnsureRunning_HealthyResetsBackoff verifies that a healthy server
 // resets backoff state after HealthyResetInterval elapses.
 func TestEnsureRunning_HealthyResetsBackoff(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var clockOffset atomic.Int64
 	baseTime := time.Now()
 
@@ -879,6 +886,7 @@ func TestEnsureRunning_HealthyResetsBackoff(t *testing.T) {
 // exceeded, sendEscalationMail is called exactly once with the correct count,
 // and subsequent calls do not double-escalate.
 func TestEscalation_RestartCapExceeded(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var escalateCount atomic.Int32
 	var escalateArg atomic.Int32
 
@@ -923,6 +931,7 @@ func TestEscalation_RestartCapExceeded(t *testing.T) {
 // TestEnsureRunning_BackoffDelayIncreases verifies that each restart
 // through the full EnsureRunning flow increases the backoff delay exponentially.
 func TestEnsureRunning_BackoffDelayIncreases(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var mu sync.Mutex
 	var delays []time.Duration
 
@@ -962,6 +971,7 @@ func TestEnsureRunning_BackoffDelayIncreases(t *testing.T) {
 // completes, the restarting flag is properly cleared so subsequent calls
 // can initiate new restarts.
 func TestEnsureRunning_MultipleRestartCycles(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var startCount atomic.Int32
 
 	m := newTestManager(t)
@@ -996,6 +1006,7 @@ func TestEnsureRunning_MultipleRestartCycles(t *testing.T) {
 // TestEnsureRunning_HeartbeatCycle simulates a daemon heartbeat loop:
 // server not running -> start -> healthy -> unhealthy -> stop+restart.
 func TestEnsureRunning_HeartbeatCycle(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var (
 		healthy atomic.Bool
 		running atomic.Bool
@@ -1055,6 +1066,7 @@ func TestEnsureRunning_HeartbeatCycle(t *testing.T) {
 // TestEnsureRunning_StartFailurePropagates verifies that an error from
 // startLocked propagates through restartWithBackoff to EnsureRunning.
 func TestEnsureRunning_StartFailurePropagates(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	m := newTestManager(t)
 	m.startFn = func() error { return fmt.Errorf("dolt not found in PATH") }
 	m.sleepFn = func(d time.Duration) {}
@@ -1170,6 +1182,7 @@ func TestCheckWriteHealth_NoDatabases(t *testing.T) {
 // TestEnsureRunning_ReadOnlyTriggersRestart verifies the full flow:
 // server running, healthy (SELECT 1 passes), but read-only -> stop -> restart.
 func TestEnsureRunning_ReadOnlyTriggersRestart(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var stopCount, startCount atomic.Int32
 	var readOnlyAlerted atomic.Bool
 	var running atomic.Bool
@@ -1219,6 +1232,7 @@ func TestEnsureRunning_ReadOnlyTriggersRestart(t *testing.T) {
 // TestEnsureRunning_ReadOnlyWritesUnhealthySignal verifies that read-only
 // detection writes the DOLT_UNHEALTHY signal file with "read_only" reason.
 func TestEnsureRunning_ReadOnlyWritesUnhealthySignal(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var running atomic.Bool
 	running.Store(true)
 
@@ -1256,6 +1270,7 @@ func TestEnsureRunning_ReadOnlyWritesUnhealthySignal(t *testing.T) {
 }
 
 func TestEnsureRunning_SuppressesDuplicateUnhealthyAlerts(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var running atomic.Bool
 	var alertCount atomic.Int32
 	running.Store(true)
@@ -1339,6 +1354,7 @@ func TestEnsureRunning_HealthyAfterReadOnlyRecovery(t *testing.T) {
 // check goes to the imposter alert (CRITICAL escalation), not the generic
 // "unhealthy, high load" mail.
 func TestEnsureRunning_ImposterEscalatesCritically(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	var imposterAlerts, unhealthyAlerts atomic.Int32
 	var running atomic.Bool
 	running.Store(true)

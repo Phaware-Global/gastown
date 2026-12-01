@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 )
@@ -18,6 +19,9 @@ const (
 	// StopDeadman — contact with the control plane was lost for the
 	// dead-man's-switch window (§9.5).
 	StopDeadman StopReason = "deadman"
+	// StopExecFailed — the session's agent could not be ended, so what it
+	// left behind is unknown and the session cannot take another agent.
+	StopExecFailed StopReason = "exec-failed"
 )
 
 // SupervisorConfig configures the worker-side lifecycle supervisor.
@@ -44,6 +48,11 @@ type SupervisorConfig struct {
 	// container. How is mode/provider-specific, so it is injected; nil is a
 	// no-op (nothing supervised yet).
 	StopWork func(ctx context.Context) error
+
+	// Stop, when non-nil, lets the owner end the session for a reason of its
+	// own: a reason received on it stops the run exactly as a watchdog stop
+	// does (StopWork, final flush, that reason returned).
+	Stop <-chan StopReason
 
 	// OpTimeout bounds each checkpoint/probe operation. This is what keeps a
 	// HUNG git (half-open connection on a silent network partition — packets
@@ -109,6 +118,9 @@ loop:
 		case <-ctx.Done():
 			reason = StopInterrupted
 			break loop
+		case reason = <-s.cfg.Stop:
+			s.log.Warn("session stop requested — self-releasing", "reason", reason)
+			break loop
 		case <-ticker.C:
 		}
 
@@ -129,9 +141,25 @@ loop:
 			break loop
 		}
 
+		// probe proves control-plane contact when there is nothing to push, or
+		// nothing could be.
+		probe := func(ctx context.Context) {
+			if err := s.cfg.Checkpointer.Probe(ctx); err != nil {
+				s.log.Warn("control-plane probe failed", "err", err)
+			} else {
+				lastContact = time.Now()
+			}
+		}
 		opCtx, opCancel := context.WithTimeout(ctx, s.cfg.OpTimeout)
 		pushed, err := s.cfg.Checkpointer.Checkpoint(opCtx)
 		switch {
+		case errors.Is(err, ErrCheckpointLocal):
+			// This session's worktree is the problem. Releasing it would not
+			// help, so the dead-man clock follows the control plane alone.
+			s.log.Error("no checkpoint taken: this session's worktree could not be checkpointed", "err", err)
+			probeCtx, probeCancel := context.WithTimeout(ctx, s.cfg.OpTimeout)
+			probe(probeCtx)
+			probeCancel()
 		case err != nil:
 			// Push/remote failures (including OpTimeout kills of a hung git)
 			// feed the dead-man clock; everything keeps running — a push
@@ -143,11 +171,7 @@ loop:
 		default:
 			// Nothing to push: probe so an idle-but-healthy session still
 			// proves control-plane contact.
-			if err := s.cfg.Checkpointer.Probe(opCtx); err != nil {
-				s.log.Warn("control-plane probe failed", "err", err)
-			} else {
-				lastContact = time.Now()
-			}
+			probe(opCtx)
 		}
 		opCancel()
 	}

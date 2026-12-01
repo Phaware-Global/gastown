@@ -36,6 +36,7 @@ type SpawnedPolecatInfo struct {
 	Pane        string // Tmux pane ID (empty until StartSession is called)
 	BaseBranch  string // Effective base branch (e.g., "main", "integration/epic-id")
 	Branch      string // Git branch name (for cleanup on rollback)
+	Existing    bool   // The caller named this polecat, so rollback keeps it
 
 	// Internal fields for deferred session start
 	account string
@@ -66,6 +67,7 @@ type SlingSpawnOptions struct {
 	BaseBranch    string // Override base branch for polecat worktree (e.g., "develop", "release/v2")
 	ResumeBranch  string // Resume an existing branch (e.g. PR head) instead of creating polecat/<name>/<bead>@<ts>
 	SkipAdmission bool   // Caller already holds a polecat admission reservation
+	Polecat       string // Provision this existing polecat instead of picking or creating one
 }
 
 // slingPolecatManager is the part of polecat.Manager that spawning for sling uses.
@@ -76,6 +78,8 @@ type slingPolecatManager interface {
 	ReuseIdlePolecat(name string, opts polecat.AddOptions) (*polecat.Polecat, error)
 	AllocateAndAdd(opts polecat.AddOptions) (string, *polecat.Polecat, error)
 	Get(name string) (*polecat.Polecat, error)
+	ReuseDecisionForPolecat(name string, state polecat.State) polecat.SlotReuseDecision
+	ReleaseUnstartedReuse(name string) error
 	Remove(name string, force bool) error
 }
 
@@ -206,7 +210,24 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 	// Persistent polecat model (gt-4ac): try to reuse an idle polecat first.
 	// Idle polecats have completed their work but kept their sandbox (worktree).
 	// Reusing avoids the overhead of creating a new worktree.
-	idlePolecat, scanOverran, findErr := findIdlePolecatWithinBudget(polecatMgr, checkDirCap)
+	var idlePolecat *polecat.Polecat
+	var scanOverran bool
+	var findErr error
+	if opts.Polecat != "" {
+		// The gate the idle scan applies. ReuseIdlePolecat kills the session of
+		// a polecat with no issue before it decides, so a busy one stops here.
+		named, getErr := polecatMgr.Get(opts.Polecat)
+		if getErr != nil {
+			return nil, fmt.Errorf("cannot put %s on a work branch for %s: %w", opts.Polecat, opts.HookBead, getErr)
+		}
+		if d := polecatMgr.ReuseDecisionForPolecat(opts.Polecat, named.State); named.State != polecat.StateIdle || !d.Reusable {
+			return nil, fmt.Errorf("cannot put %s on a work branch for %s: %w: state %s, %s",
+				opts.Polecat, opts.HookBead, polecat.ErrPolecatNeedsRecovery, named.State, d.Reason)
+		}
+		idlePolecat = named
+	} else {
+		idlePolecat, scanOverran, findErr = findIdlePolecatWithinBudget(polecatMgr, checkDirCap)
+	}
 	if scanOverran {
 		// The scan may not have offered every idle polecat, so say how to use
 		// one if this fails.
@@ -261,6 +282,10 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 		}
 		reuseOK := false
 		if _, err := polecatMgr.ReuseIdlePolecat(polecatName, addOpts); err != nil {
+			// A named polecat is not swapped for another one.
+			if opts.Polecat != "" {
+				return nil, fmt.Errorf("cannot put %s on a work branch for %s: %w", polecatName, opts.HookBead, err)
+			}
 			if errors.Is(err, polecat.ErrPolecatNeedsRecovery) {
 				fmt.Printf("  Idle polecat %s needs recovery before reuse: %v; allocating new...\n", polecatName, err)
 			} else {
@@ -271,6 +296,18 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 		}
 
 		if reuseOK {
+			// The caller gets no info on failure, so a named polecat is
+			// returned to the idle pool here.
+			if opts.Polecat != "" {
+				defer func() {
+					if err == nil {
+						return
+					}
+					if relErr := polecatMgr.ReleaseUnstartedReuse(polecatName); relErr != nil {
+						style.PrintWarning("could not return %s to idle: %v", polecatName, relErr)
+					}
+				}()
+			}
 			polecatObj, err := polecatMgr.Get(polecatName)
 			if err != nil {
 				return nil, fmt.Errorf("getting idle polecat after reuse: %w", err)
@@ -301,6 +338,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (info *Spawned
 				Pane:        "",
 				BaseBranch:  effectiveBranch,
 				Branch:      polecatObj.Branch,
+				Existing:    opts.Polecat != "",
 				account:     opts.Account,
 				agent:       opts.Agent,
 			}, nil

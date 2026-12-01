@@ -30,6 +30,8 @@ func attachToTmuxSession(sessionID string) error {
 		baseArgs = append(baseArgs, "-L", socket)
 	}
 
+	tmux.NewTmux().WithholdGlobalSecrets("")
+
 	var args []string
 	if isInSameTmuxSocket() {
 		// Same tmux socket: switch to the target session
@@ -41,6 +43,12 @@ func attachToTmuxSession(sessionID string) error {
 
 	// Replace the Go process with tmux for direct terminal control
 	return syscall.Exec(tmuxPath, args, os.Environ())
+}
+
+// becomeProcess replaces the current process with c, so that whoever stops this
+// one stops c.
+func becomeProcess(c *exec.Cmd) error {
+	return syscall.Exec(c.Path, c.Args, c.Env)
 }
 
 // execAgent execs the configured agent, replacing the current process.

@@ -253,6 +253,7 @@ installed, writes through a staging file, and installs by rename — a half-writ
 | `shutdown_complete` | worker → orch | final checkpoint ref/commit | flush confirmation |
 | `teardown` | orch → worker | `clean_worktree` (default `true`) | end the session (§6) |
 | `teardown_complete` | worker → orch | — | session fully released |
+| `release_idle` | orch → worker | `session` | teardown for a session with no host pane, only if nothing is lost: answers `teardown_complete`, or `error` (`unsaved_work` for untracked or uncommitted files, stashes or unpushed commits, `orphaned_unsaved_work` if the session is orphaned; `busy` while an agent runs) and keeps the session |
 
 **Channel binding (core §7.2 step 3):** the CSR is accepted only on the mTLS
 connection of the machine the daemon addressed, within a `session_open` it

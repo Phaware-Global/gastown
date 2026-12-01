@@ -305,6 +305,7 @@ func TestTeardownFlushesFinalCheckpoint(t *testing.T) {
 	rigRepo := filepath.Join(townRoot, "demo", ".repo.git")
 	out := git(t, rigRepo, "show", "refs/checkpoints/polecat/furiosa:main.go")
 	assert.Equal(t, "final-words", out)
+	assert.NoDirExists(t, svc.checkpointGitDir(worktree), "teardown removes the checkpoint repository too")
 }
 
 // silence unused import when worker types are only referenced indirectly.
@@ -1035,4 +1036,22 @@ func TestRemoteSessionResumesFromItsWorkRef(t *testing.T) {
 	// And it can keep pushing: a rewritten history replaces its own work ref.
 	git(t, second, "commit", "--amend", "-m", "remote work, reworded")
 	git(t, second, "push", "--force-with-lease", "origin")
+}
+
+// A polecat's name must not make its worktree another polecat's checkpoint
+// repository.
+func TestCheckpointGitDirIsOutsideTheWorktreeNamespace(t *testing.T) {
+	state := t.TempDir()
+	s := &Service{cfg: Config{StateDir: state}}
+	worktrees := filepath.Join(state, "worktrees")
+	x := s.checkpointGitDir(filepath.Join(worktrees, "demo", "x"))
+
+	rel, err := filepath.Rel(worktrees, x)
+	require.NoError(t, err)
+	assert.False(t, filepath.IsLocal(rel), "%s is inside the worktrees directory", x)
+	for _, name := range []string{"x.checkpoint.git", "x.git", "X.GIT"} {
+		assert.NotEqual(t, x, filepath.Join(worktrees, "demo", name))
+		assert.Error(t, validateSessionFields("gt-demo-"+name, "demo", name), name)
+	}
+	assert.NoError(t, validateSessionFields("gt-demo-x", "demo", "x"))
 }

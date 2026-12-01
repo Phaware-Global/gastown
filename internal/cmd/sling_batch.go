@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -117,6 +118,8 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 		errMsg  string
 	}
 	results := make([]batchResult, 0, len(beadIDs))
+	rolledBack := 0
+	var lastRollback error
 	activeCount := 0 // Track active spawns for --max-concurrent throttling
 
 	var slingMode string
@@ -175,6 +178,11 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 
 		result, err := executeSling(params)
 		if err != nil {
+			var rollbackErr *sessionRollbackError
+			if errors.As(err, &rollbackErr) {
+				rolledBack++
+				lastRollback = err
+			}
 			errMsg := ""
 			if result != nil {
 				errMsg = result.ErrMsg
@@ -222,6 +230,13 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 			}
 		}
 	}
+	// Other partial failures exit zero; a rolled-back spawn must not, because
+	// its "spawned" line reads as success.
+	if rolledBack > 0 {
+		fmt.Printf("%s SLING FAILED: %d of %d beads failed session start; rollback attempted (see warnings above)\n",
+			style.ErrorPrefix, rolledBack, len(beadIDs))
+		return fmt.Errorf("batch sling: %d of %d sessions failed to start: %w", rolledBack, len(beadIDs), lastRollback)
+	}
 	if successCount == 0 && len(beadIDs) > 0 {
 		return fmt.Errorf("batch sling failed: 0/%d succeeded", len(beadIDs))
 	}
@@ -251,6 +266,13 @@ func cleanupSpawnedPolecat(spawnInfo *SpawnedPolecatInfo, rigName, convoyID stri
 	polecatGit := git.NewGit(r.Path)
 	t := tmux.NewTmux()
 	polecatMgr := polecat.NewManager(r, polecatGit, t)
+	if spawnInfo.Existing {
+		// The polecat predates this sling: leave its worktree and branch.
+		if convoyID != "" {
+			closeConvoy(convoyID, "Sling rollback - hook failed")
+		}
+		return
+	}
 	if err := polecatMgr.Remove(spawnInfo.PolecatName, true); err != nil {
 		fmt.Printf("  %s Could not clean up orphaned polecat %s: %v\n",
 			style.Dim.Render("Warning:"), spawnInfo.PolecatName, err)

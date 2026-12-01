@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -8,10 +9,24 @@ import (
 	"github.com/steveyegge/gastown/internal/doltport"
 )
 
+// forcePort sets the forced port for the rest of t. Applying it writes the
+// client variables and the reaper's target into the process, so those are
+// restored too; a leaked port would send later tests to a server that is not
+// theirs.
+func forcePort(t *testing.T, value string) {
+	t.Helper()
+	t.Setenv(doltport.ForceEnv, value)
+	for key := range doltport.Env() {
+		t.Setenv(key, os.Getenv(key))
+	}
+	host, port := reaperHost, reaperPort
+	t.Cleanup(func() { reaperHost, reaperPort = host, port })
+}
+
 // A malformed forced port stops a command before it runs. Guards stay able to
 // block, and the emergency stop stays usable.
 func TestMalformedForcedPortRefusesCommands(t *testing.T) {
-	t.Setenv(doltport.ForceEnv, "not-a-port")
+	forcePort(t, "not-a-port")
 	for _, tc := range []struct {
 		command *cobra.Command
 		refused bool
