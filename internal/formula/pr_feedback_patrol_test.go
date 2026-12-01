@@ -61,7 +61,12 @@ func TestPRFeedbackPatrolCyclesAreIsolated(t *testing.T) {
 	tmp := t.TempDir()
 	bin := t.TempDir()
 	gh := `#!/bin/sh
-printf '[{"number":1,"title":"title-of-%s","url":"u","reviewDecision":"CHANGES_REQUESTED","statusCheckRollup":[{"state":"FAILURE","name":"ci"}],"isDraft":false}]' "$RIG"
+case "$*" in
+  "pr list"*) printf '[{"number":1,"title":"title-of-%s","url":"u","reviewDecision":"CHANGES_REQUESTED","statusCheckRollup":[{"state":"FAILURE","name":"ci"}],"isDraft":false,"isCrossRepository":false}]' "$RIG" ;;
+  *graphql*) echo '{"data":{"viewer":{"login":"patrol"},"repository":{"pullRequest":{"author":{"login":"erin"},"reviewThreads":{"nodes":[]}}}}}' ;;
+  *pulls/1/reviews*) echo '[{"state":"CHANGES_REQUESTED","author_association":"MEMBER","user":{"login":"alice"},"html_url":"u","submitted_at":"2026-01-01T00:00:00Z","body":"fix it"}]' ;;
+  *) echo '[{"number":1,"author_association":"MEMBER","head":{"repo":{"full_name":"acme/app"}},"base":{"repo":{"full_name":"acme/app"}}}]' ;;
+esac
 `
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(gh), 0o755); err != nil {
 		t.Fatal(err)

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 func TestMain(m *testing.M) {
@@ -37,6 +39,12 @@ func TestMain(m *testing.M) {
 			fmt.Fprintf(os.Stderr, "write stub %s: %v\n", name, err)
 			os.Exit(1)
 		}
+	}
+
+	// These tests assert which source the Dolt port comes from, so drop the
+	// overrides gt reviewer exec sets. Nothing here connects to a server.
+	for _, name := range []string{doltport.ForceEnv, "GT_DOLT_PORT", "BEADS_DOLT_PORT", "BEADS_DOLT_SERVER_PORT"} {
+		_ = os.Unsetenv(name)
 	}
 
 	originalPath := os.Getenv("PATH")

@@ -136,6 +136,7 @@ func TestWorkEnvPrepare_RunsIdleContainerWithContract(t *testing.T) {
 		"-w /work",
 		"-e GT_PROXY_URL=http://host.docker.internal:9899",
 		"--add-host host.docker.internal:host-gateway",
+		"--cap-drop MKNOD",
 		cfg.Image + " " + idleEntrypoint,
 	} {
 		assert.Contains(t, run, want)

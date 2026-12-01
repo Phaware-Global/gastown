@@ -167,9 +167,18 @@ git push -u origin <your-branch-name>
 
 ## Step 7: Create Pull Request
 
+Create the PR in three separate tool calls. The body never passes through the shell, and
+the temp directory is shared by every agent, so each write gets a new path.
+
+First, make a new directory and print the body path:
+
 ```bash
-gh pr create --title "<type>: <concise description>" \
-  --body "$(cat <<'EOF'
+BODY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pr-body-<branch-slug>.XXXXXX") && echo "$BODY_DIR/<branch-slug>.md"
+```
+
+Second, write the body to exactly that path with your file-writing tool (not a shell command):
+
+```markdown
 ## Summary
 
 - <what changed and why>
@@ -183,8 +192,14 @@ gh pr create --title "<type>: <concise description>" \
 <any context reviewers need>
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
-EOF
-)"
+```
+
+Third, check the file and create the PR:
+
+```bash
+BODY_FILE='<printed path>'
+[ -n "$(find "$BODY_FILE" -type f -size +0 -mmin -10 2>/dev/null)" ] || { echo "ERROR: PR body file $BODY_FILE is missing, empty or not just written; PR not created" >&2; exit 1; }
+gh pr create --title "<type>: <concise description>" --body-file "$BODY_FILE"
 ```
 
 After creating the PR, note the PR number from the output.

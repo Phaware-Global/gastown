@@ -456,6 +456,16 @@ In every case the worktree is created **group-owned by a shared `gt` group**
 (and group-writable), so `gt-worker-agent` and the agent (whatever UID) both
 retain access and checkpointing is never blocked by an ownership mismatch.
 
+**Special files in the worktree.** The agent owns the worktree and the host
+runs git on it. The work container is started with `--cap-drop MKNOD`, so the
+agent cannot create a device node there. A FIFO needs no capability, so every
+local checkpoint git command has a short timeout: a FIFO where git opens a file
+fails that checkpoint instead of hanging the worker. Push and `ls-remote` are
+bounded by the supervisor's per-operation timeout instead, so a slow link is not
+cut off early. Docker has no `nodev` option for a bind mount; an operator who wants that layer too puts the worker state directory
+on a filesystem mounted `nodev`. Neither measure covers a rig that mounts the
+Docker socket (§10, trusted rigs only).
+
 #### 6.1.1 Container networking — how the agent reaches the relay
 
 `127.0.0.1` inside a bridge-network container is the *container's* loopback,
@@ -850,6 +860,18 @@ Checkpointing must stay cheap and must not pollute the branch or bloat the repo:
   — avoid committing `node_modules`, build/compiler caches, and logs (bandwidth
   + bloat through the proxy). Untracked-but-wanted files are the rare exception,
   handled explicitly.
+- **Host git never opens the agent's repository.** The agent can write the
+  whole worktree, so checkpoints are built and pushed from a host-owned
+  repository (`HostGit`) that copies the worktree's object files and takes
+  only HEAD and file contents from it; links and alternates there are not
+  followed. Unreferenced objects are dropped after every attempt. A worktree
+  that cannot be checkpointed (an object store over the copy limit, say) is
+  reported and does not count against the dead-man switch (§9.5) while the
+  control plane still answers. No hook, filter, remote or other setting of
+  the worktree applies: the push URL is passed explicitly, submodules stay at
+  the commit HEAD records, and files are stored without the repository's
+  filters (a Git LFS file is stored whole). The local checkpoint ref lives in
+  that host-owned repository.
 - **Quiescence guard.** Trigger a checkpoint only when the worktree is
   momentarily settled (no in-flight writes for a short debounce), so a
   half-written file is not captured mid-flush. The interval is a ceiling, not a

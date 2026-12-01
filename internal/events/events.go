@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"testing"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -104,18 +105,60 @@ func LogAudit(eventType, actor string, payload map[string]interface{}) error {
 	return Log(eventType, actor, payload, VisibilityAudit)
 }
 
+// liveTowns are the town roots a test binary never writes events into: those
+// surrounding its starting directory, named by the environment, or at the
+// default location. They are read before any test can change the working
+// directory or the environment.
+var liveTowns = findLiveTowns()
+
+func findLiveTowns() []string {
+	if !testing.Testing() {
+		return nil
+	}
+	var towns []string
+	if root, err := workspace.FindFromCwd(); err == nil {
+		towns = append(towns, root)
+	}
+	towns = append(towns, os.Getenv("GT_TOWN_ROOT"), os.Getenv("GT_ROOT"))
+	if home, err := os.UserHomeDir(); err == nil {
+		towns = append(towns, filepath.Join(home, "gt"))
+	}
+	return towns
+}
+
+// eventsPath returns the events file of the town containing the working directory,
+// or "" when there is no town to write to.
+func eventsPath() string {
+	townRoot, err := workspace.FindFromCwd()
+	if err != nil || townRoot == "" || isLiveTown(townRoot) {
+		return ""
+	}
+	return filepath.Join(townRoot, EventsFile)
+}
+
+// isLiveTown compares by file identity, so symlinked spellings of a town match.
+func isLiveTown(root string) bool {
+	info, err := os.Stat(root)
+	if err != nil {
+		return false
+	}
+	for _, town := range liveTowns {
+		if townInfo, err := os.Stat(town); err == nil && os.SameFile(info, townInfo) {
+			return true
+		}
+	}
+	return false
+}
+
 // write appends an event to the events file.
 // Uses flock for cross-process synchronization — sync.Mutex only protects
 // intra-process goroutines, but multiple gt processes write concurrently.
 func write(event Event) error {
-	// Find town root
-	townRoot, err := workspace.FindFromCwd()
-	if err != nil || townRoot == "" {
+	file := eventsPath()
+	if file == "" {
 		// Silently ignore - we're not in a Gas Town workspace
 		return nil
 	}
-
-	eventsPath := filepath.Join(townRoot, EventsFile)
 
 	// Marshal event to JSON
 	data, err := json.Marshal(event)
@@ -125,13 +168,13 @@ func write(event Event) error {
 	data = append(data, '\n')
 
 	// Acquire cross-process file lock
-	fl := flock.New(eventsPath + ".lock")
+	fl := flock.New(file + ".lock")
 	if err := fl.Lock(); err != nil {
 		return fmt.Errorf("acquiring events file lock: %w", err)
 	}
 	defer fl.Unlock() //nolint:errcheck // best-effort unlock
 
-	f, err := os.OpenFile(eventsPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644) //nolint:gosec // G302: events file is non-sensitive operational data
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644) //nolint:gosec // G302: events file is non-sensitive operational data
 	if err != nil {
 		return fmt.Errorf("opening events file: %w", err)
 	}
