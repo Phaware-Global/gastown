@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -254,6 +255,25 @@ func getRefineryPRContext() (refinery.PRProvider, *refinery.MergeQueueConfig, *r
 	return provider, eng.Config(), r, nil
 }
 
+// approvalCoverageForCLI builds the gate that proves approvals cover the PR's
+// head. mrID may be empty; the MR is then found by PR number.
+func approvalCoverageForCLI(r *rig.Rig, mrID, approver string, minApprovals int) (*refinery.ApprovalCoverage, error) {
+	eng := refinery.NewEngineer(r)
+	if err := eng.LoadConfig(); err != nil {
+		return nil, fmt.Errorf("loading rig merge_queue config: %w", err)
+	}
+	if _, err := eng.PRProvider(); err != nil {
+		return nil, err
+	}
+	coverage := eng.ApprovalCoverage(mrID, approver, minApprovals)
+	dir := r.BeadsPath()
+	if mrID != "" {
+		dir = resolveBeadDir(mrID)
+	}
+	coverage.Store = refinery.NewMRHandoffStore(beads.New(dir), mrID)
+	return coverage, nil
+}
+
 // verifyNotHeldForCLI is the draft/hold gate for the refinery CLI commands. When
 // mrID is empty (the patrol formula passes no --mr) the MR bead is looked up by
 // PR number so a hold set while the refinery waited is still seen.
@@ -427,12 +447,24 @@ func runRefineryPrRequestReview(cmd *cobra.Command, args []string) error {
 	if len(refPrRequestReviewers) == 0 {
 		return fmt.Errorf("at least one --user is required")
 	}
-	provider, _, r, err := getRefineryPRContext()
+	provider, cfg, r, err := getRefineryPRContext()
 	if err != nil {
 		return err
 	}
 	if err := verifyNotHeldForCLI(provider, r, prNumber, ""); err != nil {
 		return err
+	}
+	// Record what the approver is being handed before asking them to look.
+	if cfg.PRApprover != "" && slices.ContainsFunc(refPrRequestReviewers, func(u string) bool {
+		return strings.EqualFold(u, cfg.PRApprover)
+	}) {
+		coverage, err := approvalCoverageForCLI(r, "", cfg.PRApprover, 0)
+		if err != nil {
+			return err
+		}
+		if err := coverage.RecordHandoff(prNumber); err != nil {
+			return fmt.Errorf("recording the approval handoff: %w", err)
+		}
 	}
 	if err := provider.RequestReview(prNumber, refPrRequestReviewers); err != nil {
 		return err
@@ -497,7 +529,11 @@ func runRefineryPrWaitApproval(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("wait-approval requires at least one gate: " +
 			"set --approver=<user> and/or --min-approvals=<n≥1>")
 	}
-	provider, _, _, err := getRefineryPRContext()
+	provider, _, r, err := getRefineryPRContext()
+	if err != nil {
+		return err
+	}
+	coverage, err := approvalCoverageForCLI(r, "", approver, minApprovals)
 	if err != nil {
 		return err
 	}
@@ -511,6 +547,7 @@ func runRefineryPrWaitApproval(cmd *cobra.Command, args []string) error {
 	//   1. --approver set  → that specific user must have an active APPROVED
 	//   2. --min-approvals → distinct APPROVED reviewers count >= min
 	deadline := time.Now().Add(refPrWaitApprovalTO)
+	lastUncovered := ""
 	for {
 		approverOK := true
 		if approver != "" {
@@ -530,7 +567,23 @@ func runRefineryPrWaitApproval(cmd *cobra.Command, args []string) error {
 			countOK = count >= minApprovals
 		}
 
-		if approverOK && countOK {
+		// The coverage check runs on every poll, approved or not: the first one
+		// records the handoff that later approvals are measured against. A held
+		// PR gets neither a record nor a review request.
+		coverErr := verifyNotHeldForCLI(provider, r, prNumber, "")
+		if coverErr == nil {
+			_, coverErr = coverage.Check(prNumber)
+		}
+		var needsApproval *refinery.NeedsApprovalError
+		if coverErr != nil && !errors.As(coverErr, &needsApproval) && !refinery.IsHoldRefusal(coverErr) {
+			return coverErr
+		}
+		if coverErr != nil && coverErr.Error() != lastUncovered {
+			lastUncovered = coverErr.Error()
+			fmt.Fprintln(os.Stdout, lastUncovered)
+		}
+
+		if approverOK && countOK && coverErr == nil {
 			// The no-gate case is unreachable — we reject it above.
 			switch {
 			case approver != "" && minApprovals > 0:
@@ -553,6 +606,9 @@ func runRefineryPrWaitApproval(cmd *cobra.Command, args []string) error {
 			}
 			if minApprovals > 0 && !countOK {
 				parts = append(parts, fmt.Sprintf("have %d/%d approvals", count, minApprovals))
+			}
+			if coverErr != nil {
+				parts = append(parts, coverErr.Error())
 			}
 			return fmt.Errorf("timeout waiting for approval: %s", strings.Join(parts, ", "))
 		}
@@ -617,7 +673,17 @@ func runRefineryPrMerge(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	sha, err := provider.MergePR(prNumber, refPrMergeMethod)
+	// The approval must cover what is about to merge, not just exist.
+	coverage, err := approvalCoverageForCLI(r, refPrMergeMR, cfg.PRApprover, cfg.GetPRRequiredApprovals())
+	if err != nil {
+		return err
+	}
+	head, err := coverage.Check(prNumber)
+	if err != nil {
+		return err
+	}
+
+	sha, err := refinery.MergeAtHead(provider, prNumber, refPrMergeMethod, head)
 	if err != nil {
 		return err
 	}
