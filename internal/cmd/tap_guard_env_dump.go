@@ -42,6 +42,7 @@ import (
 //     at run time ($cmd, ps $flags)
 //   - values passed on through anything but a direct assignment: function
 //     arguments, loop variables, read, printf -v, files
+//   - launchctl print, which includes a service's configured environment
 //   - script files, programs in other languages, remote environments (ssh,
 //     docker exec), tmux show-environment and set -x tracing
 
@@ -72,6 +73,9 @@ Blocked:
   - echo, printf or print of a secret variable, and heredocs or here-strings
     that print one, including through a variable assigned from it
   - reading /proc/<pid>/environ
+  - pgrep -a, --list-full, or -f together with -l, and launchctl procinfo. On
+    macOS a process that rewrote its title (Node's process.title) makes
+    pgrep -fl print that process's environment
   - any pipeline that starts with one of these, whatever filters follow
   - echo or printf of a secret piped into a program, which cannot be told apart
     from a program that displays its input
@@ -80,7 +84,8 @@ A secret variable is an upper-case name containing TOKEN, SECRET, PASSWORD,
 PASSWD or CREDENTIAL, or ending in KEY or PAT as its own word (API_KEY,
 GITHUB_PAT).
 
-Allowed: listing names only (compgen -e, which is a bash builtin: from zsh run
+Allowed: pgrep -l (process names), pgrep -f (IDs), ps without e or -E,
+listing names only (compgen -e, which is a bash builtin: from zsh run
 bash -c 'compgen -e'), presence checks (test -n "$VAR" && echo set,
 "${VAR:+set}", ${#VAR}), listing names or array keys by indirection
 (${!prefix*}, ${!array[@]}) and passing a secret to a program that uses it. Cutting
@@ -157,7 +162,7 @@ var (
 	procEnviron = regexp.MustCompile(`^/proc/(\$\([^)]*\)|\S)*environ$`)
 	// suspiciousText decides whether a command that cannot be parsed is
 	// refused.
-	suspiciousText = regexp.MustCompile(`\b(env|printenv|set|export|declare|typeset|readonly|environ)\b|\$\{?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|KEY|PAT)`)
+	suspiciousText = regexp.MustCompile(`\b(env|printenv|set|export|declare|typeset|readonly|environ|pgrep|procinfo)\b|\$\{?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|KEY|PAT)`)
 )
 
 func isSecretVarName(name string) bool {
@@ -304,6 +309,14 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 	case "ps":
 		if psShowsEnvironment(args) {
 			return "this ps form prints process environments"
+		}
+	case "pgrep":
+		if pgrepShowsArguments(args) {
+			return "this pgrep form can print other processes' arguments and environments (use pgrep -l name, or pgrep -f pattern for IDs)"
+		}
+	case "launchctl":
+		if len(args) > 0 && args[0].text == "procinfo" {
+			return "launchctl procinfo prints a process's environment"
 		}
 	case "echo", "printf", "print":
 		// Blocked even when piped on: the next program may display its input.
@@ -592,20 +605,83 @@ func (s *envScan) declare(builtin string, args []envWord) string {
 	return ""
 }
 
+// psValueFlags are the ps option letters that take a value.
+const psValueFlags = "oOpuUgGt"
+
 // psShowsEnvironment reports macOS -E and the BSD-style e option.
 func psShowsEnvironment(args []envWord) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i].text
 		switch {
-		case slices.Contains([]string{"-o", "-O", "-p", "-u", "-U", "-g", "-G", "-t", "o", "p", "t", "U"}, a):
-			i++
+		case strings.HasPrefix(a, "--"):
 		case strings.HasPrefix(a, "-"):
-			if !strings.HasPrefix(a, "--") && strings.Contains(a, "E") {
+			// The first value letter ends the options in the word.
+			flags := a[1:]
+			if v := strings.IndexAny(flags, psValueFlags); v >= 0 {
+				if v == len(flags)-1 {
+					i++
+				}
+				flags = flags[:v]
+			}
+			if strings.Contains(flags, "E") {
 				return true
 			}
-		case strings.Contains(a, "e") && strings.Trim(a, "aAcCefghjlLmMrsSTuvwxX") == "":
-			return true
+		default:
+			// A BSD option word, which may end in a letter that takes the
+			// next word as its value (ewwo pid,command).
+			flags, takesValue := a, false
+			if n := len(a); n > 0 && strings.IndexByte("oOptU", a[n-1]) >= 0 {
+				flags, takesValue = a[:n-1], true
+			}
+			if strings.Trim(flags, "aAcCeEfghjlLmMrsSTuvwxX") != "" {
+				continue
+			}
+			if strings.Contains(flags, "e") {
+				return true
+			}
+			if takesValue {
+				i++
+			}
 		}
 	}
 	return false
+}
+
+// pgrepShowsArguments reports the forms that list full argument lists: -a and
+// --list-full (procps), and -l with -f.
+func pgrepShowsArguments(args []envWord) bool {
+	var full, long bool
+	for i := 0; i < len(args); i++ {
+		a := args[i].text
+		switch {
+		case a == "--":
+			return full && long
+		case a == "--list-full":
+			return true
+		case a == "--full":
+			full = true
+		case a == "--list-name":
+			long = true
+		case strings.HasPrefix(a, "--") || !strings.HasPrefix(a, "-"):
+		default:
+		letters:
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'a':
+					return true
+				case 'f':
+					full = true
+				case 'l':
+					long = true
+				case 'd', 'F', 'g', 'G', 'P', 's', 't', 'u', 'U':
+					// The rest of the word, or the next word, is the value.
+					if j == len(a)-1 {
+						i++
+					}
+					break letters
+				}
+			}
+		}
+	}
+	return full && long
 }
