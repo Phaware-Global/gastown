@@ -271,6 +271,14 @@ func (m *Manager) Start(agentOverride string, extraEnv map[string]string) error 
 	return nil
 }
 
+// disableWorktreeHooks is the second layer under the session environment, which
+// already disables hooks; a failure is therefore reported and not fatal.
+func (m *Manager) disableWorktreeHooks(dir string) {
+	if err := git.DisableHooksInWorktree(dir); err != nil {
+		_, _ = fmt.Fprintf(m.output, "⚠ Could not disable hooks in the reviewer worktree config: %v\n", err)
+	}
+}
+
 // ensureWorktree returns the reviewer worktree path, provisioning a dedicated
 // <rig>/reviewer/rig worktree if it does not yet exist.
 //
@@ -286,6 +294,7 @@ func (m *Manager) Start(agentOverride string, extraEnv map[string]string) error 
 func (m *Manager) ensureWorktree() (string, error) {
 	reviewerRigDir := m.rigDir()
 	if _, err := os.Stat(reviewerRigDir); err == nil {
+		m.disableWorktreeHooks(reviewerRigDir)
 		return reviewerRigDir, nil
 	}
 
@@ -334,9 +343,7 @@ func (m *Manager) provisionWorktree(reviewerRigDir, sourceDir string) error {
 	if err := srcGit.WorktreeAddDetached(reviewerRigDir, m.rig.DefaultBranch()); err != nil {
 		return fmt.Errorf("git worktree add: %w", err)
 	}
-	if err := git.NewGit(reviewerRigDir).ConfigureHooksPath(); err != nil {
-		_, _ = fmt.Fprintf(m.output, "⚠ Could not configure hooks for reviewer worktree: %v\n", err)
-	}
+	m.disableWorktreeHooks(reviewerRigDir)
 	_, _ = fmt.Fprintf(m.output, "✓ Provisioned reviewer worktree at %s\n", reviewerRigDir)
 	return nil
 }
