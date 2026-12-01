@@ -43,6 +43,18 @@ func (p *githubPRProvider) MergePR(prNumber int, method string) (string, error) 
 	return p.git.GhPrMerge(prNumber, method)
 }
 
+func (p *githubPRProvider) MergePRAtHead(prNumber int, method, head string) (string, error) {
+	return p.git.GhPrMergeAtHead(prNumber, method, head)
+}
+
+func (p *githubPRProvider) BaseBranch(prNumber int) (string, error) {
+	return p.git.GhPrBaseBranch(prNumber)
+}
+
+func (p *githubPRProvider) ApprovalTimes(prNumber int) (map[string]time.Time, error) {
+	return p.git.GhPrApprovalTimes(prNumber)
+}
+
 func (p *githubPRProvider) CreatePR(opts CreatePROptions) (int, string, error) {
 	return p.git.GhPrCreate(opts.Branch, opts.Base, opts.Title, opts.Body)
 }

@@ -650,6 +650,13 @@ type MRFields struct {
 	// re-posts and restarts the wait window). Stored as RFC3339 to keep
 	// time math identical across patrols, hosts, and DST transitions.
 	AwaitReviewStartedAt string
+
+	// What the approver was last asked to review (merge_strategy=pr): the head
+	// SHA, its own-diff fingerprint and the RFC3339 time. The merge gate counts
+	// only approvals that cover this record.
+	ApprovalHandoffSHA     string
+	ApprovalHandoffPatchID string
+	ApprovalHandoffAt      string
 }
 
 // ParseMRFields extracts structured merge-request fields from an issue's description.
@@ -762,6 +769,15 @@ func ParseMRFields(issue *Issue) *MRFields {
 		case "await_review_started_at", "await-review-started-at", "awaitreviewstartedat":
 			fields.AwaitReviewStartedAt = value
 			hasFields = true
+		case "approval_handoff_sha":
+			fields.ApprovalHandoffSHA = value
+			hasFields = true
+		case "approval_handoff_patch_id":
+			fields.ApprovalHandoffPatchID = value
+			hasFields = true
+		case "approval_handoff_at":
+			fields.ApprovalHandoffAt = value
+			hasFields = true
 		}
 	}
 
@@ -855,6 +871,15 @@ func FormatMRFields(fields *MRFields) string {
 	if fields.AwaitReviewStartedAt != "" {
 		lines = append(lines, "await_review_started_at: "+fields.AwaitReviewStartedAt)
 	}
+	if fields.ApprovalHandoffSHA != "" {
+		lines = append(lines, "approval_handoff_sha: "+fields.ApprovalHandoffSHA)
+	}
+	if fields.ApprovalHandoffPatchID != "" {
+		lines = append(lines, "approval_handoff_patch_id: "+fields.ApprovalHandoffPatchID)
+	}
+	if fields.ApprovalHandoffAt != "" {
+		lines = append(lines, "approval_handoff_at: "+fields.ApprovalHandoffAt)
+	}
 
 	return strings.Join(lines, "\n")
 }
@@ -941,6 +966,10 @@ func SetMRFields(issue *Issue, fields *MRFields) string {
 		"await_review_started_at": true,
 		"await-review-started-at": true,
 		"awaitreviewstartedat":    true,
+
+		"approval_handoff_sha":      true,
+		"approval_handoff_patch_id": true,
+		"approval_handoff_at":       true,
 	}
 
 	// Collect non-MR lines from existing description

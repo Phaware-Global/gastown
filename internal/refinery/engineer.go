@@ -1347,13 +1347,26 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 		}
 	}
 
+	// The approval must cover what is about to merge, not just exist.
+	coverage := e.ApprovalCoverage(mrID, e.config.PRApprover, e.config.GetPRRequiredApprovals())
+	coverage.Out = e.output
+	head, err := coverage.Check(prNumber)
+	if err != nil {
+		var needsApproval *NeedsApprovalError
+		return ProcessResult{
+			Success:       false,
+			NeedsApproval: errors.As(err, &needsApproval),
+			Error:         err.Error(),
+		}
+	}
+
 	// Step PR.3: Merge via VCS provider API using the configured method.
 	method := e.config.PRMergeMethod
 	if method == "" {
 		method = "squash"
 	}
 	_, _ = fmt.Fprintf(e.output, "[Engineer] Merging PR #%d via %s API (%s)...\n", prNumber, provider, method)
-	mergeCommit, err := e.prProvider.MergePR(prNumber, method)
+	mergeCommit, err := MergeAtHead(e.prProvider, prNumber, method, head)
 	if err != nil {
 		return ProcessResult{
 			Success: false,
@@ -1389,6 +1402,18 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 
 // beadShower returns the function used to read MR and source beads, or nil
 // when the engineer has no beads client.
+// ApprovalCoverage builds the coverage gate over this rig's git and beads. An
+// empty mrID looks the MR up by PR number.
+func (e *Engineer) ApprovalCoverage(mrID, approver string, minApprovals int) *ApprovalCoverage {
+	return &ApprovalCoverage{
+		Provider:     e.prProvider,
+		Git:          e.git,
+		Store:        NewMRHandoffStore(e.beads, mrID),
+		Approver:     approver,
+		MinApprovals: minApprovals,
+	}
+}
+
 func (e *Engineer) beadShower() BeadShower {
 	if e.showBead != nil {
 		return e.showBead
