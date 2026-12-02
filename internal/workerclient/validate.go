@@ -35,6 +35,10 @@ func validateSessionFields(session, rig, polecat string) error {
 			return fmt.Errorf("%s %q is not a safe identifier (want %s, not . or ..)", name, v, safeToken.String())
 		}
 	}
+	// The ".git" suffix names checkpoint repositories (checkpointGitDir).
+	if strings.HasSuffix(strings.ToLower(polecat), ".git") {
+		return fmt.Errorf("polecat %q must not end in .git", polecat)
+	}
 	return nil
 }
 
