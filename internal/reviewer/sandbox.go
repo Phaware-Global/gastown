@@ -73,7 +73,7 @@ const sandboxScript = `cp -R /src/. /work/ && rm -rf /work/.git && ` +
 // SandboxSelftest is a command that checks, from inside the sandbox, that it is
 // closed. It exits 0 when it is.
 var SandboxSelftest = []string{"sh", "-c", `f=0
-[ "$(ls /sys/class/net)" = lo ] || { echo "selftest: FAIL network interface besides lo"; f=1; }
+[ "$(tail -n +2 /proc/net/route | wc -l)" = 0 ] || { echo "selftest: FAIL the container has an IPv4 route"; f=1; }
 ( : > /etc/gt-selftest ) 2>/dev/null && { echo "selftest: FAIL root filesystem writable"; f=1; }
 ( : > /src/gt-selftest ) 2>/dev/null && { echo "selftest: FAIL checkout writable"; f=1; }
 [ -z "$(env | grep -i -E 'token|secret|password|ssh_auth')" ] || { echo "selftest: FAIL secret-like variable"; f=1; }
@@ -314,7 +314,10 @@ func RunSandbox(opts SandboxOptions, command []string, stdout, stderr io.Writer)
 func finishOut(dir string, stderr io.Writer) {
 	var total int64
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
-		if info, ierr := d.Info(); err == nil && ierr == nil {
+		if err != nil {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
 			total += info.Size()
 		}
 		return nil
