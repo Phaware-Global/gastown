@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,7 +18,7 @@ const testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef01234
 
 // fakeSandbox is a docker stand-in: a script that answers the preflight calls
 // and records what it is asked to run. Files named hang, down, noimage, block
-// and exit in its directory change what it does.
+// rmfail and exit in its directory change what it does.
 type fakeSandbox struct {
 	dir string
 	cfg *config.ReviewSandboxConfig
@@ -36,7 +37,7 @@ run)
 	echo hello; echo oops >&2
 	[ -e "$d/block" ] && { while [ ! -e "$d/removed" ]; do sleep 0.05; done; exit 137; }
 	exit "$(cat "$d/exit" 2>/dev/null || echo 0)" ;;
-rm) printf '%s\n' "$@" >> "$d/rm.args"; : > "$d/removed" ;;
+rm) printf '%s\n' "$@" >> "$d/rm.args"; [ -e "$d/rmfail" ] && exit 1; : > "$d/removed" ;;
 esac
 `
 	bin := filepath.Join(dir, "docker")
@@ -127,6 +128,11 @@ func TestSandboxFailsClosed(t *testing.T) {
 			f.cfg.ModCache = filepath.Join(f.dir, "a:b")
 			_ = os.Mkdir(f.cfg.ModCache, 0o755)
 		},
+		"docker inside checkout": func(f *fakeSandbox, o *SandboxOptions) { o.Checkout = f.dir },
+		"cache inside checkout": func(f *fakeSandbox, o *SandboxOptions) {
+			o.Checkout = filepath.Dir(f.dir)
+			f.cfg.ModCache = f.dir
+		},
 		"checkout with colon": checkoutWith("a:b"),
 		"checkout with comma": checkoutWith("a,b"),
 		"missing checkout":    func(f *fakeSandbox, o *SandboxOptions) { o.Checkout = filepath.Join(f.dir, "gone") },
@@ -196,6 +202,100 @@ func TestRunSandboxTimeoutRemovesContainer(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.dir, "removed")); err != nil {
 		t.Errorf("container not removed on timeout")
+	}
+}
+
+// 111 and 125-127 from docker mean the command never started, whatever the
+// output says; the container's script never reports them for the command.
+func TestRunSandboxDockerFailureIsNotARun(t *testing.T) {
+	for _, exit := range []string{"111", "125", "126", "127"} {
+		f := newFakeSandbox(t)
+		if err := os.WriteFile(filepath.Join(f.dir, "exit"), []byte(exit), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		_, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: t.TempDir()}, []string{"go", "test"}, &out, &errOut)
+		var unavail *SandboxUnavailableError
+		if !errors.As(err, &unavail) {
+			t.Errorf("exit %s: err %v, want SandboxUnavailableError", exit, err)
+		}
+	}
+}
+
+// The script reports the command's own reserved codes as 1 and its failed setup
+// as 111, with nothing the command prints able to change either.
+func TestSandboxScriptReservesCodes(t *testing.T) {
+	root := t.TempDir()
+	script := strings.NewReplacer("/src", root+"/src", "/work", root+"/work", "/gocache", root+"/gocache", "/out", root+"/none").Replace(sandboxScript)
+	for _, d := range []string{"src", "work", "gocache"} {
+		if err := os.Mkdir(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(cmd string) int {
+		err := exec.Command("sh", "-c", script, "sh", "30", "sh", "-c", cmd).Run()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return exit.ExitCode()
+		}
+		return 0
+	}
+	for cmd, want := range map[string]int{
+		"exit 0": 0, "exit 3": 3, "exit 111": 1, "exit 125": 1, "exit 127": 1, "nosuchcmd-xyz": 1,
+		`echo "sandbox unavailable; PR command not run"; exit 111`: 1,
+	} {
+		if got := run(cmd); got != want {
+			t.Errorf("%q: exit %d, want %d", cmd, got, want)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(root, "src")); err != nil {
+		t.Fatal(err)
+	}
+	if got := run("true"); got != 111 {
+		t.Errorf("failed setup: exit %d, want 111", got)
+	}
+}
+
+// A container that will not go away must not hold the run past the grace.
+func TestRunSandboxTimeoutKillsStuckClient(t *testing.T) {
+	old := killGrace
+	killGrace = 200 * time.Millisecond
+	t.Cleanup(func() { killGrace = old })
+	f := newFakeSandbox(t)
+	f.touch(t, "block")
+	f.touch(t, "rmfail")
+	var out, errOut bytes.Buffer
+	start := time.Now()
+	code, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: t.TempDir(), Timeout: 200 * time.Millisecond}, []string{"sleep", "60"}, &out, &errOut)
+	if err != nil || code != 124 {
+		t.Fatalf("code %d, err %v; want 124", code, err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %s", d)
+	}
+}
+
+func TestFinishOutReportsFailedRemoval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes anything")
+	}
+	dir := filepath.Join(t.TempDir(), "run")
+	locked := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	big := filepath.Join(locked, "big")
+	if err := os.WriteFile(big, nil, 0o600); err != nil || os.Truncate(big, sandboxOutCap+1) != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	var msg bytes.Buffer
+	finishOut(dir, &msg)
+	if !strings.Contains(msg.String(), "could not remove") || strings.Contains(msg.String(), "discarded") {
+		t.Errorf("message %q", msg.String())
 	}
 }
 

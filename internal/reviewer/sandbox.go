@@ -1,6 +1,7 @@
 package reviewer
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,19 +17,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/steveyegge/gastown/internal/config"
 )
 
-// RunSandbox runs a PR command in a container with no network, where PR code
-// sees only a read-only copy of the checkout, the Go module cache and scratch
-// space. Unlike RunPRCommand it is not the reviewer's own user: it cannot read
-// the reviewer's files, keychain or sockets. Every docker flag and mount is
-// built here from the rig's settings; nothing comes from the command or the
-// checkout. When any precondition fails nothing is started, and the command is
-// not run some other way.
+// The sandbox runs a PR command in a container with no network, as another user,
+// seeing only a read-only copy of the checkout, the Go module cache and scratch
+// space. Every docker flag and mount is built here from the rig's settings.
 
 // SandboxUnavailableExit is the exit code when the sandbox could not be used.
 const SandboxUnavailableExit = 111
@@ -40,6 +38,12 @@ func (e *SandboxUnavailableError) Error() string {
 	return "sandbox unavailable (" + e.Reason + ")"
 }
 
+// SandboxRunError reports a run whose outcome is unknown: the docker client
+// failed after the container may have started, so the command may have run.
+type SandboxRunError struct{ Err error }
+
+func (e *SandboxRunError) Error() string { return "docker client failed: " + e.Err.Error() }
+
 func unavailable(format string, args ...any) error {
 	return &SandboxUnavailableError{Reason: fmt.Sprintf(format, args...)}
 }
@@ -49,8 +53,7 @@ const (
 	sandboxOutCap   = 64 << 20      // bytes a run may leave in --out
 	outputHeadLimit = 512 << 10     // bytes of each stream passed through live
 	outputTailLimit = 512 << 10     // bytes of each stream kept after that
-	// Scratch space is memory, counted against the container's limit.
-	tmpfsOpts = "rw,exec,nosuid,size=%s,uid=65532,gid=65532"
+	tmpfsOpts       = "rw,exec,nosuid,size=%s,uid=65532,gid=65532"
 )
 
 // daemonTimeout bounds the check that the docker daemon answers.
@@ -64,34 +67,27 @@ var (
 	mountUnsafe = regexp.MustCompile(`[:,\x00-\x1f]`)
 )
 
-// sandboxScript copies the checkout into the writable work directory (without
-// its .git), seeds the build cache, and runs the command given as arguments.
-const sandboxScript = `cp -R /src/. /work/ && rm -rf /work/.git && ` +
-	`{ [ ! -d /gocache-seed ] || cp -R /gocache-seed/. /gocache/ 2>/dev/null || true; } && ` +
-	`cd /work && exec "$@"`
-
-// SandboxSelftest is a command that checks, from inside the sandbox, that it is
-// closed. It exits 0 when it is.
-var SandboxSelftest = []string{"sh", "-c", `f=0
-[ "$(tail -n +2 /proc/net/route | wc -l)" = 0 ] || { echo "selftest: FAIL the container has an IPv4 route"; f=1; }
-( : > /etc/gt-selftest ) 2>/dev/null && { echo "selftest: FAIL root filesystem writable"; f=1; }
-( : > /src/gt-selftest ) 2>/dev/null && { echo "selftest: FAIL checkout writable"; f=1; }
-[ -z "$(env | grep -i -E 'token|secret|password|ssh_auth')" ] || { echo "selftest: FAIL secret-like variable"; f=1; }
-[ "$(id -u)" = 65532 ] || { echo "selftest: FAIL running as uid $(id -u)"; f=1; }
-[ ! -e /var/run/docker.sock ] || { echo "selftest: FAIL docker socket present"; f=1; }
-[ "$f" = 0 ] && echo "selftest: ok"
-exit $f`}
+// sandboxScript is the container's main process, so its exit code is its own and
+// the command cannot forge one. $1 is the seconds after which the command is
+// killed from inside, even if gt is gone. A failed setup exits 111. The command's
+// own 111 and 125-127 read as 1, so on the host those codes mean it never ran.
+const sandboxScript = `t=$1; shift
+{ cp -R /src/. /work/ && rm -rf /work/.git && cd /work; } || exit 111
+[ ! -d /gocache-seed ] || cp -R /gocache-seed/. /gocache/ 2>/dev/null
+timeout -s KILL "$t" "$@"; rc=$?
+[ ! -d /out ] || chmod -R a+rwX /out 2>/dev/null
+case $rc in 111|125|126|127) echo "gt: the command exited $rc; reported as 1" >&2; rc=1 ;; esac
+exit $rc`
 
 // SandboxOptions are the inputs of one sandboxed run.
 type SandboxOptions struct {
 	Config   *config.ReviewSandboxConfig
-	Checkout string        // the PR checkout, mounted read-only
+	Checkout string        // the PR checkout root, mounted read-only
 	Timeout  time.Duration // 0 takes the setting, then the default
 	OutDir   string        // optional host directory for results
 }
 
-// dockerEnv is the environment of docker itself: enough to find its daemon, and
-// none of the reviewer's secrets.
+// dockerEnv is enough environment to find the daemon, and no secrets.
 func dockerEnv() []string {
 	var env []string
 	for _, name := range []string{"PATH", "HOME", "USER", "TMPDIR", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR"} {
@@ -114,16 +110,11 @@ func trustedPath(path string, rootOK bool) (os.FileInfo, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("%q is not an absolute path", path)
 	}
-	real, err := filepath.EvalSymlinks(path)
+	info, err := os.Stat(path) // follows symlinks
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(real)
-	if err != nil {
-		return nil, err
-	}
-	owned := ownedByCurrentUser(info) || rootOK && ownedByRootOrCurrentUser(info)
-	if !owned {
+	if !ownedByCurrentUser(info) && !(rootOK && ownedByRootOrCurrentUser(info)) {
 		return nil, fmt.Errorf("%q is owned by another user", path)
 	}
 	if info.Mode().Perm()&0o022 != 0 {
@@ -132,25 +123,29 @@ func trustedPath(path string, rootOK bool) (os.FileInfo, error) {
 	return info, nil
 }
 
+// PathWithin reports whether path, once symlinks are resolved, is root or below
+// it. A path that cannot be resolved is not within.
+func PathWithin(root, path string) bool {
+	r, err1 := filepath.EvalSymlinks(root)
+	p, err2 := filepath.EvalSymlinks(path)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(r, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func sandboxLimits(cfg *config.ReviewSandboxConfig) (cpus, memory, pids string, err error) {
-	cpus, memory, pids = cfg.CPUs, cfg.Memory, strconv.Itoa(cfg.PidsLimit)
-	if cpus == "" {
-		cpus = config.DefaultSandboxCPUs
-	}
-	if memory == "" {
-		memory = config.DefaultSandboxMemory
-	}
-	if cfg.PidsLimit == 0 {
-		pids = strconv.Itoa(config.DefaultSandboxPidsLimit)
-	}
+	cpus, memory, pids = cmp.Or(cfg.CPUs, config.DefaultSandboxCPUs), cmp.Or(cfg.Memory, config.DefaultSandboxMemory),
+		strconv.Itoa(cmp.Or(cfg.PidsLimit, config.DefaultSandboxPidsLimit))
 	if !cpusPattern.MatchString(cpus) || !memoryPattern.MatchString(memory) {
 		return "", "", "", unavailable("invalid cpu or memory limit")
 	}
 	return cpus, memory, pids, nil
 }
 
-// sandboxPreflight checks everything a run depends on, and returns the docker
-// binary and the resolved checkout to use.
+// sandboxPreflight checks what a run depends on; nothing the host runs or mounts
+// may come from inside the checkout.
 func sandboxPreflight(cfg *config.ReviewSandboxConfig, checkout, outDir string) (bin, src string, err error) {
 	if cfg == nil {
 		return "", "", unavailable("rig has no review.sandbox settings")
@@ -162,7 +157,7 @@ func sandboxPreflight(cfg *config.ReviewSandboxConfig, checkout, outDir string) 
 		return "", "", unavailable("docker binary %q is not a trusted executable: %v", cfg.Docker, err)
 	}
 	for name, dir := range map[string]string{"module cache": cfg.ModCache, "build cache": cfg.BuildCache} {
-		if info, err := trustedPath(dir, false); err != nil || !info.IsDir() {
+		if info, err := trustedPath(dir, false); err != nil || !info.IsDir() || mountUnsafe.MatchString(dir) {
 			return "", "", unavailable("%s %q is not a trusted directory: %v", name, dir, err)
 		}
 	}
@@ -171,13 +166,13 @@ func sandboxPreflight(cfg *config.ReviewSandboxConfig, checkout, outDir string) 
 			return "", "", unavailable("output directory %q is not usable", outDir)
 		}
 	}
-	for _, dir := range []string{cfg.ModCache, cfg.BuildCache} {
-		if mountUnsafe.MatchString(dir) {
-			return "", "", unavailable("cache path %q cannot be mounted", dir)
-		}
-	}
 	if src, err = filepath.EvalSymlinks(checkout); err != nil || !filepath.IsAbs(src) || mountUnsafe.MatchString(src) {
 		return "", "", unavailable("checkout %q cannot be mounted", checkout)
+	}
+	for _, p := range []string{cfg.Docker, cfg.ModCache, cfg.BuildCache} {
+		if PathWithin(src, p) {
+			return "", "", unavailable("%q is inside the checkout", p)
+		}
 	}
 	if _, _, _, err := sandboxLimits(cfg); err != nil {
 		return "", "", err
@@ -227,12 +222,18 @@ func sandboxArgv(cfg *config.ReviewSandboxConfig, name, checkout, outDir string,
 		args = append(args, "-e", e)
 	}
 	args = append(args, "--entrypoint", "/bin/sh", cfg.ImageDigest, "-c", sandboxScript, "sh")
-	return append(args, command...)
+	return append(args, command...) // the first element is the in-container timeout
 }
 
+// killGrace is how long a stopped run may take to end after its container is
+// removed before the docker client is killed.
+var killGrace = 5 * time.Second
+
 // RunSandbox runs command in the sandbox and returns its exit code. A
-// *SandboxUnavailableError means nothing was started. A run over its timeout
-// returns 124.
+// *SandboxUnavailableError means the command was not run: a failed
+// precondition, a docker failure (exit 125-127) or a failed setup (exit 111).
+// The command's own 111 and 125-127 come back as 1. A run over its timeout
+// returns 124. A *SandboxRunError means the outcome is unknown.
 func RunSandbox(opts SandboxOptions, command []string, stdout, stderr io.Writer) (int, error) {
 	bin, checkout, err := sandboxPreflight(opts.Config, opts.Checkout, opts.OutDir)
 	if err != nil {
@@ -260,6 +261,9 @@ func RunSandbox(opts SandboxOptions, command []string, stdout, stderr io.Writer)
 		defer finishOut(runOut, stderr)
 	}
 
+	// The container kills the command itself a little after our own timeout.
+	command = append([]string{strconv.Itoa(int(timeout.Seconds()) + 10)}, command...)
+
 	remove := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -285,26 +289,50 @@ func RunSandbox(opts SandboxOptions, command []string, stdout, stderr io.Writer)
 	defer timer.Stop()
 
 	var stopped int // the exit code to report when we ended the run
+	var grace <-chan time.Time
+	stop := func(code int) {
+		stopped = code
+		remove()
+		grace = time.After(killGrace)
+	}
+	kill := func() (int, error) {
+		_ = c.Process.Kill()
+		select { // the copying of output ends with the process
+		case <-done:
+		case <-time.After(c.WaitDelay + time.Second):
+		}
+		return stopped, nil
+	}
 	for {
 		select {
 		case sig := <-signals:
-			stopped = 128 + int(sig.(syscall.Signal))
-			remove()
+			if stopped != 0 {
+				return kill()
+			}
+			stop(128 + int(sig.(syscall.Signal)))
 		case <-timer.C:
-			fmt.Fprintf(stderr, "gt reviewer exec: sandbox timed out after %s\n", timeout)
-			stopped = 124
-			remove()
+			fmt.Fprintf(tail, "gt reviewer exec: sandbox timed out after %s\n", timeout)
+			stop(124)
+		case <-grace:
+			return kill()
 		case err := <-done:
 			var exit *exec.ExitError
+			code := 0
 			switch {
 			case stopped != 0:
 				return stopped, nil
 			case errors.As(err, &exit):
-				return max(exit.ExitCode(), 1), nil // killed by a signal reads -1
+				code = max(exit.ExitCode(), 1) // killed by a signal reads -1
 			case errors.Is(err, exec.ErrWaitDelay):
-				return c.ProcessState.ExitCode(), nil
+				code = c.ProcessState.ExitCode()
+			case err != nil:
+				return 0, &SandboxRunError{Err: err}
 			}
-			return 0, err
+			switch code {
+			case 111, 125, 126, 127:
+				return 0, unavailable("docker or the container setup failed (exit %d)", code)
+			}
+			return code, nil
 		}
 	}
 }
@@ -314,17 +342,17 @@ func RunSandbox(opts SandboxOptions, command []string, stdout, stderr io.Writer)
 func finishOut(dir string, stderr io.Writer) {
 	var total int64
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if info, ierr := d.Info(); ierr == nil {
+		if info, ierr := d.Info(); err == nil && ierr == nil {
 			total += info.Size()
 		}
 		return nil
 	})
 	_ = os.Chmod(dir, 0o700)
 	if total > sandboxOutCap {
-		_ = os.RemoveAll(dir)
+		if err := os.RemoveAll(dir); err != nil {
+			fmt.Fprintf(stderr, "gt reviewer exec: output over %d MiB; could not remove %s: %v\n", sandboxOutCap>>20, dir, err)
+			return
+		}
 		fmt.Fprintf(stderr, "gt reviewer exec: output over %d MiB discarded\n", sandboxOutCap>>20)
 		return
 	}
@@ -335,6 +363,7 @@ func finishOut(dir string, stderr io.Writer) {
 // holds the last outputTailLimit bytes of the rest for flush, so a long run
 // ends with its own last lines.
 type tailWriter struct {
+	mu      sync.Mutex // the docker client's copying and our own notices both write
 	w       io.Writer
 	passed  int
 	tail    []byte
@@ -342,6 +371,8 @@ type tailWriter struct {
 }
 
 func (t *tailWriter) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	n := len(p)
 	if t.passed < outputHeadLimit {
 		k := min(len(p), outputHeadLimit-t.passed)
@@ -356,6 +387,8 @@ func (t *tailWriter) Write(p []byte) (int, error) {
 }
 
 func (t *tailWriter) flush() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.dropped > 0 {
 		fmt.Fprintf(t.w, "\n[gt: %d bytes of output omitted]\n", t.dropped)
 	}
