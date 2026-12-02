@@ -90,6 +90,7 @@ func TestForcedDoltPortRefusesTownCommands(t *testing.T) {
 		{command: daemonStopCmd, refused: true},
 		{command: daemonStartCmd, refused: true},
 		{command: daemonRunCmd, refused: true},
+		{command: daemonEnableSupervisorCmd, refused: true},
 		{command: maintainCmd, refused: true},
 		{command: rigAddCmd, refused: true},
 		{command: rigRemoveCmd, refused: true},
