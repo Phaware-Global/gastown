@@ -150,6 +150,7 @@ case "$*" in
 esac
 `)
 	write(filepath.Join(bin, "bd"), `#!/bin/sh
+[ "$1" = list ] && { echo "[]"; exit 0; }
 [ "$1" = create ] || exit 0
 n=$(ls "$FIX" | grep -c '^title-')
 while [ $# -gt 0 ]; do
@@ -174,6 +175,9 @@ echo "gt-new$n"
 			"{{rig}}", "app",
 			"{{patrol_label}}", "patrol",
 			"{{max_open_beads}}", "20",
+			"{{sling_backoff_base_seconds}}", "300",
+			"{{sling_backoff_cap_seconds}}", "21600",
+			"{{sling_max_failures}}", "5",
 		).Replace(block)
 		cmd := exec.Command(shell, "-c", script)
 		cmd.Env = append(os.Environ(), "FIX="+dir, "TMPDIR="+dir,
