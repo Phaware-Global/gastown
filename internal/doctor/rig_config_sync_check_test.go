@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 func TestRigConfigSyncCheck_MissingConfig(t *testing.T) {
@@ -384,6 +386,7 @@ func TestRigConfigSyncCheck_FixCreatesMissingRootMetadata(t *testing.T) {
 }
 
 func TestRigConfigSyncCheck_DoltListErrorDoesNotMeanMissingDB(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	if runtime.GOOS == "windows" {
 		t.Skip("fake dolt stub is shell-specific")
 	}

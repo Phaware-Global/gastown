@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -408,14 +409,30 @@ func TestExec_EndSweepsTheProcessGroupWhereTheLeaderIsHeld(t *testing.T) {
 // gives up before the agent can die and leaves an unreaped process behind a
 // failure it then repeats forever.
 func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
+	// Not t.TempDir: a faulted stream can return while its detach is still
+	// being persisted, and that late write must not fail the test's cleanup.
+	stateDir, err := os.MkdirTemp("", "gt-stalled-launcher-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
 	svc, err := New(Config{
 		WorkerID:   "test-worker",
 		Token:      "t0k",
-		StateDir:   filepath.Join(t.TempDir(), "state"),
+		StateDir:   filepath.Join(stateDir, "state"),
 		ProxyURL:   "http://127.0.0.1:1", // never dialed
 		ExecBuffer: 4096,
 	})
 	require.NoError(t, err)
+
+	// The pump waits on the ring once it is full. After the stream has read a
+	// chunk (readPos > 0) it is parked writing that chunk to the launcher, so
+	// from then on the wait is permanent.
+	backedUp := make(chan struct{})
+	var backedUpOnce sync.Once
+	svc.execHoldHook = func(readPos uint64) {
+		if readPos > 0 {
+			backedUpOnce.Do(func() { close(backedUp) })
+		}
+	}
 
 	// A launcher that never reads: net.Pipe has no buffer, so the stream's
 	// first frame write parks until its deadline.
@@ -430,8 +447,8 @@ func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
 			&sockproto.Message{Session: "s", Argv: []string{"sh", "-c", "while :; do echo 0123456789012345678901234567890123456789; done"},
 				TTY: true, Cols: 80, Rows: 24}, t.TempDir(), "", "")
 	}()
-	// The stream writes under the state directory until it returns, so it must
-	// be gone before the test's temporary directories are removed.
+	// The stream uses the temporary directories until it returns, so wait for
+	// it before they are removed.
 	t.Cleanup(func() {
 		_ = launcher.Close()
 		_ = wk.Close()
@@ -441,20 +458,19 @@ func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
 			t.Error("the exec stream never returned")
 		}
 	})
-	var x *agentExec
-	require.Eventually(t, func() bool {
-		svc.mu.Lock()
-		x = sess.exec
-		svc.mu.Unlock()
-		return x != nil && isClosed(x.startDone)
-	}, 10*time.Second, 10*time.Millisecond)
+	select {
+	case <-backedUp:
+	case <-streamDone:
+		t.Fatal("the exec stream returned before the output backed up")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the agent's output never backed up behind the launcher")
+	}
+	svc.mu.Lock()
+	x := sess.exec
+	svc.mu.Unlock()
+	require.NotNil(t, x)
+	<-x.startDone
 	pid := x.cmd.Process.Pid
-	// The ring is full and the pump is waiting on the stalled reader.
-	require.Eventually(t, func() bool {
-		a := x.ring.produced()
-		time.Sleep(200 * time.Millisecond)
-		return a > 0 && a == x.ring.produced()
-	}, 10*time.Second, 10*time.Millisecond, "the agent's output never backed up behind the launcher")
 
 	done := make(chan error, 1)
 	go func() { done <- x.end() }()
@@ -465,6 +481,55 @@ func TestEnd_DoesNotWaitOnAStalledLauncher(t *testing.T) {
 		t.Fatal("the end routine never returned")
 	}
 	assert.False(t, pidAlive(pid), "the agent must be gone and reaped")
+}
+
+// TestExec_OutputBeforeServeIsNotDropped: the agent's output pumps start
+// before the launcher's stream begins copying. With detach timeout 0, output
+// past the ring's size in that window must wait for the stream: dropping it
+// makes the stream fall behind, which cancels the agent.
+func TestExec_OutputBeforeServeIsNotDropped(t *testing.T) {
+	svc, err := New(Config{
+		WorkerID:   "test-worker",
+		Token:      "t0k",
+		StateDir:   filepath.Join(t.TempDir(), "state"),
+		ProxyURL:   "http://127.0.0.1:1", // never dialed
+		ExecBuffer: 4096,
+	})
+	require.NoError(t, err)
+	held := make(chan struct{})
+	var heldOnce sync.Once
+	svc.execHoldHook = func(uint64) { heldOnce.Do(func() { close(held) }) }
+
+	launcher, wk := net.Pipe()
+	t.Cleanup(func() { _ = launcher.Close(); _ = wk.Close() })
+	c := &connState{codec: sockproto.NewCodec(wk), nc: wk}
+	x, err := svc.registerExec(c, &session{}, "s", "")
+	require.NoError(t, err)
+	st := x.stream
+	require.NoError(t, x.start(c, &sockproto.Message{Session: "s", Argv: []string{"sh", "-c", "seq 1 20000"}},
+		t.TempDir(), ""))
+	t.Cleanup(func() { _ = x.end() })
+
+	// serve is held back until the output has overrun the buffer: the pump is
+	// waiting, or (were bytes being dropped) the agent has run to completion.
+	select {
+	case <-held:
+	case <-x.drained:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the agent's output never filled the buffer")
+	}
+
+	got := drainStreamAsync(sockproto.NewCodec(launcher))
+	require.NoError(t, x.serve(context.Background(), c, st), "the agent must not be canceled")
+	res := <-got
+	require.NoError(t, res.err)
+	assert.Equal(t, 0, res.code)
+	var want strings.Builder
+	for i := 1; i <= 20000; i++ {
+		fmt.Fprintln(&want, i)
+	}
+	assert.Equal(t, want.Len(), len(res.stdout), "no output may be lost")
+	assert.True(t, want.String() == res.stdout, "the output must arrive intact and in order")
 }
 
 // A negative detach timeout means what 0 means, everywhere.
