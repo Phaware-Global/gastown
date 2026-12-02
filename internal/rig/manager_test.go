@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/git"
 )
@@ -945,6 +946,7 @@ func TestIsValidBeadsPrefix(t *testing.T) {
 // This test simulates the post-init filesystem state, runs the orphan dropper,
 // and asserts that exactly one rig database remains on disk.
 func TestDropRigOrphanDBs_RemovesPrefixDB(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Disable the running-server check so RemoveDatabase falls through to
 	// pure filesystem cleanup. Pointing GT_DOLT_PORT at a definitely-unused
 	// port keeps the test independent of any real Dolt server on the host.
@@ -984,6 +986,7 @@ func TestDropRigOrphanDBs_RemovesPrefixDB(t *testing.T) {
 // "<prefix>". Both forms must be cleaned up to keep older workspaces
 // functional after upgrade.
 func TestDropRigOrphanDBs_RemovesLegacyBeadsPrefixDB(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	t.Setenv("GT_DOLT_PORT", "1")
 
 	townRoot := t.TempDir()

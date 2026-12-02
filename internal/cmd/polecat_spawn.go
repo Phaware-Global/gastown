@@ -41,6 +41,9 @@ type SpawnedPolecatInfo struct {
 	// Internal fields for deferred session start
 	account string
 	agent   string
+	// reviewFix marks a session started for a review-fix dispatch.
+	reviewFix bool
+	configDir string
 }
 
 // AgentID returns the agent identifier (e.g., "gastown/polecats/Toast")
@@ -535,7 +538,7 @@ func (s *SpawnedPolecatInfo) StartSession() (string, error) {
 
 	// Resolve account
 	accountsPath := constants.MayorAccountsPath(townRoot)
-	claudeConfigDir, _, err := config.ResolveAccountConfigDir(accountsPath, s.account)
+	claudeConfigDir, err := s.runtimeConfigDir(accountsPath)
 	if err != nil {
 		return "", fmt.Errorf("resolving account: %w", err)
 	}
@@ -548,6 +551,7 @@ func (s *SpawnedPolecatInfo) StartSession() (string, error) {
 	startOpts := polecat.SessionStartOptions{
 		RuntimeConfigDir: claudeConfigDir,
 		Agent:            s.agent,
+		ReviewFix:        s.reviewFix,
 	}
 	if err := polecatSessMgr.Start(s.PolecatName, startOpts); err != nil {
 		return "", fmt.Errorf("starting session: %w", err)

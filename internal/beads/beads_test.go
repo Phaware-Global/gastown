@@ -90,6 +90,7 @@ func TestCreateOptionsRig(t *testing.T) {
 }
 
 func TestBuildPinnedBDEnvUsesSelectedConnectionMetadata(t *testing.T) {
+	unforceDoltPort(t)
 	beadsDir := filepath.Join(t.TempDir(), ".beads")
 	if err := os.MkdirAll(beadsDir, 0755); err != nil {
 		t.Fatal(err)
@@ -164,6 +165,7 @@ func TestBuildBDEnv_ForcesAutoStartOff(t *testing.T) {
 }
 
 func TestBuildPinnedBDEnvStripsCaseVariantTargetEnvWhenKeysAreCaseInsensitive(t *testing.T) {
+	unforceDoltPort(t)
 	withCaseInsensitiveEnvKeys(t)
 
 	beadsDir := filepath.Join(t.TempDir(), ".beads")
@@ -220,6 +222,7 @@ func TestBuildPinnedBDEnvStripsCaseVariantTargetEnvWhenKeysAreCaseInsensitive(t 
 }
 
 func TestBuildRoutingBDEnvStripsDatabaseButKeepsSelectedConnection(t *testing.T) {
+	unforceDoltPort(t)
 	beadsDir := filepath.Join(t.TempDir(), ".beads")
 	if err := os.MkdirAll(beadsDir, 0755); err != nil {
 		t.Fatal(err)
@@ -249,6 +252,7 @@ func TestBuildRoutingBDEnvStripsDatabaseButKeepsSelectedConnection(t *testing.T)
 }
 
 func TestBuildPinnedBDEnvFallsBackToGTDoltPort(t *testing.T) {
+	unforceDoltPort(t)
 	beadsDir := filepath.Join(t.TempDir(), ".beads")
 	if err := os.MkdirAll(beadsDir, 0755); err != nil {
 		t.Fatal(err)
@@ -4023,6 +4027,7 @@ func TestNewIsolatedWithPort(t *testing.T) {
 }
 
 func TestIsolatedWithPortOverridesInheritedDoltEnv(t *testing.T) {
+	unforceDoltPort(t)
 	t.Setenv("GT_DOLT_PORT", "3307")
 	t.Setenv("BEADS_DOLT_PORT", "3307")
 	t.Setenv("BEADS_DOLT_AUTO_START", "1")
@@ -4101,6 +4106,7 @@ func containsEnv(environ []string, want string) bool {
 }
 
 func TestInitPassesServerFlag(t *testing.T) {
+	unforceDoltPort(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("uses Unix shell script bd stub")
 	}
@@ -4463,6 +4469,7 @@ func TestBuildRoutingEnv(t *testing.T) {
 }
 
 func TestBuildRunEnv_OverridesStaleDoltPortFromBeadsDir(t *testing.T) {
+	unforceDoltPort(t)
 	tmpDir := t.TempDir()
 	beadsDir := filepath.Join(tmpDir, ".beads")
 	if err := os.MkdirAll(beadsDir, 0755); err != nil {
@@ -4491,6 +4498,7 @@ func TestBuildRunEnv_OverridesStaleDoltPortFromBeadsDir(t *testing.T) {
 }
 
 func TestBuildRoutingEnv_OverridesStaleDoltPortFromBeadsDir(t *testing.T) {
+	unforceDoltPort(t)
 	tmpDir := t.TempDir()
 	beadsDir := filepath.Join(tmpDir, ".beads")
 	if err := os.MkdirAll(beadsDir, 0755); err != nil {
@@ -4519,6 +4527,7 @@ func TestBuildRoutingEnv_OverridesStaleDoltPortFromBeadsDir(t *testing.T) {
 }
 
 func TestRunEnv_StripsPollutedDoltEnvAndUsesRigMetadata(t *testing.T) {
+	unforceDoltPort(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("uses Unix shell script bd stub")
 	}

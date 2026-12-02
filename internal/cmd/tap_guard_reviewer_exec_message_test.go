@@ -6,9 +6,9 @@ import (
 	"testing"
 )
 
-// The block message is an instruction to the reviewer, which does not run PR
-// code by any route.
-func TestReviewerExecBlockForbidsRunningPRCode(t *testing.T) {
+// The block message is an instruction to the reviewer: it names the one route
+// for running PR code.
+func TestReviewerExecBlockPointsAtTheWrapper(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +28,9 @@ func TestReviewerExecBlockForbidsRunningPRCode(t *testing.T) {
 	if blocked == nil {
 		t.Fatal("go test was not blocked")
 	}
-	if !strings.Contains(message, "Do not run PR code") {
-		t.Errorf("message does not forbid running PR code:\n%s", message)
+	for _, want := range []string{"Do not run PR code", "gt reviewer exec -- ", "stay forbidden"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("message lacks %q:\n%s", want, message)
+		}
 	}
 }

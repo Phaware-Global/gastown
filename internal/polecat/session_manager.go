@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -105,6 +107,10 @@ type SessionStartOptions struct {
 	// If set, GT_AGENT is written to the tmux session environment table so that
 	// IsAgentAlive and waitForPolecatReady read the correct process names.
 	Agent string
+
+	// ReviewFix is true when the session is being started for a review-fix
+	// dispatch. A session for a bead that records one is detected without it.
+	ReviewFix bool
 }
 
 // SessionInfo contains information about a running polecat session.
@@ -508,6 +514,8 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 	// AgentEnv already sets GT_ROLE, GT_RIG, GT_POLECAT, BD_ACTOR,
 	// BD_DOLT_AUTO_COMMIT, etc. Layer in polecat-session-specific vars.
 	envVars["GT_POLECAT_PATH"] = workDir
+	maps.Copy(envVars, ReviewFixHooksEnv(beads.New(m.rig.BeadsPath()), townRoot,
+		fmt.Sprintf("%s/polecats/%s", m.rig.Name, polecat), workDir, opts.ReviewFix))
 	envVars["GT_TOWN_ROOT"] = townRoot
 	envVars["GT_RUN"] = runID
 	envVars["POLECAT_SLOT"] = fmt.Sprintf("%d", m.polecatSlot(polecat))
@@ -532,6 +540,7 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 	// final command construction to the backend, which lands the agent argv
 	// and session env in the remote process (§7.4). Local rigs keep the
 	// exec-env-prefix command built above, unchanged.
+	releaseSessionLock := func() {}
 	if execCfg := rigExecutionConfig(m.rig.Path); execCfg.IsRemote() {
 		if opts.Command != "" {
 			return fmt.Errorf("explicit command override is not supported with remote execution backend %q", execCfg.BackendName())
@@ -541,6 +550,13 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 		if err != nil {
 			return fmt.Errorf("remote execution: %w", err)
 		}
+		// Held until the pane exists (see lockWorkerSession).
+		unlock, err := m.lockWorkerSession(polecat)
+		if err != nil {
+			return err
+		}
+		releaseSessionLock = sync.OnceFunc(unlock)
+		defer releaseSessionLock()
 		prov, err := buildRemoteArgv(context.Background(), execCfg,
 			execution.PolecatSpec{Rig: m.rig.Name, Polecat: polecat, Session: sessionID, Branch: remoteSessionBranch(polecatGitBranch), Files: agentFiles, Config: execCfg},
 			agentArgv, envVars)
@@ -572,6 +588,7 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 	if err := m.tmux.NewSessionWithCommandAndEnv(sessionID, workDir, command, envVars); err != nil {
 		return fmt.Errorf("creating session: %w", err)
 	}
+	releaseSessionLock()
 
 	// Record agent's pane_id for ZFC-compliant liveness checks (gt-qmsx).
 	// Declared pane identity replaces process-tree inference in IsRuntimeRunning
@@ -729,7 +746,7 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) (retErr
 
 	// Touch initial heartbeat so liveness detection works from the start (gt-qjtq).
 	// Subsequent touches happen on every gt command via persistentPreRun.
-	TouchSessionHeartbeat(townRoot, sessionID)
+	TouchSessionHeartbeatWithState(townRoot, sessionID, HeartbeatWorking, SpawnHeartbeatContext, "")
 
 	// Stream polecat's Claude Code JSONL conversation log to VictoriaLogs (opt-in).
 	if os.Getenv("GT_LOG_AGENT_OUTPUT") == "true" && os.Getenv("GT_OTEL_LOGS_URL") != "" {

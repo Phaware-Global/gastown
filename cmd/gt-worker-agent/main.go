@@ -24,8 +24,10 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -50,7 +52,8 @@ func main() {
 		worktree   = flag.String("worktree", "", "polecat worktree path; enables the checkpoint loop + watchdog (design §9.2–9.5)")
 		ckptEvery  = flag.Duration("checkpoint-interval", 5*time.Minute, "checkpoint interval ceiling")
 		ckptRef    = flag.String("checkpoint-ref", "", "checkpoint ref (default refs/checkpoints/polecat/<name>)")
-		gitRemote  = flag.String("git-remote", "origin", "git remote the checkpoint ref is pushed to (points at the relay in production)")
+		ckptMax    = flag.Int64("checkpoint-max-file-bytes", worker.DefaultMaxFileBytes, "largest tracked file a checkpoint reads; a larger one is checkpointed as HEAD records it and logged. Host git holds each changed file in memory, so this bounds that too")
+		gitRemote  = flag.String("git-remote", "", "URL or absolute path the checkpoint ref is pushed to (default: the rig through the local relay)")
 		maxRuntime = flag.Duration("max-runtime", 0, "worker-side absolute session cap; 0 disables (§9.5)")
 		deadman    = flag.Duration("deadman-after", 0, "self-release after this long without control-plane contact; 0 = 4x checkpoint-interval, negative disables")
 
@@ -153,12 +156,39 @@ func main() {
 		if ref == "" {
 			ref = worker.CheckpointRefForPolecat(*name)
 		}
+		remoteURL := *gitRemote
+		if remoteURL == "" {
+			if remoteURL, err = relayGitURL(*listen, *rig); err != nil {
+				log.Error("cannot derive the checkpoint remote; pass -git-remote", "err", err)
+				os.Exit(2)
+			}
+		}
+		// Fail now: later this shows only as failed checkpoints and then a
+		// dead-man release.
+		if err := worker.ValidateRemoteURL(remoteURL); err != nil {
+			log.Error("invalid -git-remote", "err", err)
+			os.Exit(2)
+		}
+		// git runs from elsewhere, so a relative worktree path would not resolve.
+		worktreeAbs, err := filepath.Abs(*worktree)
+		if err != nil {
+			log.Error("invalid -worktree", "err", err)
+			os.Exit(2)
+		}
+		gitDir := checkpointDir(worktreeAbs, cn)
+		if err := os.MkdirAll(filepath.Dir(gitDir), 0700); err != nil {
+			log.Error("cannot create the checkpoint directory beside -worktree", "err", err)
+			os.Exit(2)
+		}
 		supCfg := worker.SupervisorConfig{
 			Checkpointer: &worker.Checkpointer{
-				Worktree: *worktree,
-				Ref:      ref,
-				Remote:   *gitRemote,
-				Debounce: 2 * time.Second,
+				Worktree:     worktreeAbs,
+				GitDir:       gitDir,
+				Ref:          ref,
+				RemoteURL:    remoteURL,
+				Debounce:     2 * time.Second,
+				MaxFileBytes: *ckptMax,
+				Log:          log,
 			},
 			Interval:     *ckptEvery,
 			MaxRuntime:   *maxRuntime,
@@ -254,4 +284,28 @@ func main() {
 	default:
 	}
 	os.Exit(exitCode)
+}
+
+// checkpointDir is the host-owned checkpoint repository of a session. It holds
+// copies of repository objects, so it goes on the worktree's disk rather than
+// in the state dir, which is RAM-backed by default; and outside the worktree,
+// which the work container mounts.
+func checkpointDir(worktree, cn string) string {
+	return filepath.Join(filepath.Dir(worktree), ".gt-checkpoints", cn+".git")
+}
+
+// relayGitURL is the rig's repository as served through the relay listening on
+// listen.
+func relayGitURL(listen, rig string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", fmt.Errorf("relay listen address %q: %w", listen, err)
+	}
+	if port == "0" {
+		return "", fmt.Errorf("relay listen address %q has no fixed port", listen)
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/v1/git/" + url.PathEscape(rig), nil
 }

@@ -53,6 +53,8 @@ type ScheduleOptions struct {
 	Merge        string   // Merge strategy: direct/mr/local
 	BaseBranch   string   // Override base branch for polecat worktree
 	ResumeBranch string   // Resume an existing branch (gh#3602); mutually exclusive with BaseBranch
+	ReviewPR     int      // --review-pr
+	ReviewBranch string   // --review-branch
 	NoConvoy     bool     // Skip auto-convoy creation
 	Owned        bool     // Mark auto-convoy as caller-managed lifecycle
 	DryRun       bool     // Show what would be done without acting
@@ -175,6 +177,8 @@ func scheduleBead(beadID, rigName string, opts ScheduleOptions) error {
 	if opts.ResumeBranch != "" {
 		fields.ResumeBranch = opts.ResumeBranch
 	}
+	fields.ReviewPR = opts.ReviewPR
+	fields.ReviewBranch = opts.ReviewBranch
 	fields.NoMerge = opts.NoMerge
 	fields.ReviewOnly = opts.ReviewOnly
 	if opts.Account != "" {
@@ -248,6 +252,8 @@ func runBatchSchedule(beadIDs []string, rigName, townRoot string) error {
 			Merge:        slingMerge,
 			BaseBranch:   slingBaseBranch,
 			ResumeBranch: slingResumeBranch,
+			ReviewPR:     slingPR,
+			ReviewBranch: slingBranchOverride,
 			DryRun:       false,
 			Force:        slingForce,
 			NoMerge:      slingNoMerge,

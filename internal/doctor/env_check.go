@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/githooks"
 	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/tmux"
 )
@@ -114,6 +116,7 @@ func (c *EnvVarsCheck) Run(ctx *CheckContext) *CheckResult {
 	var mismatches []string
 	var beadsDirWarnings []string
 	checkedCount := 0
+	hookProblems := 0
 
 	for _, sess := range gtSessions {
 		identity, err := session.ParseSessionName(sess)
@@ -136,6 +139,7 @@ func (c *EnvVarsCheck) Run(ctx *CheckContext) *CheckResult {
 			Rig:       identity.Rig,
 			AgentName: identity.Name,
 			TownRoot:  ctx.TownRoot,
+			CheckOnly: true,
 		})
 
 		// Get actual tmux env vars
@@ -146,6 +150,13 @@ func (c *EnvVarsCheck) Run(ctx *CheckContext) *CheckResult {
 		}
 
 		checkedCount++
+
+		if role == constants.RoleRefinery {
+			if _, err := githooks.CheckedEnv(ctx.TownRoot); err != nil {
+				mismatches = append(mismatches, fmt.Sprintf("%s: %v", sess, err))
+				hookProblems++
+			}
+		}
 
 		// Compare each expected var
 		for key, expectedVal := range expected {
@@ -200,12 +211,23 @@ func (c *EnvVarsCheck) Run(ctx *CheckContext) *CheckResult {
 		"Note: Mismatched session env vars won't affect running Claude until sessions restart.",
 	)
 
+	const fixEnv = "Run 'gt doctor --fix' to apply missing env vars in-place, or 'gt shutdown && gt up' to restart"
+	fixHint := fixEnv
+	if hookProblems > 0 {
+		// Fix only checks that directory; a session start is what installs it.
+		fixHint = "Remove what gt did not install from " + githooks.Dir(ctx.TownRoot) +
+			" or correct its permissions, then restart the refinery to reinstall it"
+		if len(mismatches) > hookProblems {
+			fixHint += ". " + fixEnv
+		}
+	}
+
 	return &CheckResult{
 		Name:    c.Name(),
 		Status:  StatusWarning,
 		Message: fmt.Sprintf("Found %d env var mismatch(es) across %d session(s)", len(mismatches), checkedCount),
 		Details: details,
-		FixHint: "Run 'gt doctor --fix' to apply missing env vars in-place, or 'gt shutdown && gt up' to restart",
+		FixHint: fixHint,
 	}
 }
 
@@ -243,6 +265,7 @@ func (c *EnvVarsCheck) Fix(ctx *CheckContext) error {
 			Rig:       identity.Rig,
 			AgentName: identity.Name,
 			TownRoot:  ctx.TownRoot,
+			CheckOnly: true,
 		})
 
 		actual, err := accessor.GetAllEnvironment(sess)
