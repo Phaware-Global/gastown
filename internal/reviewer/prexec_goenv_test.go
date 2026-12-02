@@ -119,3 +119,34 @@ func TestWithGoEnvProbesGoWithAScrubbedEnvironment(t *testing.T) {
 		}
 	}
 }
+
+// A rig's extra variables reach the command, and the "go env" probe: cgo flags
+// the host needs are reported by go env, and used by the build.
+func TestRunPRCommandWithEnvPassesTheExtraVariables(t *testing.T) {
+	bin, seen := t.TempDir(), filepath.Join(t.TempDir(), "env")
+	writeScript(t, filepath.Join(bin, "go"), `/usr/bin/env > `+seen+`; echo '{}'`)
+	t.Setenv("PATH", bin)
+	t.Setenv("CGO_CPPFLAGS", "-I/callers")
+
+	var out bytes.Buffer
+	extra := []string{"CGO_CPPFLAGS=-I/icu", "CGO_CXXFLAGS=-I/icu", "CGO_FOO=bar"}
+	code, err := RunPRCommandWithEnv([]string{"/usr/bin/env"}, nil, extra, nil, &out, &out)
+	if err != nil || code != 0 {
+		t.Fatalf("code=%d err=%v", code, err)
+	}
+	for _, want := range append(extra, "HOME=") {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the command's environment lacks %q", want)
+		}
+	}
+	if strings.Contains(out.String(), "-I/callers") {
+		t.Error("the caller's CGO_CPPFLAGS survived the setting")
+	}
+	probe, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(probe), "CGO_CPPFLAGS=-I/icu\n") {
+		t.Errorf("go env did not see the setting:\n%s", probe)
+	}
+}

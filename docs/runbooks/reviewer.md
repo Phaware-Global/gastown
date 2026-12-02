@@ -116,6 +116,33 @@ A new top-level `review` block (sibling of `merge_queue`):
 `reviewer_local: true` requires a non-empty `pr_reviewer`; negative caps/rounds
 are rejected; `reviewer_local` requires `merge_strategy: "pr"`.
 
+### Build flags for `gt reviewer exec` — `review.exec_env`
+
+`gt reviewer exec` runs PR tests with a scrubbed environment, and its guard
+refuses an assignment or wrapper before it (`CGO_CPPFLAGS=... gt reviewer exec`
+is blocked). A host that needs compiler flags to build cgo code, such as the ICU
+headers for gastown's tests on macOS, sets them in the rig instead:
+
+```jsonc
+"review": {
+  "exec_env": {
+    "CGO_CPPFLAGS": "-I/opt/homebrew/opt/icu4c/include",
+    "CGO_CXXFLAGS": "-I/opt/homebrew/opt/icu4c/include",
+    "CGO_LDFLAGS": "-L/opt/homebrew/opt/icu4c/lib"
+  }
+}
+```
+
+The reviewer then runs the bare form: `gt reviewer exec -- go -C "$PWD" test ./...`.
+
+Only `CC`, `CXX` and `CGO_*` names are accepted; any other name (`PATH`,
+`GOFLAGS`, `LD_PRELOAD`, ...) fails the settings load, so the reviewer will not
+start with it. The values are read from `<rig>/settings/config.json`, which is
+outside the checkout. If that file would lie inside the checkout's work tree (a
+PR planting a town root), `gt reviewer exec` refuses to run rather than trust it.
+The values reach both the command and the `go env` probe, and replace the
+caller's own `CGO_*` values.
+
 **Number of review iterations is per-rig.** It resolves in this order:
 
 | Source | When |
@@ -445,6 +472,7 @@ content, those files included, as untrusted.
 | `merge_queue.pr_trigger_comment` | rig settings | set `""` for local dispatch |
 | `merge_queue.pr_review_loop_max` | rig settings | review-iteration cap (fallback for `review.max_rounds`) |
 | `review.perspectives` / caps / `max_rounds` / `parallel` | rig settings | perspective enablement, order, caps, per-rig iterations |
+| `review.exec_env` | rig settings | `CC`/`CXX`/`CGO_*` variables for `gt reviewer exec` (cgo build flags) |
 | `<rig|town>/settings/review/perspectives/*.md` | rig/town | perspective prompt files |
 | `<town|rig>/roles/reviewer.toml` | role override | model/provider (`start_command`), health thresholds |
 | `GT_REVIEWER_GITHUB_TOKEN` | `settings/daemon.env` | machine-user token **value** (durable across reboots) |

@@ -200,6 +200,13 @@ const (
 // removed afterwards, along with any tmux server started in it. It returns the
 // command's exit code; err reports a command that did not run.
 func RunPRCommand(argv, configured []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return RunPRCommandWithEnv(argv, configured, nil, stdin, stdout, stderr)
+}
+
+// RunPRCommandWithEnv is RunPRCommand with extra NAME=value entries added to the
+// command's environment, and to the "go env" probe's. The caller vets the names:
+// they are not scrubbed.
+func RunPRCommandWithEnv(argv, configured, extra []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	checkout, err := os.Getwd()
 	if err != nil {
 		return 0, fmt.Errorf("finding the checkout: %w", err)
@@ -219,7 +226,8 @@ func RunPRCommand(argv, configured []string, stdin io.Reader, stdout, stderr io.
 		}
 	}
 
-	env := prCommandEnv(withGoEnv(os.Environ(), configured, privateDir), configured, privateDir, checkout)
+	env := prCommandEnv(withGoEnv(append(os.Environ(), extra...), configured, privateDir), configured, privateDir, checkout)
+	env = append(env, extra...)
 	program, err := programPath(argv[0], env, checkout)
 	if err != nil {
 		return 0, err
