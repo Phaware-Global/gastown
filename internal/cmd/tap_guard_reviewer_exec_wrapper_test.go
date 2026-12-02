@@ -60,6 +60,35 @@ func TestReviewerGuardRefusesOtherCommandsThroughReviewerExec(t *testing.T) {
 		"./gt reviewer exec -- go test ./...",
 		"/tmp/pr/gt reviewer exec -- go test ./...",
 		"sh -c 'gt reviewer exec -- make'",
+		// A PATH-style assignment lets the shell find a gt from the PR checkout.
+		"PATH=. gt reviewer exec -- go test ./...",
+		"PATH=$PWD:$PATH gt reviewer exec -- go test ./...",
+		"env PATH=. gt reviewer exec -- go test ./...",
+		"env -i PATH=. gt reviewer exec -- go test ./...",
+		"timeout 60 env DYLD_INSERT_LIBRARIES=x gt reviewer exec -- go test ./...",
+		"LD_PRELOAD=x gt reviewer exec -- go test ./...",
+		"BASH_ENV=x.sh gt reviewer exec -- go test ./...",
+		"ENV=x.sh gt reviewer exec -- go test ./...",
+		"GT_ROLE=mayor gt reviewer exec -- go test ./...",
+		"CGO_CPPFLAGS=-I/x PATH=. gt reviewer exec -- go test ./...",
+		"env -S 'PATH=. gt reviewer exec -- go test ./...'",
+		// A flag before the subcommand takes its value from the per-tool table, so
+		// its value cannot be read as the subcommand and an unknown flag is refused.
+		"gt reviewer exec -- pnpm --filter test install",
+		"gt reviewer exec -- pnpm -F x install",
+		"gt reviewer exec -- pnpm --filter=x install",
+		"gt reviewer exec -- npm -w pkg install",
+		"gt reviewer exec -- npm --workspace pkg install",
+		"gt reviewer exec -- pnpm --unknown test",
+		"gt reviewer exec -- pnpm --unknown x test",
+		"gt reviewer exec -- npm --silent test",
+		"gt reviewer exec -- go -x test ./...",
+		"gt reviewer exec -- go -C=x test ./...",
+		"gt reviewer exec -- npm run --if-present build",
+		"gt reviewer exec -- pnpm --dir",
+		"gt reviewer exec -- pnpm -- test",
+		"pnpm --filter x install",
+		"npm -w pkg i",
 	} {
 		if _, found := runsPRCode(command); !found {
 			t.Errorf("allowed %q", command)

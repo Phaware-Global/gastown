@@ -73,8 +73,40 @@ var prCodeSubcommands = map[string][]string{
 // file, an option or standard input.
 var interpreterName = regexp.MustCompile(`^(python[0-9.]*|node|nodejs|ruby|perl|php)$`)
 
-// toolValueFlags are flags that may precede the subcommand and take a value.
-var toolValueFlags = map[string]bool{"-C": true, "--prefix": true, "--cwd": true, "--dir": true}
+// toolValueFlags lists, per tool, the flags that may precede the subcommand and
+// take a value. Inside "gt reviewer exec" any other flag there is refused.
+var toolValueFlags = map[string]map[string]bool{
+	"go":    {"-C": true},
+	"cargo": {"-C": true},
+	"npm":   {"-C": true, "--prefix": true, "-w": true, "--workspace": true},
+	"pnpm":  {"-C": true, "--dir": true, "-F": true, "--filter": true},
+	"yarn":  {"--cwd": true},
+	"bun":   {"--cwd": true},
+}
+
+// globalFlag classifies a flag word before the subcommand of tool: whether the
+// tool's table lists it, and whether its value is the next word. A long flag
+// may carry its value as --flag=value.
+func globalFlag(tool, flag string) (known, valueFollows bool) {
+	flags := toolValueFlags[tool]
+	if name, _, attached := strings.Cut(flag, "="); attached && strings.HasPrefix(flag, "--") {
+		return flags[name], false
+	}
+	return flags[flag], flags[flag]
+}
+
+// execEnvName matches the variables that change which program or library a
+// command loads, or how gt itself behaves.
+var execEnvName = regexp.MustCompile(`^(PATH|LD_.*|DYLD_.*|BASH_ENV|ENV|GT_.*)$`)
+
+// setsExecEnv reports whether any of the words before a command is an
+// assignment to such a variable. They include env and timeout prefixes.
+func setsExecEnv(prefix []string) bool {
+	return slices.ContainsFunc(prefix, func(w string) bool {
+		m := shellAssignment.FindStringSubmatch(w)
+		return m != nil && execEnvName.MatchString(m[1])
+	})
+}
 
 // wrappedSubcommands are the subcommands of each tool that "gt reviewer exec"
 // may run: those that test or build.
@@ -106,24 +138,35 @@ func mayWrap(argv []string) bool {
 	case "python", "python3":
 		return len(args) > 1 && args[0] == "-m" && args[1] == "pytest"
 	}
+	// Fail closed: a flag the tool's table does not list could take a value that
+	// is then read as the subcommand, so it is refused.
+	runsScripts := name == "npm" || name == "pnpm" || name == "yarn" || name == "bun"
 	var positional []string
-	for i := 0; i < len(args); i++ {
-		switch a := args[i]; {
-		case toolValueFlags[a]:
-			i++
-		case !strings.HasPrefix(a, "-"):
+	want := 1 // the subcommand, and the script name after "run"
+	for i := 0; i < len(args) && len(positional) < want; i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
 			positional = append(positional, a)
+			if runsScripts && len(positional) == 1 && a == "run" {
+				want = 2
+			}
+			continue
+		}
+		known, valueFollows := globalFlag(name, a)
+		if !known {
+			return false
+		}
+		if valueFollows {
+			i++
 		}
 	}
-	if len(positional) == 0 {
+	if len(positional) < want {
 		return false
 	}
-	if slices.Contains(wrappedSubcommands[name], positional[0]) {
-		return true
+	if want == 2 {
+		return testOrBuildScript.MatchString(positional[1])
 	}
-	runsScripts := name == "npm" || name == "pnpm" || name == "yarn" || name == "bun"
-	return runsScripts && positional[0] == "run" && len(positional) > 1 &&
-		testOrBuildScript.MatchString(positional[1])
+	return slices.Contains(wrappedSubcommands[name], positional[0])
 }
 
 // envString returns the command line that "env -S" packs into one argument,
@@ -234,7 +277,8 @@ func prCodeInCommand(words []string, stdin *string, fed bool, depth int) (string
 	}
 	if wrapped, ok := reviewerExecArgs(name, args); ok {
 		// Only the gt on PATH is the wrapper: ./gt may be a file from the PR.
-		if words[len(words)-len(args)-1] == name && mayWrap(wrapped) {
+		program := len(words) - len(args) - 1
+		if words[program] == name && !setsExecEnv(words[:program]) && mayWrap(wrapped) {
 			return "", false
 		}
 		return "gt reviewer exec with something other than a test or build", true
@@ -281,9 +325,10 @@ func prCodeInCommand(words []string, stdin *string, fed bool, depth int) (string
 	}
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
-		case toolValueFlags[a]:
-			i++
 		case strings.HasPrefix(a, "-"):
+			if _, valueFollows := globalFlag(name, a); valueFollows {
+				i++
+			}
 		case slices.Contains(subcommands, a):
 			return name + " " + a, true
 		default:
