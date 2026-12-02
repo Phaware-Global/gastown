@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`gt maintain` no longer makes a flatten live before checking it.** The
+  flattened commit is built on a temporary branch, compared by row counts and
+  content hash, and only then made live. A database that changes during the
+  flatten (including its dolt-ignored tables) is refused with its history
+  unchanged and is not counted as flattened. Uncommitted changes now stay
+  uncommitted instead of being folded into the flattened commit. A refused or
+  failed flatten is counted in the summary and `gt maintain` exits non-zero, so
+  scheduled maintenance escalates it.
+
 ### Added
 
 - **`gt patrol scan --no-restart`** — detect-only mode for mayor-declared holds.
