@@ -14,10 +14,23 @@ import (
 // is parsed again. The parse is linear, so a crafted command cannot make the
 // guard slow.
 //
-// A guard must not allow what it cannot read. Wherever the parser cannot decide
-// (a syntax error in both dialects, nesting past the bound, a command word built
-// at run time, a shell fed its script through a pipe) the matcher falls back to
-// textDoltStart and refuses a command whose text names a start anywhere.
+// A guard must not allow what it cannot read, so there is one fallback:
+// textDoltStart over the whole raw command line, heredoc and substitution bodies
+// included. It refuses when the line names a start (dolt ... sql-server, or
+// bd ... dolt ... start, as words in that order) and is used wherever the parser
+// cannot see the text a shell would run:
+//   - a syntax error in both dialects, nesting past the bound, or an overrun budget;
+//   - a script built at run time for -c, eval, source or ".", or a script operand
+//     built at run time;
+//   - a shell whose script comes from a pipe, /dev/stdin, a process substitution
+//     or a redirect that is not a heredoc or here-string, also when a compound
+//     command's redirect feeds it;
+//   - a here-string with a run-time part.
+//
+// Everything else is judged by the words the shell runs. A command word built at
+// run time stands for bd or dolt, so it is refused only when the words after it
+// make a start, not for a bare start or restart. A subcommand built at run time
+// (also the words xargs appends) counts as the start.
 
 // maxDoltStartDepth bounds nested -c/eval scripts. Each level is strictly
 // shorter than its parent, so this only bounds the work of pathological input.
@@ -33,7 +46,18 @@ const (
 // matchDoltServerStart returns why command starts a Dolt server, or "". It
 // returns early with "" when ctx ends; the caller then judges the text.
 func matchDoltServerStart(ctx context.Context, command string) string {
-	return matchDoltStartScript(ctx, command, 0)
+	return matchDoltStartScript(context.WithValue(ctx, doltStartRootKey{}, command), command, 0)
+}
+
+type doltStartRootKey struct{}
+
+// textFallback is the one judgment for text the parser cannot read: it judges
+// the whole command line being matched, which holds script (a part of it).
+func textFallback(ctx context.Context, script string) string {
+	if root, ok := ctx.Value(doltStartRootKey{}).(string); ok {
+		return textDoltStart(root)
+	}
+	return textDoltStart(script)
 }
 
 func matchDoltStartScript(ctx context.Context, script string, depth int) string {
@@ -41,7 +65,7 @@ func matchDoltStartScript(ctx context.Context, script string, depth int) string 
 		return ""
 	}
 	if depth > maxDoltStartDepth {
-		return textDoltStart(script)
+		return textFallback(ctx, script)
 	}
 	reason, err := judgeParsed(ctx, script, depth, syntax.LangBash)
 	if err == nil || reason != "" || ctx.Err() != nil {
@@ -53,7 +77,7 @@ func matchDoltStartScript(ctx context.Context, script string, depth int) string 
 	if err == nil || reason != "" || ctx.Err() != nil {
 		return reason
 	}
-	return textDoltStart(script)
+	return textFallback(ctx, script)
 }
 
 // judgeParsed judges script as one shell dialect. Stmts hands over each
@@ -99,10 +123,15 @@ func staticWords(words []*syntax.Word) []string {
 }
 
 // judgeStmt judges the command a statement runs. A shell that reads its script
-// from stdin gets the heredoc or here-string it is fed re-parsed as that script.
+// from stdin gets the heredoc or here-string it is fed re-parsed as that script,
+// and any other stdin it is fed is judged by the text fallback.
 func judgeStmt(ctx context.Context, stmt *syntax.Stmt, script string, depth int) string {
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
 	if !ok || len(call.Args) == 0 {
+		// A redirect on a compound command ({ bash; } <<EOF) feeds the shells in it.
+		if stmt.Cmd != nil && hasStdinRedir(stmt) && containsStdinShell(ctx, stmt.Cmd, depth) {
+			return textFallback(ctx, script)
+		}
 		return ""
 	}
 	reason, stdinShell := judgeArgs(ctx, staticWords(call.Args), depth, true)
@@ -110,7 +139,7 @@ func judgeStmt(ctx context.Context, stmt *syntax.Stmt, script string, depth int)
 		return reason
 	}
 	for _, r := range stmt.Redirs {
-		if r.N != nil && r.N.Value != "0" {
+		if !isStdinRedir(r) {
 			continue
 		}
 		var body string
@@ -118,19 +147,55 @@ func judgeStmt(ctx context.Context, stmt *syntax.Stmt, script string, depth int)
 		case (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && r.Hdoc != nil:
 			start, end := int(r.Hdoc.Pos().Offset()), int(r.Hdoc.End().Offset())
 			if start < 0 || start > end || end > len(script) {
-				return textDoltStart(script)
+				return textFallback(ctx, script)
 			}
 			body = script[start:end]
 		case r.Op == syntax.WordHdoc && r.Word != nil:
-			body = scriptText(staticWord(r.Word))
-		default:
+			word := staticWord(r.Word)
+			if reason := judgeScript(ctx, word, depth); reason != "" {
+				return reason
+			}
 			continue
+		default:
+			// a file or a process substitution: a script the parser cannot see
+			return textFallback(ctx, script)
 		}
 		if reason := matchDoltStartScript(ctx, body, depth+1); reason != "" {
 			return reason
 		}
 	}
 	return ""
+}
+
+// isStdinRedir reports whether r feeds a command's stdin.
+func isStdinRedir(r *syntax.Redirect) bool {
+	if r.N != nil && r.N.Value != "0" {
+		return false
+	}
+	switch r.Op {
+	case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.RdrIn, syntax.RdrInOut:
+		return true
+	}
+	return false
+}
+
+func hasStdinRedir(stmt *syntax.Stmt) bool {
+	return slices.ContainsFunc(stmt.Redirs, isStdinRedir)
+}
+
+// containsStdinShell reports whether node holds a shell that reads its script
+// from stdin.
+func containsStdinShell(ctx context.Context, node syntax.Node, depth int) bool {
+	found := false
+	syntax.Walk(node, func(n syntax.Node) bool {
+		if stmt, ok := n.(*syntax.Stmt); ok && !found {
+			if call, ok := stmt.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 0 {
+				_, found = judgeArgs(ctx, staticWords(call.Args), depth, false)
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 // judgePipe refuses, by its text, a pipeline whose receiving end is a shell
@@ -140,17 +205,21 @@ func judgePipe(ctx context.Context, pipe *syntax.BinaryCmd, script string, depth
 	if (pipe.Op != syntax.Pipe && pipe.Op != syntax.PipeAll) || pipe.Y == nil {
 		return ""
 	}
-	found := false
-	syntax.Walk(pipe.Y, func(node syntax.Node) bool {
-		if stmt, ok := node.(*syntax.Stmt); ok && !found {
-			if call, ok := stmt.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 0 {
-				_, found = judgeArgs(ctx, staticWords(call.Args), depth, false)
-			}
-		}
-		return !found
-	})
-	if found {
-		return textDoltStart(script)
+	if containsStdinShell(ctx, pipe.Y, depth) {
+		return textFallback(ctx, script)
+	}
+	return ""
+}
+
+// judgeScript judges a script given to a shell or eval as one word. Its static
+// text is parsed; a part built at run time is unknown, so the text fallback
+// judges the whole command line as well.
+func judgeScript(ctx context.Context, script string, depth int) string {
+	if reason := matchDoltStartScript(ctx, scriptText(script), depth+1); reason != "" {
+		return reason
+	}
+	if hasDynamic(script) {
+		return textFallback(ctx, script)
 	}
 	return ""
 }
@@ -171,7 +240,7 @@ func judgeArgs(ctx context.Context, args []string, depth int, scripts bool) (rea
 		if hasDynamic(name) {
 			// The command is built at run time: it could be bd or dolt. It is judged
 			// by the words it is given.
-			if mentionsStart(rest) {
+			if dynamicWordStarts(rest) {
 				return doltStartReasonDynamic, false
 			}
 			return "", false
@@ -191,16 +260,25 @@ func judgeArgs(ctx context.Context, args []string, depth int, scripts bool) (rea
 			if !scripts {
 				return "", false
 			}
-			if slices.ContainsFunc(rest, hasDynamic) && mentionsStart(rest) {
-				return doltStartReasonDynamic, false
+			return judgeScript(ctx, strings.Join(rest, " "), depth), false
+		case name == "source" || name == ".":
+			stdin := len(rest) > 0 && isShellStdinPath(rest[0])
+			if scripts && slices.ContainsFunc(rest, hasDynamic) {
+				return textFallback(ctx, strings.Join(rest, " ")), false
 			}
-			return matchDoltStartScript(ctx, scriptText(strings.Join(rest, " ")), depth+1), false
+			return "", stdin
 		case isShellRunner(name):
 			if script, ok := cScript(rest); ok {
 				if !scripts {
 					return "", false
 				}
-				return matchDoltStartScript(ctx, scriptText(script), depth+1), false
+				return judgeScript(ctx, script, depth), false
+			}
+			if scripts && slices.ContainsFunc(rest, hasDynamic) {
+				// the script operand may be built at run time
+				if reason := textFallback(ctx, strings.Join(rest, " ")); reason != "" {
+					return reason, false
+				}
 			}
 			return "", shellReadsStdin(rest)
 		}
@@ -218,15 +296,16 @@ func judgeArgs(ctx context.Context, args []string, depth int, scripts bool) (rea
 	return "", false
 }
 
-// mentionsStart reports whether words include a subcommand that starts a Dolt
-// server. It is how a command word the parser cannot resolve is judged.
-func mentionsStart(words []string) bool {
-	return slices.ContainsFunc(words, func(w string) bool {
-		return w == "sql-server" || w == "start" || w == "restart"
-	})
+// dynamicWordStarts reports whether the words after a command word built at run
+// time make a Dolt start, taking that word for bd or for dolt. It is how a
+// command word the parser cannot resolve is judged: a bare start or restart is
+// not enough, so "$SUDO" systemctl restart nginx and "$GT" rig start pass.
+func dynamicWordStarts(words []string) bool {
+	text := strings.Join(words, " ")
+	return textDoltStart("bd "+text) != "" || textDoltStart("dolt "+text) != ""
 }
 
-// textDoltStart is the judgment of last resort, for a command the parser cannot
+// textDoltStart is the judgment of last resort, for text the parser cannot
 // read. It ignores quoting and structure and refuses when the words bd, dolt and
 // start occur in that order, or dolt and sql-server do, anywhere in text.
 func textDoltStart(text string) string {
@@ -279,37 +358,49 @@ func baseCommandName(word string) string {
 }
 
 // doltSubcommand reports whether args, after the tool's own flags, are the
-// subcommand first followed by one of subs (any, when subs is empty). A flag may
-// carry a value in the next word ("bd --db /x dolt start"); the first word that
-// is not a flag or a flag value must be first, so 'bd create "fix dolt start"'
-// never matches. A subcommand built at run time counts as one of subs: it could
-// be the start.
+// subcommand first followed by one of subs. A flag may carry a value in the next
+// word ("bd --db /x dolt start"); the first word that is not a flag or a flag
+// value must be first, so 'bd create "fix dolt start"' never matches. A word
+// built at run time may be that value or the subcommand, so both readings are
+// judged. A subcommand built at run time counts as first, and as one of subs:
+// it could be the start.
 func doltSubcommand(args []string, first string, subs ...string) bool {
-	rest := skipFlags(args, first)
-	if len(rest) == 0 || rest[0] != first {
-		return false
+	for _, dynValue := range []bool{true, false} {
+		rest := skipFlags(args, dynValue, first)
+		if len(rest) == 0 || (rest[0] != first && !hasDynamic(rest[0])) {
+			continue
+		}
+		for _, dynSub := range []bool{true, false} {
+			after := skipFlags(rest[1:], dynSub, subs...)
+			if len(after) > 0 && (slices.Contains(subs, after[0]) || hasDynamic(after[0])) {
+				return true
+			}
+		}
 	}
-	if len(subs) == 0 {
-		return true
-	}
-	rest = skipFlags(rest[1:], subs...)
-	return len(rest) > 0 && (slices.Contains(subs, rest[0]) || hasDynamic(rest[0]))
+	return false
 }
 
 // doltRunsServer reports whether args, after dolt's own flags, begin with the
-// sql-server subcommand, or with a subcommand built at run time.
+// sql-server subcommand, or with a subcommand built at run time. A run-time word
+// after a flag may be the flag's value, so as the only word left it counts as the
+// subcommand too ("dolt --no-tls $(echo sql-server)", "xargs dolt").
 func doltRunsServer(args []string) bool {
-	rest := skipFlags(args, "sql-server")
-	return len(rest) > 0 && (rest[0] == "sql-server" || hasDynamic(rest[0]))
+	rest := skipFlags(args, true, "sql-server")
+	if len(rest) > 0 && (rest[0] == "sql-server" || hasDynamic(rest[0])) {
+		return true
+	}
+	rest = skipFlags(args, false, "sql-server")
+	return len(rest) == 1 && hasDynamic(rest[0])
 }
 
 // skipFlags drops leading flags and their values. A word in stops ends the
-// flags even where it could be a flag's value.
-func skipFlags(args []string, stops ...string) []string {
+// flags even where it could be a flag's value, and so does a run-time word when
+// dynValue is false.
+func skipFlags(args []string, dynValue bool, stops ...string) []string {
 	for len(args) > 0 && isFlag(args[0]) {
 		hasValue := !strings.Contains(args[0], "=")
 		args = args[1:]
-		if hasValue && len(args) > 0 && !isFlag(args[0]) && !slices.Contains(stops, args[0]) {
+		if hasValue && len(args) > 0 && !isFlag(args[0]) && !slices.Contains(stops, args[0]) && (dynValue || !hasDynamic(args[0])) {
 			args = args[1:]
 		}
 	}
@@ -353,7 +444,7 @@ func cScript(args []string) (string, bool) {
 		a := args[i]
 		switch {
 		case a == "--":
-			if sawC && i+1 < len(args) && args[i+1] != dynamicArg {
+			if sawC && i+1 < len(args) {
 				return args[i+1], true
 			}
 			return "", false
@@ -361,6 +452,8 @@ func cScript(args []string) (string, bool) {
 			i++
 		case isShortCluster(a, 'c'):
 			sawC = true
+		case a == dynamicArg && sawC:
+			return a, true // the script, built at run time
 		case isShellOption(a) || a == dynamicArg:
 			// another option, or a word that may stand for options
 		default:
@@ -388,6 +481,8 @@ func shellReadsStdin(args []string) bool {
 			return false
 		case isShortCluster(a, 's') || a == "-":
 			sFlag = true
+		case isShellStdinPath(a):
+			return true
 		case isShellOption(a) || a == dynamicArg:
 			// another option, or a word that may stand for options
 		default:
@@ -395,6 +490,11 @@ func shellReadsStdin(args []string) bool {
 		}
 	}
 	return true
+}
+
+// isShellStdinPath reports whether a file operand is the shell's own stdin.
+func isShellStdinPath(a string) bool {
+	return a == "/dev/stdin" || a == "/dev/fd/0" || a == "/proc/self/fd/0"
 }
 
 // isShortCluster reports whether a is a short-option cluster (-lc, -ic, -c)
@@ -522,7 +622,8 @@ func dashCScript(args []string, valueFlags map[string]bool) string {
 }
 
 // finishLauncher consumes the operands a launcher takes before the command it
-// runs: timeout's duration and flock's lock file. su and runuser take a user,
+// runs: timeout's duration and flock's lock file. xargs adds the run-time words
+// it appends. su and runuser take a user,
 // not a command, unless "--" introduced one. sudo -s and -i hand the rest to a
 // shell as one command line.
 func finishLauncher(name string, rest []string, script string, shell bool) ([]string, string, bool) {
@@ -536,6 +637,11 @@ func finishLauncher(name string, rest []string, script string, shell bool) ([]st
 			rest = nil
 		} else if len(rest) > 0 {
 			rest = rest[1:] // the lock file
+		}
+	case "xargs":
+		if len(rest) > 0 {
+			// xargs appends the words it reads from stdin to the command
+			rest = append(slices.Clone(rest), dynamicArg)
 		}
 	case "su":
 		rest = nil
@@ -585,10 +691,45 @@ func appendStaticParts(b *strings.Builder, parts []syntax.WordPart, quoted bool)
 			}
 		case *syntax.DblQuoted:
 			appendStaticParts(b, p.Parts, true)
+		case *syntax.CmdSubst:
+			if isLookupSubst(p) {
+				b.WriteByte('_') // a path the lookup prints: not bd, not dolt
+			} else {
+				writeDynamic(b)
+			}
 		default:
 			writeDynamic(b)
 		}
 	}
+}
+
+// isLookupSubst reports whether sub is a plain command lookup such as
+// $(which gt) or $(command -v gt) that names neither bd nor dolt. Its output is
+// a path to something else, so a command word built from it is not taken for bd
+// or dolt.
+func isLookupSubst(sub *syntax.CmdSubst) bool {
+	if len(sub.Stmts) != 1 || len(sub.Stmts[0].Redirs) != 0 {
+		return false
+	}
+	call, ok := sub.Stmts[0].Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) < 2 {
+		return false
+	}
+	words := staticWords(call.Args)
+	switch words[0] {
+	case "which", "command", "type":
+	default:
+		return false
+	}
+	for _, w := range words {
+		if hasDynamic(w) {
+			return false
+		}
+		if base := baseCommandName(w); base == "bd" || base == "dolt" {
+			return false
+		}
+	}
+	return true
 }
 
 func writeDynamic(b *strings.Builder) {

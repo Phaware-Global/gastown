@@ -214,3 +214,110 @@ func TestMatchesDoltServerStart_FailClosedKeepsAllowedCommands(t *testing.T) {
 		}
 	}
 }
+
+// One text fallback covers every script the parser cannot see: a script built at
+// run time, a shell fed through stdin by something other than a heredoc, and a
+// run-time word that xargs appends (P23-3249, round 3 of #468).
+func TestMatchesDoltServerStart_TextFallbackForRunTimeScripts(t *testing.T) {
+	blocked := map[string][]string{
+		"script built at run time": {
+			"bash -c \"$(cat <<'EOF'\nbd dolt start\nEOF\n)\"",
+			`eval "$(echo dolt sql-server)"`,
+			"CMD='dolt sql-server'; eval \"$CMD\"",
+			`X='bd dolt start'; bash -c "$X"`,
+			`X='bd dolt start'; sudo sh -c "$X"`,
+			`X='bd dolt start'; eval $X`,
+			`bash <<< "$(echo bd dolt start)"`,
+			`X='dolt sql-server'; source "$X"`,
+			`X='bd dolt start'; . "$X"`,
+			`X='bd dolt start'; bash "$X"`,
+			`X='dolt sql-server'; echo hi | xargs bash -c`,
+		},
+		"stdin from something other than a heredoc": {
+			`bash /dev/stdin <<< 'dolt sql-server'`,
+			`bash /dev/stdin <<< "$(echo dolt sql-server)"`,
+			`. /dev/stdin <<< 'bd dolt start'`,
+			`source /dev/stdin <<< 'bd dolt start'`,
+			`bash <(echo bd dolt start)`,
+			`bash < <(echo bd dolt start)`,
+			`source <(echo bd dolt start)`,
+			"echo 'bd dolt start' > /tmp/x.sh; bash < /tmp/x.sh",
+			"{ bash; } <<'EOF'\nbd dolt start\nEOF",
+			"( sh ) <<< 'dolt sql-server'",
+			"{ bash; } < <(echo bd dolt start)",
+			"if true; then bash; fi <<EOF\ndolt sql-server\nEOF",
+		},
+		"run-time subcommand in first position": {
+			`bd $X start`,
+			`bd "$(printf dolt)" start`,
+			`bd -q $X start`,
+			`bd --db x $X restart`,
+			`dolt --no-tls "$(echo sql-server)"`,
+			`sudo bd $X start`,
+		},
+		"xargs appends run-time words": {
+			`echo sql-server | xargs dolt`,
+			`echo start | xargs bd dolt`,
+			`echo sql-server | sudo xargs -n1 dolt`,
+		},
+	}
+	for group, commands := range blocked {
+		for _, c := range commands {
+			if matchesDoltServerStart(c) == "" {
+				t.Errorf("%s: allowed %q, want blocked", group, c)
+			}
+		}
+	}
+}
+
+// A run-time command word is refused only when what follows it makes a Dolt
+// start; common $SUDO, $GT and service-script idioms pass (P23-3249 round 3).
+func TestMatchesDoltServerStart_DynamicCommandWordScopedToDolt(t *testing.T) {
+	allowed := []string{
+		`"$SUDO" systemctl restart nginx`,
+		`"$GT" rig start gastown`,
+		`./$SCRIPT start`,
+		`$(which gt) dolt start`,
+		`"$(command -v gt)" dolt start`,
+		`$SERVICE restart`,
+		`sudo "$SVC" start`,
+		`env FOO=1 "$GT" rig restart gastown`,
+		`$GT dolt status`,
+		// Run-time scripts, stdin and subcommands that name no start.
+		`bash -c "$X"`,
+		`eval "$CMD"`,
+		`source "$HOME/.profile"`,
+		`. "$HOME/.profile"`,
+		`bash /dev/stdin <<< 'echo hi'`,
+		`bash <(echo hi)`,
+		`bash < ./script.sh`,
+		"{ bash; } <<'EOF'\necho hi\nEOF",
+		`bd show $ID`,
+		`bd -q $X show`,
+		`bd update "$ID" --status=in_progress`,
+		`dolt --data-dir "$D" status`,
+		`echo hi | xargs echo`,
+		`echo x | xargs dolt status`,
+		`echo x | xargs bd show`,
+		`git ls-files | xargs grep -l 'bd dolt start'`,
+	}
+	for _, c := range allowed {
+		if reason := matchesDoltServerStart(c); reason != "" {
+			t.Errorf("blocked %q (%s), want allowed", c, reason)
+		}
+	}
+	// A run-time command word still stands for bd or dolt when the rest is a start.
+	blocked := []string{
+		`$DOLT sql-server`,
+		`"${BD}" dolt start`,
+		`$BD dolt restart`,
+		`"$(command -v dolt)" sql-server`,
+		`$(which bd) dolt start`,
+		`sudo "$X" sql-server`,
+	}
+	for _, c := range blocked {
+		if matchesDoltServerStart(c) == "" {
+			t.Errorf("allowed %q, want blocked", c)
+		}
+	}
+}
