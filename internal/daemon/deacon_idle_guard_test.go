@@ -48,6 +48,13 @@ if [[ "${1:-}" == "-V" ]]; then
   exit 0
 fi
 
+# Report a running agent. Without this the restart path sees no agent, spawns a
+# new session and polls for the full constants.ClaudeStartTimeout.
+if [[ "$cmd" == "display-message" && "$*" == *pane_current_command* ]]; then
+  echo claude
+  exit 0
+fi
+
 # Session exists: has-session returns 0 so the nudge path is reachable.
 if [[ "$cmd" == "has-session" ]]; then
   exit 0
@@ -74,6 +81,7 @@ func TestCheckDeaconHeartbeat_IdleGuard(t *testing.T) {
 		stores           map[string]beadsdk.Storage
 		wantNudgeLog     bool
 		wantIdleGuardLog bool
+		wantRestartLog   bool
 		desc             string
 	}{
 		{
@@ -128,6 +136,7 @@ func TestCheckDeaconHeartbeat_IdleGuard(t *testing.T) {
 			},
 			wantNudgeLog:     false,
 			wantIdleGuardLog: false,
+			wantRestartLog:   true,
 			desc:             "Very stale heartbeat takes escalation path, not nudge path; idle guard not reached",
 		},
 	}
@@ -160,6 +169,12 @@ func TestCheckDeaconHeartbeat_IdleGuard(t *testing.T) {
 			if hasIdleGuardLog != tc.wantIdleGuardLog {
 				t.Errorf("%s\nidle guard log present=%v, want=%v\nlog:\n%s",
 					tc.desc, hasIdleGuardLog, tc.wantIdleGuardLog, logOutput)
+			}
+
+			hasRestartLog := strings.Contains(logOutput, "STUCK DEACON")
+			if hasRestartLog != tc.wantRestartLog {
+				t.Errorf("%s\nrestart log present=%v, want=%v\nlog:\n%s",
+					tc.desc, hasRestartLog, tc.wantRestartLog, logOutput)
 			}
 
 			hasNudgeLog := strings.Contains(logOutput, "nudging session")

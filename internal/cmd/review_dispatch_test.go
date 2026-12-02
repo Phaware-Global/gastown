@@ -179,6 +179,17 @@ esac
 	slingPR, slingBranchOverride, slingHookRawBead = 7, "polecat/nux/gt-1@abc", true
 	stubReviewPRHead(t, "abc123")
 
+	// A review fix to a running polecat restarts its session.
+	prevPrepare, prevStop, prevStart := prepareReviewFixRestartFn, stopPolecatForRestartFn, startPolecatSessionFn
+	t.Cleanup(func() {
+		prepareReviewFixRestartFn, stopPolecatForRestartFn, startPolecatSessionFn = prevPrepare, prevStop, prevStart
+	})
+	prepareReviewFixRestartFn = func(string, string, string, bool) (*SpawnedPolecatInfo, error) {
+		return &SpawnedPolecatInfo{RigName: "gastown", PolecatName: "toast"}, nil
+	}
+	stopPolecatForRestartFn = func(*SpawnedPolecatInfo) error { return nil }
+	startPolecatSessionFn = func(*SpawnedPolecatInfo) (string, error) { return "", nil }
+
 	if err := runSling(nil, []string{"gt-test123", "gastown/polecats/toast"}); err != nil {
 		t.Fatalf("runSling: %v", err)
 	}

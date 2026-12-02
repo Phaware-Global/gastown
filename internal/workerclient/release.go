@@ -9,6 +9,9 @@ import (
 	"github.com/steveyegge/gastown/internal/worker"
 )
 
+// unsavedCheckTimeout bounds one check of a worktree for unsaved work.
+const unsavedCheckTimeout = 20 * time.Second
+
 // handleReleaseIdle tears a session down only if that destroys no work. A
 // refused session is left as it was. It is judged only with no agent running
 // and none able to start, so nothing writes between the check and the removal.
@@ -50,7 +53,7 @@ func (s *Service) handleReleaseIdle(c *connState, m *sockproto.Message) {
 	}
 
 	// Bounded: this runs on the connection's read loop.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), unsavedCheckTimeout)
 	defer cancel()
 	unsaved, err := worker.UnsavedWork(ctx, worktree)
 	if err != nil {

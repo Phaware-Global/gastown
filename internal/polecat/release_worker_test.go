@@ -19,8 +19,9 @@ import (
 type slotBackend struct {
 	tearDownBackend
 	held        map[string]bool
-	teardownErr error
-	endsItself  bool   // the session is gone by the time Teardown arrives
+	releaseErr  error
+	busy        int    // how many releases answer ErrBusy first
+	endsItself  bool   // the session is gone by the time Release arrives
 	onProvision func() // runs inside Start, before its pane exists
 }
 
@@ -43,16 +44,25 @@ func (b *slotBackend) Discover(_ context.Context, f execution.IdentityTags) ([]e
 	return []execution.Endpoint{{ID: f.Polecat}}, nil
 }
 
-func (b *slotBackend) Teardown(_ context.Context, ep execution.Endpoint) error {
+func (b *slotBackend) Release(_ context.Context, ep execution.Endpoint) error {
+	if b.busy > 0 {
+		b.busy--
+		return execution.ErrBusy
+	}
 	if b.endsItself {
 		delete(b.held, ep.ID)
 		return errors.New("no such session on the worker")
 	}
-	if b.teardownErr != nil {
-		return b.teardownErr
+	if b.releaseErr != nil {
+		return b.releaseErr
 	}
 	delete(b.held, ep.ID)
 	return nil
+}
+
+// Teardown would destroy unsaved work: no stop path may call it.
+func (b *slotBackend) Teardown(context.Context, execution.Endpoint) error {
+	return errors.New("teardown called")
 }
 
 var slots = &slotBackend{}
@@ -121,11 +131,33 @@ func TestStopAndRelease_RunningSessionFreesTheSlot(t *testing.T) {
 func TestStopAndRelease_WorkerFailureIsReported(t *testing.T) {
 	requireTmux(t)
 	m := remoteSlotManager(t)
-	slots.teardownErr = errors.New("worker unreachable")
+	slots.releaseErr = errors.New("worker unreachable")
 
 	err := m.StopAndRelease("slotcat", false)
-	if !errors.Is(err, slots.teardownErr) {
-		t.Fatalf("StopAndRelease = %v, want the teardown error", err)
+	if !errors.Is(err, slots.releaseErr) {
+		t.Fatalf("StopAndRelease = %v, want the release error", err)
+	}
+}
+
+func TestStopAndRelease_KeepsUnsavedWork(t *testing.T) {
+	requireTmux(t)
+	m := remoteSlotManager(t)
+	slots.releaseErr = execution.ErrUnsavedWork
+
+	err := m.StopAndRelease("slotcat", false)
+	if !errors.Is(err, execution.ErrUnsavedWork) || !slots.held["slotcat"] {
+		t.Fatalf("StopAndRelease = %v, held = %v, want the session kept", err, slots.held)
+	}
+}
+
+// The agent takes a moment to exit after its pane is stopped.
+func TestStopAndRelease_WaitsForTheAgentToExit(t *testing.T) {
+	requireTmux(t)
+	m := remoteSlotManager(t)
+	slots.busy = 1
+
+	if err := m.StopAndRelease("slotcat", false); err != nil || slots.held["slotcat"] {
+		t.Fatalf("StopAndRelease = %v, held = %v, want released", err, slots.held)
 	}
 }
 
@@ -179,5 +211,30 @@ func TestStopAndRelease_WaitsForAConcurrentStart(t *testing.T) {
 	}
 	if running, _ := m.tmux.HasSession(m.SessionName("slotcat")); running {
 		t.Error("host session left running without its worker session")
+	}
+}
+
+// A pane under the session's name belongs to a later Start, which is attached
+// to the worker session, so a failed Start must not release it.
+func TestTeardownFailedStart(t *testing.T) {
+	requireTmux(t)
+	m := remoteSlotManager(t)
+	prov := &remoteProvision{backend: slots, ep: execution.Endpoint{ID: "slotcat"}}
+	name := m.SessionName("slotcat")
+	if err := m.tmux.NewSessionWithCommand(name, t.TempDir(), "sleep 60"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.tmux.KillServer() })
+
+	m.teardownFailedStart(prov, "slotcat", name)
+	if !slots.held["slotcat"] {
+		t.Error("released a session that has a pane")
+	}
+	if err := m.tmux.KillSession(name); err != nil {
+		t.Fatal(err)
+	}
+	m.teardownFailedStart(prov, "slotcat", name)
+	if slots.held["slotcat"] {
+		t.Error("worker slot not released")
 	}
 }

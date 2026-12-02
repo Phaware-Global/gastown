@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 )
@@ -140,9 +141,25 @@ loop:
 			break loop
 		}
 
+		// probe proves control-plane contact when there is nothing to push, or
+		// nothing could be.
+		probe := func(ctx context.Context) {
+			if err := s.cfg.Checkpointer.Probe(ctx); err != nil {
+				s.log.Warn("control-plane probe failed", "err", err)
+			} else {
+				lastContact = time.Now()
+			}
+		}
 		opCtx, opCancel := context.WithTimeout(ctx, s.cfg.OpTimeout)
 		pushed, err := s.cfg.Checkpointer.Checkpoint(opCtx)
 		switch {
+		case errors.Is(err, ErrCheckpointLocal):
+			// This session's worktree is the problem. Releasing it would not
+			// help, so the dead-man clock follows the control plane alone.
+			s.log.Error("no checkpoint taken: this session's worktree could not be checkpointed", "err", err)
+			probeCtx, probeCancel := context.WithTimeout(ctx, s.cfg.OpTimeout)
+			probe(probeCtx)
+			probeCancel()
 		case err != nil:
 			// Push/remote failures (including OpTimeout kills of a hung git)
 			// feed the dead-man clock; everything keeps running — a push
@@ -154,11 +171,7 @@ loop:
 		default:
 			// Nothing to push: probe so an idle-but-healthy session still
 			// proves control-plane contact.
-			if err := s.cfg.Checkpointer.Probe(opCtx); err != nil {
-				s.log.Warn("control-plane probe failed", "err", err)
-			} else {
-				lastContact = time.Now()
-			}
+			probe(opCtx)
 		}
 		opCancel()
 	}

@@ -459,7 +459,7 @@ type shellScope struct {
 	cwd   string
 	vars  map[string]string
 	// keepReviewerExec leaves "gt reviewer exec" as the program instead of
-	// looking through it, for the guard that refuses it.
+	// looking through it, for the guard that judges what it wraps.
 	keepReviewerExec bool
 }
 

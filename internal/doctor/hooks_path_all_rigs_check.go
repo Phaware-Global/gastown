@@ -52,7 +52,9 @@ func (c *HooksPathAllRigsCheck) Run(ctx *CheckContext) *CheckResult {
 			}
 			totalClones++
 
-			cmd := exec.Command("git", "-C", clonePath, "config", "--get", "core.hooksPath")
+			// --local: the merged config would report this process's own
+			// command-scope or worktree override instead of the repo's setting.
+			cmd := exec.Command("git", "-C", clonePath, "config", "--local", "--includes", "--get", "core.hooksPath")
 			output, err := cmd.Output()
 			if err != nil || strings.TrimSpace(string(output)) != ".githooks" {
 				c.unconfiguredClones = append(c.unconfiguredClones, clonePath)

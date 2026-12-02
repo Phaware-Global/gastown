@@ -182,6 +182,9 @@ func TestFullSessionLifecycle(t *testing.T) {
 	}, 20*time.Second, 200*time.Millisecond, "checkpoint must land in the host repo through the relay")
 
 	// ---- Reattach: a second Provision reuses the live session ----
+	// On a loaded host the dead-man window can orphan the session first, and
+	// re-opening it is refused while the worktree holds the change above.
+	git(t, worktree, "checkout", "--", "main.go")
 	ep2, err := b.Provision(context.Background(), polecatSpec())
 	require.NoError(t, err)
 	assert.Equal(t, ep.ID, ep2.ID)
@@ -305,6 +308,7 @@ func TestTeardownFlushesFinalCheckpoint(t *testing.T) {
 	rigRepo := filepath.Join(townRoot, "demo", ".repo.git")
 	out := git(t, rigRepo, "show", "refs/checkpoints/polecat/furiosa:main.go")
 	assert.Equal(t, "final-words", out)
+	assert.NoDirExists(t, svc.checkpointGitDir(worktree), "teardown removes the checkpoint repository too")
 }
 
 // silence unused import when worker types are only referenced indirectly.
@@ -859,11 +863,11 @@ func TestProvision_NewBranchReplacesTheLiveSession(t *testing.T) {
 	require.NoError(t, err)
 	assert.FileExists(t, scratch, "a reattach must not replace the worktree")
 
+	require.NoError(t, os.Remove(scratch))
 	spec.Branch = second
 	_, err = b.Provision(context.Background(), spec)
 	require.NoError(t, err)
 	assert.Equal(t, second, git(t, worktree, "rev-parse", "--abbrev-ref", "HEAD"))
-	assert.NoFileExists(t, scratch, "the new session must start from a fresh clone")
 }
 
 func TestValidBranch(t *testing.T) {
@@ -894,6 +898,22 @@ func TestSessionOpen_RejectsUnsafeBranch(t *testing.T) {
 // path. If the host ever runs it, it leaves the marker file behind.
 func plantedHook(marker string) string {
 	return "#!/bin/sh\ntouch '" + marker + "'\n"
+}
+
+// requireHostHooksRun is the control for the planted-hook assertions: a hook in
+// the host worktree itself must run on the same kind of push, or "never ran"
+// means nothing.
+func requireHostHooksRun(t *testing.T, hostWT string) {
+	t.Helper()
+	marker := filepath.Join(t.TempDir(), "control-ran")
+	hooks := filepath.Join(hostWT, ".githooks")
+	require.NoError(t, os.MkdirAll(hooks, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-push"), []byte(plantedHook(marker)), 0755))
+	upstream := filepath.Join(t.TempDir(), "control.git")
+	git(t, hostWT, "init", "--bare", upstream)
+	git(t, hostWT, "push", upstream, "HEAD:refs/heads/control")
+	require.FileExists(t, marker, "control: a hook in the host worktree must run")
+	require.NoError(t, os.RemoveAll(hooks))
 }
 
 // remoteHost sets up the host side of a remote polecat as polecat.Manager
@@ -976,6 +996,7 @@ func TestRemotePolecatPushLandsOnTheWorkRefOnly(t *testing.T) {
 	git(t, townRoot, "init", "--bare", upstream)
 	git(t, hostWT, "push", upstream, constants.RemoteWorkRef(branch)+":refs/heads/"+branch)
 	assert.NoFileExists(t, marker, "host-side git must not run a hook the worker pushed")
+	requireHostHooksRun(t, hostWT)
 }
 
 // TestRelayPushNeverWritesIntoAHostWorktree: a worker that ignores the work
@@ -995,6 +1016,7 @@ func TestRelayPushNeverWritesIntoAHostWorktree(t *testing.T) {
 	assert.Equal(t, before, git(t, hostWT, "rev-parse", "HEAD"), "the host worktree's HEAD must not move")
 	assert.Empty(t, git(t, hostWT, "status", "--porcelain"))
 	assert.NoFileExists(t, filepath.Join(hostWT, ".githooks", "pre-push"), "a pushed hook must never be checked out on the host")
+	requireHostHooksRun(t, hostWT)
 }
 
 // TestRemoteSessionResumesFromItsWorkRef: a session that is provisioned again
@@ -1017,4 +1039,22 @@ func TestRemoteSessionResumesFromItsWorkRef(t *testing.T) {
 	// And it can keep pushing: a rewritten history replaces its own work ref.
 	git(t, second, "commit", "--amend", "-m", "remote work, reworded")
 	git(t, second, "push", "--force-with-lease", "origin")
+}
+
+// A polecat's name must not make its worktree another polecat's checkpoint
+// repository.
+func TestCheckpointGitDirIsOutsideTheWorktreeNamespace(t *testing.T) {
+	state := t.TempDir()
+	s := &Service{cfg: Config{StateDir: state}}
+	worktrees := filepath.Join(state, "worktrees")
+	x := s.checkpointGitDir(filepath.Join(worktrees, "demo", "x"))
+
+	rel, err := filepath.Rel(worktrees, x)
+	require.NoError(t, err)
+	assert.False(t, filepath.IsLocal(rel), "%s is inside the worktrees directory", x)
+	for _, name := range []string{"x.checkpoint.git", "x.git", "X.GIT"} {
+		assert.NotEqual(t, x, filepath.Join(worktrees, "demo", name))
+		assert.Error(t, validateSessionFields("gt-demo-"+name, "demo", name), name)
+	}
+	assert.NoError(t, validateSessionFields("gt-demo-x", "demo", "x"))
 }

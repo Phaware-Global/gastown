@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/githooks"
 	"github.com/steveyegge/gastown/internal/session"
 )
 
@@ -187,7 +188,16 @@ func TestEnvVarsCheck_WitnessMismatch(t *testing.T) {
 
 func TestEnvVarsCheck_RefineryCorrect(t *testing.T) {
 	setupEnvTestRegistry(t)
-	expected := expectedEnv("refinery", "myrig", "")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	town := t.TempDir()
+	if _, err := githooks.Install(town); err != nil {
+		t.Fatal(err)
+	}
+	expected := config.AgentEnv(config.AgentEnvConfig{
+		Role:     "refinery",
+		Rig:      "myrig",
+		TownRoot: town,
+	})
 	reader := &mockEnvReader{
 		sessions: []string{"mr-refinery"},
 		sessionEnvs: map[string]map[string]string{
@@ -195,10 +205,10 @@ func TestEnvVarsCheck_RefineryCorrect(t *testing.T) {
 		},
 	}
 	check := NewEnvVarsCheckWithReader(reader)
-	result := check.Run(testCtx())
+	result := check.Run(&CheckContext{TownRoot: town})
 
 	if result.Status != StatusOK {
-		t.Errorf("Status = %v, want StatusOK", result.Status)
+		t.Errorf("Status = %v, want StatusOK: %v", result.Status, result.Details)
 	}
 }
 

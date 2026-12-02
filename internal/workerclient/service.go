@@ -111,6 +111,7 @@ type session struct {
 	replacing   bool              // a fresh attach is ending the previous exec: refuse other fresh attaches
 	certWanted  bool              // SignCSR is awaiting a cert
 	certTaken   bool              // a cert has been claimed for this session
+	replaced    *orphan           // the orphan record this session's open replaced
 	releasing   bool              // release_idle is judging the worktree: refuse new attaches
 	tearingDown bool              // the session is ending (teardown or graceful shutdown): suppress a racing orphan insert and refuse new attaches
 	stopping    bool              // the supervisor is stopping the session (any reason): refuse new attaches. Not tearingDown, which orphanSession reads as "teardown owns the cleanup"
@@ -170,6 +171,10 @@ type Service struct {
 	// session's agent has been ended, before the supervisor takes the final
 	// checkpoint — a test seam for observing that window. nil in production.
 	stopWorkHook func(session string)
+
+	// execHoldHook, when set, becomes every new exec's ring.onHold — a test
+	// seam for observing output backing up behind a reader. nil in production.
+	execHoldHook func(readPos uint64)
 }
 
 // orphan is the record of a session that stopped itself. ContainerID is the
@@ -194,6 +199,12 @@ func New(cfg Config) (*Service, error) {
 	if strings.HasPrefix(cfg.CodesignIdentity, "-") {
 		return nil, fmt.Errorf("workerclient: codesign identity must name a keychain identity; %q is ad-hoc signing and does not keep privacy grants", cfg.CodesignIdentity)
 	}
+	// The host git runner takes absolute paths only.
+	stateDir, err := filepath.Abs(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StateDir = stateDir
 	if err := os.MkdirAll(cfg.StateDir, 0700); err != nil {
 		return nil, fmt.Errorf("workerclient: create state dir: %w", err)
 	}
@@ -524,7 +535,10 @@ func (s *Service) handleSessionOpen(ctx context.Context, c *connState, m *sockpr
 		buildDone:     make(chan struct{}),
 	}
 	s.sessions[m.Session] = sess
-	delete(s.orphans, m.Session) // a re-opened identity replaces its orphan record
+	if o, ok := s.orphans[m.Session]; ok {
+		sess.replaced = &o
+		delete(s.orphans, m.Session) // a re-opened identity replaces its orphan record
+	}
 	s.mu.Unlock()
 
 	// nolint is reported here, on the goroutine: bringUp's teardown path uses a
@@ -628,6 +642,10 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		we := sess.workEnv
 		delete(s.sessions, sess.summary.Session)
 		sess.gone = true
+		// A bringup that never took the worktree leaves the orphan's as it was.
+		if worktree == "" && sess.replaced != nil {
+			s.orphans[sess.summary.Session] = *sess.replaced
+		}
 		s.mu.Unlock()
 		if we != nil {
 			// Deliberately detached from ctx: this teardown runs BECAUSE the
@@ -639,7 +657,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 			tcancel()
 		}
 		if worktree != "" {
-			_ = os.RemoveAll(worktree)
+			s.removeWorktree(worktree)
 		}
 		_ = os.RemoveAll(idDir)
 		s.persist()
@@ -718,6 +736,23 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 			return
 		}
 	}
+	// The clone replaces what is there, which is the only copy of anything an
+	// earlier session of this polecat never pushed. Refuse while it holds any;
+	// sess.worktree is still unset, so fail leaves it alone.
+	checkCtx, checkCancel := context.WithTimeout(buCtx, unsavedCheckTimeout)
+	unsaved, err := worker.UnsavedWork(checkCtx, worktree)
+	checkCancel()
+	if err != nil {
+		unsaved = "worktree state unknown: " + err.Error()
+	}
+	if unsaved != "" {
+		code := sockproto.CodeUnsavedWork
+		if sess.replaced != nil {
+			code = sockproto.CodeOrphanedUnsavedWork
+		}
+		fail(replyID, code, fmt.Errorf("%s in %s", unsaved, worktree))
+		return
+	}
 	s.mu.Lock()
 	sess.worktree = worktree
 	s.mu.Unlock()
@@ -725,7 +760,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		fail(replyID, "worktree", err)
 		return
 	}
-	_ = os.RemoveAll(worktree) // replace any stale tree (re-adoption is a later phase)
+	s.removeWorktree(worktree) // replace any stale tree (re-adoption is a later phase)
 	cloneURL := relayURL + "/v1/git/" + url.PathEscape(sess.summary.Rig)
 	if out, err := exec.CommandContext(buCtx, "git", "clone", "--", cloneURL, worktree).CombinedOutput(); err != nil {
 		fail(replyID, "clone", fmt.Errorf("git clone via relay: %v: %s", err, strings.TrimSpace(string(out))))
@@ -838,9 +873,12 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 	}
 	supCfg := worker.SupervisorConfig{
 		Checkpointer: &worker.Checkpointer{
-			Worktree: worktree,
-			Ref:      worker.CheckpointRefForPolecat(sess.summary.Polecat),
-			Debounce: 2 * time.Second,
+			Worktree:  worktree,
+			GitDir:    s.checkpointGitDir(worktree),
+			Ref:       worker.CheckpointRefForPolecat(sess.summary.Polecat),
+			RemoteURL: cloneURL,
+			Debounce:  2 * time.Second,
+			Log:       s.log.With("session", sess.summary.Session),
 		},
 		Interval:   interval,
 		MaxRuntime: maxRuntime,
@@ -964,7 +1002,7 @@ func (s *Service) handleTeardown(c *connState, m *sockproto.Message) {
 			if clean {
 				wt := filepath.Join(s.cfg.StateDir, "worktrees", orphan.Rig, orphan.Polecat)
 				if err := underRoot(s.cfg.StateDir, wt); err == nil {
-					_ = os.RemoveAll(wt)
+					s.removeWorktree(wt)
 				} else {
 					s.log.Warn("refusing to remove worktree outside state dir", "session", m.Session, "err", err)
 				}
@@ -1027,7 +1065,7 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 				c()
 			}
 			if cleanWorktree && worktree != "" {
-				_ = os.RemoveAll(worktree)
+				s.removeWorktree(worktree)
 			}
 			_ = os.RemoveAll(filepath.Join(s.cfg.StateDir, "identity", sess.summary.Session))
 			s.persist()
@@ -1053,7 +1091,7 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 		_ = relay.Close()
 	}
 	if cleanWorktree && worktree != "" {
-		_ = os.RemoveAll(worktree)
+		s.removeWorktree(worktree)
 	}
 	_ = os.RemoveAll(filepath.Join(s.cfg.StateDir, "identity", sess.summary.Session))
 
@@ -1264,6 +1302,21 @@ func (s *Service) loadPersisted() {
 		o.Exec, o.ExecStartedAt = "", time.Time{}
 		s.orphans[o.Session] = o
 	}
+}
+
+// checkpointGitDir is the host-owned repository for the checkpoints of the
+// worktree at <state>/worktrees/<rig>/<polecat>. It is kept under
+// <state>/checkpoints, which no polecat's worktree path reaches and no work
+// container mounts.
+func (s *Service) checkpointGitDir(worktree string) string {
+	rig, polecat := filepath.Base(filepath.Dir(worktree)), filepath.Base(worktree)
+	return filepath.Join(s.cfg.StateDir, "checkpoints", rig, polecat+".git")
+}
+
+// removeWorktree removes a session's worktree and its checkpoint repository.
+func (s *Service) removeWorktree(worktree string) {
+	_ = os.RemoveAll(worktree)
+	_ = os.RemoveAll(s.checkpointGitDir(worktree))
 }
 
 // useUpstreamTrackingRefs makes the clone's origin/* the host's own origin/*

@@ -236,7 +236,7 @@ but each town's deacon should only clean up processes belonging to its own town.
 - The `gt deacon cleanup-orphans` output shows `town=<path>` for each orphan
 - Only clean up processes where the town path matches this town's root (`$GT_ROOT`)
 - Processes belonging to other towns are managed by those towns' own deacons
-- If you use manual process inspection (`ps aux`), verify a process's working
+- If you use manual process inspection (`ps -Af`), verify a process's working
   directory is under this town's root before killing it
 
 **Why this is safe:**
