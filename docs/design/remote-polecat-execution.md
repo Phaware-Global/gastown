@@ -457,14 +457,15 @@ In every case the worktree is created **group-owned by a shared `gt` group**
 retain access and checkpointing is never blocked by an ownership mismatch.
 
 **Special files in the worktree.** The agent owns the worktree and the host
-runs git on it. The work container is started with `--cap-drop MKNOD`, so the
-agent cannot create a device node there. A FIFO needs no capability, so every
-local checkpoint git command has a short timeout: a FIFO where git opens a file
-fails that checkpoint instead of hanging the worker. Push and `ls-remote` are
+reads it to checkpoint (§9.2). The work container is started with `--cap-drop
+MKNOD`, so the agent cannot create a device node there. The checkpointer refuses
+anything at a tracked path that is not a regular file, link or directory. Every
+local checkpoint git command has a short timeout; push and `ls-remote` are
 bounded by the supervisor's per-operation timeout instead, so a slow link is not
-cut off early. Docker has no `nodev` option for a bind mount; an operator who wants that layer too puts the worker state directory
-on a filesystem mounted `nodev`. Neither measure covers a rig that mounts the
-Docker socket (§10, trusted rigs only).
+cut off early. Docker has no `nodev` option for a bind mount; an operator who
+wants that layer too puts the worker state directory on a filesystem mounted
+`nodev`. Neither measure covers a rig that mounts the Docker socket (§10,
+trusted rigs only).
 
 #### 6.1.1 Container networking — how the agent reaches the relay
 
@@ -872,6 +873,19 @@ Checkpointing must stay cheap and must not pollute the branch or bloat the repo:
   the commit HEAD records, and files are stored without the repository's
   filters (a Git LFS file is stored whole). The local checkpoint ref lives in
   that host-owned repository.
+- **Host git is given no work tree.** git opens a path some time after it
+  looked at it, so a file swapped for a link in between would put another host
+  file into the checkpoint. The checkpointer reads the tracked files itself,
+  confined to the worktree and accepting only the file it type-checked, and
+  hands git the bytes. A symlink is recorded as its target and never followed.
+  Contents are stored as they are on disk: `.gitattributes` conversions
+  (line endings included) are not applied.
+- **Files have a size limit.** git holds all of what it reads from stdin in
+  memory, and a sparse file costs the agent nothing to make. A tracked file over
+  the limit (100 MiB; `gt-worker-agent -checkpoint-max-file-bytes`) is not
+  read: the checkpoint keeps HEAD's version of it, captures everything else, and
+  logs the path once per session. Changes to such a file are not recoverable
+  from a checkpoint. A large Git LFS file stays as the pointer HEAD records.
 - **Quiescence guard.** Trigger a checkpoint only when the worktree is
   momentarily settled (no in-flight writes for a short debounce), so a
   half-written file is not captured mid-flush. The interval is a ceiling, not a

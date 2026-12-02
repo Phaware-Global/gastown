@@ -20,17 +20,19 @@ import (
 // write the whole worktree, .git included, so that repository's config, hooks
 // and info/ files can all name programs. git therefore never opens it: HostGit
 // runs against a git directory the host owns, holding copies of the worktree's
-// object files, and takes only HEAD and file contents from the worktree. A
-// .gitattributes there can name filter or textconv drivers, but no config git
-// reads defines one.
+// object files. git is given no work tree either: HEAD and file contents are
+// read by this process (see Snapshot).
 //
 // Every host-side git command against an agent-writable worktree goes through
 // this type.
 type HostGit struct {
-	gitDir   string
-	worktree string
-	head     string
-	timeout  time.Duration // per local command; 0 means defaultGitTimeout
+	gitDir       string
+	worktree     string
+	head         string
+	timeout      time.Duration // per local command; 0 means defaultGitTimeout
+	maxFileBytes int64         // per file read; 0 means DefaultMaxFileBytes
+	// onSkip, if set, is told of each path a Snapshot left unread.
+	onSkip func(path string, why error)
 }
 
 const defaultGitTimeout = 2 * time.Minute
@@ -130,14 +132,11 @@ func (g *HostGit) init(ctx context.Context) error {
 // Head is the commit the worktree's HEAD named when g was opened.
 func (g *HostGit) Head() string { return g.head }
 
-// Command builds a git command on the host-owned repository with the
-// worktree's files as its work tree. The environment holds nothing inherited
+// Command builds a git command on the host-owned repository, which is bare:
+// git is never pointed at the worktree. The environment holds nothing inherited
 // beyond what git needs to start; extraEnv is appended to it.
 func (g *HostGit) Command(ctx context.Context, extraEnv []string, args ...string) *exec.Cmd {
 	argv := []string{"--git-dir=" + g.gitDir}
-	if g.worktree != "" {
-		argv = append(argv, "--work-tree="+g.worktree)
-	}
 	for _, s := range hostGitSettings {
 		argv = append(argv, "-c", s)
 	}
@@ -153,34 +152,48 @@ func (g *HostGit) Command(ctx context.Context, extraEnv []string, args ...string
 	return cmd
 }
 
-// Run runs a local git command and returns its trimmed stdout. It is bounded
-// by a per-command timeout: the agent owns the worktree, and a FIFO at a path
-// git opens (.gitattributes, say) blocks it until something writes.
+// Run runs a local git command and returns its trimmed stdout.
 func (g *HostGit) Run(ctx context.Context, extraEnv []string, args ...string) (string, error) {
+	var out bytes.Buffer
+	if err := g.pipe(ctx, extraEnv, nil, &out, args...); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// pipe runs a local git command between stdin and stdout, under a per-command
+// timeout, so a stuck one does not hold the supervisor.
+func (g *HostGit) pipe(ctx context.Context, extraEnv []string, stdin io.Reader, stdout io.Writer, args ...string) error {
 	timeout := g.timeout
 	if timeout <= 0 {
 		timeout = defaultGitTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return g.runRemote(ctx, extraEnv, args...)
+	return g.exec(ctx, extraEnv, stdin, stdout, args...)
 }
 
-// runRemote is Run for commands that talk to a remote, bounded only by ctx: a
+// runRemote runs a command that talks to a remote, bounded only by ctx: a
 // transfer on a slow link may need the caller's whole deadline, and a killed
 // push keeps nothing.
-func (g *HostGit) runRemote(ctx context.Context, extraEnv []string, args ...string) (string, error) {
+func (g *HostGit) runRemote(ctx context.Context, args ...string) error {
+	return g.exec(ctx, nil, nil, io.Discard, args...)
+}
+
+// exec runs Command between stdin and stdout.
+func (g *HostGit) exec(ctx context.Context, extraEnv []string, stdin io.Reader, stdout io.Writer, args ...string) error {
 	cmd := g.Command(ctx, extraEnv, args...)
-	var out, errb bytes.Buffer
-	cmd.Stdout = &out
+	var errb bytes.Buffer
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
 	cmd.Stderr = &errb
 	if err := cmd.Run(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = fmt.Errorf("%w (%w)", ctxErr, err)
 		}
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
-	return strings.TrimSpace(out.String()), nil
+	return nil
 }
 
 func hostGitEnv(home string) []string {
