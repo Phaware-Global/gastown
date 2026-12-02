@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/doltport"
 )
 
 func TestBdCmd_Build(t *testing.T) {
@@ -579,6 +581,7 @@ func TestBdCmd_WithBeadsDir_OverridesInherited(t *testing.T) {
 }
 
 func TestBdCmd_WithBeadsDir_OverridesInheritedDoltTarget(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	beadsDir := filepath.Join(t.TempDir(), ".beads")
 	if err := os.MkdirAll(beadsDir, 0755); err != nil {
 		t.Fatalf("mkdir beads dir: %v", err)

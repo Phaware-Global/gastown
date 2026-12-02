@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/steveyegge/gastown/internal/lock"
 	"github.com/steveyegge/gastown/internal/mail"
 	"github.com/steveyegge/gastown/internal/nudge"
+	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/style"
 	"github.com/steveyegge/gastown/internal/telemetry"
 	"github.com/steveyegge/gastown/internal/witness"
@@ -214,6 +216,11 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 		ctx = cmd.Context()
 	}
 	defer func() {
+		// Flag help after the error would bury the failure.
+		var rolledBack *sessionRollbackError
+		if cmd != nil && errors.As(retErr, &rolledBack) {
+			cmd.SilenceUsage = true
+		}
 		bead, target := "", ""
 		if len(args) > 0 {
 			bead = args[0]
@@ -397,6 +404,8 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 				Merge:        slingMerge,
 				BaseBranch:   slingBaseBranch,
 				ResumeBranch: slingResumeBranch,
+				ReviewPR:     slingPR,
+				ReviewBranch: slingBranchOverride,
 				NoConvoy:     slingNoConvoy,
 				Owned:        slingOwned,
 				DryRun:       slingDryRun,
@@ -438,6 +447,8 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 			Merge:        slingMerge,
 			BaseBranch:   slingBaseBranch,
 			ResumeBranch: slingResumeBranch,
+			ReviewPR:     slingPR,
+			ReviewBranch: slingBranchOverride,
 			NoConvoy:     slingNoConvoy,
 			Owned:        slingOwned,
 			DryRun:       slingDryRun,
@@ -479,6 +490,8 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 				Merge:        slingMerge,
 				BaseBranch:   slingBaseBranch,
 				ResumeBranch: slingResumeBranch,
+				ReviewPR:     slingPR,
+				ReviewBranch: slingBranchOverride,
 				NoConvoy:     slingNoConvoy,
 				Owned:        slingOwned,
 				DryRun:       slingDryRun,
@@ -742,6 +755,8 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 		TownRoot:     townRoot,
 		BaseBranch:   slingBaseBranch,
 		ResumeBranch: slingResumeBranch,
+		TargetHoldsBead: (info.Status == "pinned" || info.Status == "hooked" || info.Status == "in_progress") &&
+			slingTargetIsHolder(target, info.Assignee),
 	})
 	if err != nil {
 		return err
@@ -767,6 +782,13 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	}
 	delayedDogInfo := resolved.DelayedDogInfo
 	newPolecatInfo := resolved.NewPolecatInfo
+	// A named polecat that was moved to a work branch but never got its session
+	// is returned to the idle pool, or it cannot be slung to again.
+	defer func() {
+		if retErr != nil && newPolecatInfo != nil && newPolecatInfo.Existing && !newPolecatInfo.SessionStarted() {
+			releaseNamedPolecatFn(townRoot, newPolecatInfo)
+		}
+	}()
 	isSelfSling := resolved.IsSelfSling
 	rollbackSpawnedPolecat := func(reason string) {
 		if newPolecatInfo == nil {
@@ -788,7 +810,7 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	// (gh#3602: gt sling --branch / --pr). Lets formulas tell the polecat it is
 	// resuming an existing PR instead of creating a fresh branch.
 	if slingResumeBranch != "" {
-		slingVars = append(slingVars, fmt.Sprintf("resume_branch=%s", slingResumeBranch))
+		slingVars = append(slingVars, polecat.ResumeBranchVar+slingResumeBranch)
 	}
 
 	// Cross-rig guard: prevent slinging beads to polecats in the wrong rig (gt-myecw).
@@ -806,6 +828,19 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 		fmt.Printf("%s Slinging formula %s on %s to %s...\n", style.Bold.Render("🎯"), formulaName, beadID, targetAgent)
 	} else {
 		fmt.Printf("%s Slinging %s to %s...\n", style.Bold.Render("🎯"), beadID, targetAgent)
+	}
+
+	reviewFix := isReviewFixSling(slingPR, slingBranchOverride, slingResumeBranch)
+	// restartInfo is set when a running polecat has to be restarted. It is not
+	// a spawn, so a failure must never roll back its worktree.
+	var restartInfo *SpawnedPolecatInfo
+	if reviewFix && newPolecatInfo == nil && !slingDryRun && isPolecatTarget(targetAgent) {
+		if isSelfSling {
+			return fmt.Errorf("cannot sling a review-fix to your own session: it has to restart with the trusted git hooks first")
+		}
+		if restartInfo, err = prepareReviewFixRestartFn(townRoot, targetAgent, beadID, slingForce); err != nil {
+			return fmt.Errorf("cannot restart %s with the trusted git hooks, not slinging: %w", targetAgent, err)
+		}
 	}
 
 	// Handle --force when bead is already hooked/in_progress: send shutdown to old polecat and unhook (GH#1380)
@@ -1015,6 +1050,23 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	}
 	defer assigneeUnlock()
 	hookDir := beads.ResolveHookDir(townRoot, beadID, hookWorkDir)
+	// Stop before the bead is hooked, so the old session never sees the work,
+	// and only once the steps before that have succeeded.
+	restartPending := false
+	if restartInfo != nil {
+		if err := stopPolecatForRestartFn(restartInfo); err != nil {
+			return fmt.Errorf("cannot restart %s with the trusted git hooks, not slinging: %w", targetAgent, err)
+		}
+		restartPending = true
+		defer func() { // a later failure must not leave the polecat without a session
+			if !restartPending {
+				return
+			}
+			if _, err := startPolecatSessionFn(restartInfo); err != nil {
+				style.PrintWarning("%s was stopped and could not be restarted: %v", targetAgent, err)
+			}
+		}()
+	}
 	if err := hookBeadWithRetryFn(beadID, targetAgent, hookDir); err != nil {
 		rollbackSpawnedPolecat("Hook failed")
 		return err
@@ -1066,7 +1118,23 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	)
 	fieldUpdates.ReviewPR = slingPR
 	fieldUpdates.ReviewBranch = slingBranchOverride
+	undoDispatch := func() {
+		if newPolecatInfo != nil {
+			rollbackSlingArtifactsFn(newPolecatInfo, beadID, hookWorkDir, "")
+		} else {
+			unhookSlungBeadFn(beadID, hookWorkDir)
+		}
+		if force && originalStatus == "pinned" {
+			restorePinnedBead(townRoot, beadID, originalAssignee)
+		}
+	}
 	if err := storeDispatchFields(townRoot, targetAgent, beadID, fieldUpdates); err != nil {
+		// A restart reads the review-fix off the bead: unrecorded, it would run
+		// the checkout's hooks.
+		if reviewFix && isPolecatTarget(targetAgent) {
+			undoDispatch()
+			return fmt.Errorf("recording the review-fix on %s: %w", beadID, err)
+		}
 		// Warn but don't fail - polecat will still complete work
 		fmt.Printf("%s Could not store fields in bead: %v\n", style.Dim.Render("Warning:"), err)
 	} else {
@@ -1095,15 +1163,28 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 	// This ensures polecat sees the molecule when gt prime runs on session start.
 	freshlySpawned := newPolecatInfo != nil
 	if freshlySpawned {
+		// The bead's review fields can fail to store; the session must still
+		// know it is working on another worker's PR branch.
+		newPolecatInfo.reviewFix = reviewFix
 		pane, err := startPolecatSessionFn(newPolecatInfo)
 		if err != nil {
 			// Rollback: session failed, clean up zombie artifacts (worktree, hooked bead).
 			// Without rollback, next sling attempt fails with "bead already hooked" (gt-jn40ft).
 			fmt.Printf("%s Session failed, rolling back spawned polecat %s...\n", style.Warning.Render("⚠"), newPolecatInfo.PolecatName)
 			rollbackSlingArtifactsFn(newPolecatInfo, beadID, hookWorkDir, "")
-			return fmt.Errorf("starting polecat session: %w", err)
+			return reportSessionRollback(newPolecatInfo.PolecatName, beadID, err)
 		}
 		targetPane = pane
+	}
+	if restartInfo != nil {
+		restartPending = false
+		pane, err := startPolecatSessionFn(restartInfo)
+		if err != nil {
+			undoDispatch()
+			return fmt.Errorf("restarting %s with the trusted git hooks (it is now stopped): %w", targetAgent, err)
+		}
+		targetPane = pane
+		freshlySpawned = true // the new session already got its startup nudge
 	}
 
 	// Try to inject the "start now" prompt (graceful if no tmux)
@@ -1192,6 +1273,25 @@ func checkCrossRigGuard(beadID, targetAgent, townRoot string) error {
 	}
 
 	return nil
+}
+
+// sessionRollbackError is a sling undone because the polecat's deferred session
+// start failed.
+type sessionRollbackError struct{ cause error }
+
+func (e *sessionRollbackError) Error() string {
+	return fmt.Sprintf("starting polecat session: %v", e.cause)
+}
+
+func (e *sessionRollbackError) Unwrap() error { return e.cause }
+
+// reportSessionRollback prints the closing line of a rolled-back sling and
+// returns its error. Call it after the rollback: the spawn success lines are
+// already on stdout, and this must be what stdout ends on.
+func reportSessionRollback(polecatName, beadID string, cause error) error {
+	fmt.Printf("%s SLING FAILED: %s was not dispatched; rollback of polecat %s attempted (see warnings above): %v\n",
+		style.ErrorPrefix, beadID, polecatName, cause)
+	return &sessionRollbackError{cause: cause}
 }
 
 // rollbackSlingArtifactsFn is a seam for tests. Production uses rollbackSlingArtifacts.
@@ -1296,6 +1396,15 @@ func resolvePRBranch(prNumber int) (string, error) {
 // This prevents zombie polecats that block subsequent sling attempts with "bead already hooked".
 // Cleanup is best-effort: each step logs warnings but continues to clean as much as possible.
 func rollbackSlingArtifacts(spawnInfo *SpawnedPolecatInfo, beadID, hookWorkDir, convoyID string) {
+	unhookSlungBead(beadID, hookWorkDir)
+
+	// 3. Clean up the spawned polecat (worktree, agent bead, convoy, etc.)
+	cleanupSpawnedPolecat(spawnInfo, spawnInfo.RigName, convoyID)
+}
+
+// unhookSlungBead burns beadID's attached molecules and reopens it unassigned,
+// so that it can be slung again.
+func unhookSlungBead(beadID, hookWorkDir string) {
 	townRoot, err := workspace.FindFromCwdOrError()
 
 	// 1. Burn any attached molecules from partial formula instantiation.
@@ -1333,7 +1442,4 @@ func rollbackSlingArtifacts(spawnInfo *SpawnedPolecatInfo, beadID, hookWorkDir, 
 			}
 		}
 	}
-
-	// 3. Clean up the spawned polecat (worktree, agent bead, convoy, etc.)
-	cleanupSpawnedPolecat(spawnInfo, spawnInfo.RigName, convoyID)
 }
