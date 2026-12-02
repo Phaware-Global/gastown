@@ -35,13 +35,20 @@ import (
 //
 // Expanding a literal name that is not secret stays allowed (echo $HOME).
 //
+// Process listings (ps, pgrep, pkill, launchctl procinfo) carry a narrower
+// claim: the guard blocks the common accidental forms of listing other
+// processes' environments. It judges the words as typed, so it is not a security
+// boundary: shell expansion, eval and scripts can get past it. A real boundary
+// has to be enforced somewhere other than a check on command text.
+//
 // Known limits, which are the residual risk:
 //
 //   - zsh flag delimiters that hide the name, e.g. ${(s:):)NAME}
 //   - command names, and arguments other than names and scripts, that are built
-//     at run time ($cmd, ps $flags)
+//     at run time ($cmd, pkill $flags)
 //   - values passed on through anything but a direct assignment: function
 //     arguments, loop variables, read, printf -v, files
+//   - launchctl print, which includes a service's configured environment
 //   - script files, programs in other languages, remote environments (ssh,
 //     docker exec), tmux show-environment and set -x tracing
 
@@ -57,7 +64,14 @@ not a safe substitute: a pattern that does not match prints everything.
 
 Blocked:
   - env, printenv, set, export, export -p, declare, typeset and readonly when
-    they list variables, and ps forms that show process environments (e, -E)
+    they list variables
+  - ps in any form but these: the options -A -a -x -c -r -m -f -l -j, -p PIDS,
+    -u and -U USERS, -o and -O FIELDS. So dashless BSD words (aux), long
+    options, any dash word holding e or E (-ef; use -Af) and fields naming the
+    environment are blocked
+  - ps with any argument built at run time ($VAR, $$, $(...), backticks, globs,
+    braces): look the PID up first and pass it as a literal
+  - ps run by xargs, parallel or find -exec, which add words to it
   - printenv, declare -p, typeset or export -p of a secret variable
   - any of these prints, or echo and printf, of an indirect expansion or
     nameref (${!name}, ${name@P}, zsh ${(P)name} and ${(e)name}, declare -n),
@@ -72,6 +86,10 @@ Blocked:
   - echo, printf or print of a secret variable, and heredocs or here-strings
     that print one, including through a variable assigned from it
   - reading /proc/<pid>/environ
+  - pgrep -a or --list-full, pgrep or pkill with -f and -l, pkill with -f and
+    -I, and launchctl procinfo. On macOS a process that rewrote its title
+    (Node's process.title) makes these forms of pgrep and pkill print that
+    process's environment
   - any pipeline that starts with one of these, whatever filters follow
   - echo or printf of a secret piped into a program, which cannot be told apart
     from a program that displays its input
@@ -80,15 +98,17 @@ A secret variable is an upper-case name containing TOKEN, SECRET, PASSWORD,
 PASSWD or CREDENTIAL, or ending in KEY or PAT as its own word (API_KEY,
 GITHUB_PAT).
 
-Allowed: listing names only (compgen -e, which is a bash builtin: from zsh run
+Allowed: pgrep -l (process names), pgrep -f (IDs), pkill -f, the ps forms
+not excluded above, listing names only (compgen -e, which is a bash builtin: from zsh run
 bash -c 'compgen -e'), presence checks (test -n "$VAR" && echo set,
 "${VAR:+set}", ${#VAR}), listing names or array keys by indirection
 (${!prefix*}, ${!array[@]}) and passing a secret to a program that uses it. Cutting
 env output down to names is blocked: the continuation lines of a multi-line value
 get through cut and awk.
 
-This is a check on ordinary shell commands, not a sandbox: a script in another
-language, or a command name built at run time, is not seen.
+For process listings the guard blocks the common accidental forms of listing
+other processes' environments. It is not a security boundary: it reads the
+command as typed, so shell expansion, eval and scripts can bypass it.
 
 The guard fails closed: an unreadable hook payload, an unterminated quote in a
 command that mentions the environment, and nesting too deep to follow are all
@@ -157,7 +177,7 @@ var (
 	procEnviron = regexp.MustCompile(`^/proc/(\$\([^)]*\)|\S)*environ$`)
 	// suspiciousText decides whether a command that cannot be parsed is
 	// refused.
-	suspiciousText = regexp.MustCompile(`\b(env|printenv|set|export|declare|typeset|readonly|environ)\b|\$\{?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|KEY|PAT)`)
+	suspiciousText = regexp.MustCompile(`\b(env|printenv|set|export|declare|typeset|readonly|environ|pgrep|pkill|procinfo)\b|\$\{?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|KEY|PAT)`)
 )
 
 func isSecretVarName(name string) bool {
@@ -174,6 +194,7 @@ func envDumpReason(command string) string {
 type envScan struct {
 	tainted  map[string]bool // variables assigned from a secret
 	namerefs map[string]bool // variables declared with -n
+	appended bool            // the command gets words from xargs or find
 }
 
 // secretRef returns the first secret variable w expands.
@@ -268,12 +289,19 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 		valueFlags, wrapper = envWrappers[name]
 	}
 	if wrapper && name != "env" {
+		if name == "xargs" {
+			defer func(was bool) { s.appended = was }(s.appended)
+			s.appended = true
+		}
 		for len(args) > 0 && strings.HasPrefix(args[0].text, "-") {
 			flag := args[0].text
 			if name == "command" && (flag == "-v" || flag == "-V") {
 				return ""
 			}
-			if valueFlags[flag] && len(args) > 1 {
+			// xargs also takes a cluster that ends in a value letter (-0n 1).
+			clustered := name == "xargs" && len(flag) > 2 && !strings.HasPrefix(flag, "--") &&
+				strings.Trim(flag[1:len(flag)-1], "0oprtx") == "" && valueFlags["-"+flag[len(flag)-1:]]
+			if (valueFlags[flag] || clustered) && len(args) > 1 {
 				args = args[1:]
 			}
 			args = args[1:]
@@ -301,9 +329,27 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 		}
 	case "export", "declare", "typeset", "readonly", "local":
 		return s.declare(name, args)
+	case "parallel":
+		// parallel takes its command as words or as one string.
+		if slices.ContainsFunc(args, func(a envWord) bool { return psInText.MatchString(a.text) }) {
+			return psAppendedReason
+		}
+	case "find":
+		return s.findExec(args, c, depth)
 	case "ps":
-		if psShowsEnvironment(args) {
-			return "this ps form prints process environments"
+		if s.appended {
+			return psAppendedReason
+		}
+		if !psAllowed(args) {
+			return "this ps form is not on the allowed list, since ps can print process environments. Allowed: " + psAllowedForms
+		}
+	case "pgrep", "pkill":
+		if pgrepShowsArguments(name, args) {
+			return "this " + name + " form can print other processes' arguments and environments (use pgrep -l name, or pgrep -f pattern for IDs)"
+		}
+	case "launchctl":
+		if len(args) > 0 && args[0].text == "procinfo" {
+			return "launchctl procinfo prints a process's environment"
 		}
 	case "echo", "printf", "print":
 		// Blocked even when piped on: the next program may display its input.
@@ -333,6 +379,33 @@ func (s *envScan) run(words []envWord, c envCommand, depth int) string {
 			text[i] = a.text
 		}
 		return s.script(strings.Join(text, " "), depth+1)
+	}
+	return ""
+}
+
+const psAppendedReason = "xargs, parallel and find -exec add words to ps that the guard cannot see (run ps by itself with literal PIDs)"
+
+// psInText matches ps standing as a word of a command string.
+var psInText = regexp.MustCompile(`(^|[\s;&|(/])ps($|[\s;&|)])`)
+
+// findExec judges the commands find runs, each of which gets file names added.
+func (s *envScan) findExec(args []envWord, c envCommand, depth int) string {
+	defer func(was bool) { s.appended = was }(s.appended)
+	s.appended = true
+	for i := 0; i < len(args); i++ {
+		switch args[i].text {
+		case "-exec", "-execdir", "-ok", "-okdir":
+		default:
+			continue
+		}
+		end := i + 1
+		for end < len(args) && args[end].text != ";" && args[end].text != "+" {
+			end++
+		}
+		if reason := s.run(args[i+1:end], c, depth); reason != "" {
+			return reason
+		}
+		i = end
 	}
 	return ""
 }
@@ -592,20 +665,135 @@ func (s *envScan) declare(builtin string, args []envWord) string {
 	return ""
 }
 
-// psShowsEnvironment reports macOS -E and the BSD-style e option.
-func psShowsEnvironment(args []envWord) bool {
+// ps is denied by default. These are the option letters that are accepted: the
+// ones that stand alone and the ones that take a value.
+const (
+	psFlags      = "Aaxcrmflj"
+	psValueFlags = "poOUu"
+)
+
+const psAllowedForms = "the options -A -a -x -c -r -m -f -l -j, -p PIDS, -u and -U USERS, " +
+	"-o and -O FIELDS (no environment fields); no dashless BSD words such as aux, " +
+	"no long options, no e or E anywhere in a dash word (use -A, not -e), and " +
+	"no $, backticks or other expansions (look the PID up first and type it)"
+
+var (
+	psPIDList  = regexp.MustCompile(`^[0-9]+([, ]+[0-9]+)*$`)
+	psUserList = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*([, ]+[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
+	// psFieldName is an output keyword, with the width procps accepts.
+	psFieldName = regexp.MustCompile(`^[%A-Za-z0-9_]*(:[0-9]+)?$`)
+	psEnvField  = regexp.MustCompile(`(?i)^env(iron(ment)?)?(:[0-9]+)?$`)
+)
+
+// psAllowed reports whether every word of a ps command, as typed, is literal and
+// is an accepted dash option or the value of one. A word built at run time is
+// refused wherever it stands, since an unquoted expansion can split into more
+// options. Anything else is refused, because ps reads a
+// dashless word as BSD options, where E prints process environments, even with
+// a PID attached (E1, eww$$). A dash word holding e or E is refused whole: -E
+// prints environments, and so does -e in legacy mode.
+//
+// This catches the common accidental forms of listing other processes'
+// environments. It is not a security boundary: shell expansion, eval and scripts
+// can bypass a check on typed words.
+func psAllowed(args []envWord) bool {
+	if slices.ContainsFunc(args, func(a envWord) bool { return a.dynamic || strings.ContainsAny(a.text, "$`") }) {
+		return false
+	}
+	for i := 0; i < len(args); i++ {
+		word := args[i].text
+		if len(word) < 2 || word[0] != '-' || strings.ContainsAny(word, "eE") {
+			return false
+		}
+		flags, value, letter := word[1:], args[i], byte(0)
+		if v := strings.IndexAny(flags, psValueFlags); v >= 0 {
+			flags, value.text, letter = flags[:v], flags[v+1:], flags[v]
+		}
+		if strings.Trim(flags, psFlags) != "" {
+			return false
+		}
+		if letter == 0 {
+			continue
+		}
+		if value.text == "" {
+			if i+1 == len(args) {
+				return false
+			}
+			i++
+			value = args[i]
+		}
+		if !psValueAllowed(letter, value) {
+			return false
+		}
+	}
+	return true
+}
+
+// psValueAllowed judges the literal value of a ps option.
+func psValueAllowed(letter byte, value envWord) bool {
+	switch {
+	case letter == 'o' || letter == 'O':
+		for _, field := range strings.FieldsFunc(value.text, func(r rune) bool { return strings.ContainsRune(", \t\n", r) }) {
+			name, _, _ := strings.Cut(field, "=")
+			if !psFieldName.MatchString(name) || psEnvField.MatchString(name) {
+				return false
+			}
+		}
+		return true
+	case letter == 'p':
+		return psPIDList.MatchString(value.text)
+	}
+	return psUserList.MatchString(value.text)
+}
+
+// signalOption matches a signal given as pkill's first argument, whose letters
+// are not options.
+var signalOption = regexp.MustCompile(`(?i)^-(SIG)?(HUP|INT|QUIT|ILL|TRAP|ABRT|EMT|FPE|KILL|BUS|SEGV|SYS|PIPE|ALRM|TERM|URG|STOP|TSTP|CONT|CHLD|TTIN|TTOU|IO|XCPU|XFSZ|VTALRM|PROF|WINCH|INFO|USR1|USR2)$`)
+
+// pgrepShowsArguments reports the pgrep and pkill forms that print full argument
+// lists: -l with -f, pkill -I with -f (the confirmation prompt), and pgrep -a or
+// --list-full (procps). On macOS -a means something else to pkill.
+func pgrepShowsArguments(name string, args []envWord) bool {
+	pkill := name == "pkill"
+	if pkill && len(args) > 0 && signalOption.MatchString(args[0].text) {
+		args = args[1:]
+	}
+	var full, long bool
 	for i := 0; i < len(args); i++ {
 		a := args[i].text
 		switch {
-		case slices.Contains([]string{"-o", "-O", "-p", "-u", "-U", "-g", "-G", "-t", "o", "p", "t", "U"}, a):
-			i++
-		case strings.HasPrefix(a, "-"):
-			if !strings.HasPrefix(a, "--") && strings.Contains(a, "E") {
-				return true
-			}
-		case strings.Contains(a, "e") && strings.Trim(a, "aAcCefghjlLmMrsSTuvwxX") == "":
+		case a == "--":
+			return full && long
+		case a == "--list-full":
 			return true
+		case a == "--full":
+			full = true
+		case a == "--list-name":
+			long = true
+		case strings.HasPrefix(a, "--") || !strings.HasPrefix(a, "-"):
+		default:
+		letters:
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'a':
+					if !pkill {
+						return true
+					}
+				case 'I':
+					long = long || pkill
+				case 'f':
+					full = true
+				case 'l':
+					long = true
+				case 'd', 'F', 'g', 'G', 'P', 's', 't', 'u', 'U':
+					// The rest of the word, or the next word, is the value.
+					if j == len(a)-1 {
+						i++
+					}
+					break letters
+				}
+			}
 		}
 	}
-	return false
+	return full && long
 }

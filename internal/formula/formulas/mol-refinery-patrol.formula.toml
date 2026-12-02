@@ -1803,7 +1803,8 @@ Assess whether this session should continue or hand off to a fresh one.
 
 1. **Process memory** — check your own RSS:
 ```bash
-ps -o rss= -p $$   # KB — divide by 1024 for MB
+echo $$                    # look up the PID first: ps refuses $ values
+ps -o rss= -p <that PID>   # KB — divide by 1024 for MB
 ```
 
 2. **Session age** — how long has this tmux session been running:
