@@ -93,6 +93,9 @@ func TestMatchesDoltServerStart(t *testing.T) {
 		"# " + strings.Repeat(`"$(`, 24) + "\nbd dolt start",
 		// A statement before a syntax error still runs.
 		"bd dolt start\n)",
+		// Text the parser rejects is judged by its words, not allowed: an unclosed
+		// quote may still hide a start the shell reads some other way.
+		"echo \"bd dolt start",
 		// Command substitution outside quotes, and in an assignment.
 		"echo $(bd dolt start)",
 		"x=$(dolt sql-server)",
@@ -161,8 +164,6 @@ func TestMatchesDoltServerStart(t *testing.T) {
 		"bd list --title dolt",
 		"dolt sql -q 'x' -- sql-server",
 		"echo x <<EOF\nbd dolt start\nEOF",
-		// Not valid shell: nothing runs, so nothing starts.
-		"echo \"bd dolt start",
 	}
 	for _, c := range allowed {
 		if reason := matchesDoltServerStart(c); reason != "" {
@@ -252,8 +253,8 @@ func TestMatchDoltServerStart_StopsWhenContextEnds(t *testing.T) {
 // start command hidden after the sequences is still found.
 func TestMatchesDoltServerStart_LinearOnUnclosedSequences(t *testing.T) {
 	cases := map[string]bool{
-		"echo " + strings.Repeat(`"$(`, 40) + "\nbd dolt start": false, // unterminated quote: nothing runs
-		"# " + strings.Repeat(`"$(`, 40) + "\nbd dolt start":    true,  // in a comment, so the next line runs
+		"echo " + strings.Repeat(`"$(`, 40) + "\nbd dolt start": true, // unparseable: judged by its text
+		"# " + strings.Repeat(`"$(`, 40) + "\nbd dolt start":    true, // in a comment, so the next line runs
 		"echo ok " + strings.Repeat(`"$(`, 40):                  false,
 	}
 	for command, wantBlocked := range cases {
@@ -321,5 +322,69 @@ func TestMatchesDoltServerStartWithin(t *testing.T) {
 	}
 	if reason, ok := matchesDoltServerStartWithin("gt dolt status", time.Second); !ok || reason != "" {
 		t.Errorf("benign: reason=%q ok=%v, want allowed", reason, ok)
+	}
+}
+
+// A matcher that overruns its budget has no verdict, so the command is judged by
+// its text: a start is refused and an unrelated command is not.
+func TestJudgeCommand_OverrunFallsBackToText(t *testing.T) {
+	stuck := func(ctx context.Context, _ string) string {
+		<-ctx.Done()
+		return ""
+	}
+	for command, wantBlocked := range map[string]bool{
+		"bd dolt start":                         true,
+		"echo hi && nohup dolt sql-server &":    true,
+		"gt dolt status":                        false,
+		"gt mail send mayor/ -s 'dolt is down'": false,
+	} {
+		reason, ok := judgeCommand(command, 10*time.Millisecond, stuck)
+		if ok {
+			t.Errorf("%q: ok=true, want the budget reported as overrun", command)
+		}
+		if blocked := reason != ""; blocked != wantBlocked {
+			t.Errorf("%q: blocked=%v (%q), want %v", command, blocked, reason, wantBlocked)
+		}
+	}
+}
+
+// A command far larger than the budget can parse in is still refused when it
+// holds a start, and the verdict arrives promptly either way.
+func TestMatchesDoltServerStartWithin_HugeCommandWithStart(t *testing.T) {
+	command := strings.Repeat("echo 'padding line for the parser'\n", 60000) + "bd dolt start"
+	start := time.Now()
+	reason, _ := matchesDoltServerStartWithin(command, doltStartMatchBudget)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("took %v, want a prompt verdict", elapsed)
+	}
+	if reason == "" {
+		t.Errorf("%d-byte command ending in bd dolt start was allowed", len(command))
+	}
+	if reason, _ := matchesDoltServerStartWithin(strings.Repeat("echo 'padding line for the parser'\n", 60000), doltStartMatchBudget); reason != "" {
+		t.Errorf("huge benign command blocked: %s", reason)
+	}
+}
+
+// The text fallback reads words, whatever the quoting or layout.
+func TestTextDoltStart(t *testing.T) {
+	blocked := []string{
+		"bd dolt start", "bd dolt restart", "dolt sql-server", "x; dolt --data-dir=. sql-server",
+		"'bd' \"dolt\" 'start'", "bd\ndolt\nstart", "bd --db /x dolt start", "/usr/bin/bd dolt start",
+		"bd list; gt dolt start",
+	}
+	for _, c := range blocked {
+		if textDoltStart(c) == "" {
+			t.Errorf("text %q allowed, want refused", c)
+		}
+	}
+	allowed := []string{
+		"", "gt dolt status", "dolt status", "dolt sql -q 'select 1'", "bd dolt status", "dolt start",
+		"sql-server", "start dolt bd", "bd start dolt", "dolt-sql-server", "bd dolt starting", "Bd Dolt Start",
+		"dolt_start", "bd; echo start",
+	}
+	for _, c := range allowed {
+		if reason := textDoltStart(c); reason != "" {
+			t.Errorf("text %q refused (%s), want allowed", c, reason)
+		}
 	}
 }

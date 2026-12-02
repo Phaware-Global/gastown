@@ -49,8 +49,7 @@ func runTapGuardDoltStart(cmd *cobra.Command, args []string) error {
 	}
 	reason, ok := matchesDoltServerStartWithin(command, doltStartMatchBudget)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "[gastown] dolt-start guard timed out after %v (command allowed)\n", doltStartMatchBudget)
-		return nil
+		fmt.Fprintf(os.Stderr, "[gastown] dolt-start guard ran past %v; judged the command by its text\n", doltStartMatchBudget)
 	}
 	if reason != "" {
 		printDoltStartBlock(reason, command)
@@ -61,15 +60,27 @@ func runTapGuardDoltStart(cmd *cobra.Command, args []string) error {
 
 // doltStartMatchBudget bounds the matcher so a guard bug can never freeze an
 // agent: this guard runs in front of every agent command. The parse is linear,
-// so real input finishes in microseconds; a matcher that overruns fails open,
-// like the guard's other error paths, with a warning on stderr.
+// so real input finishes in microseconds. A matcher that overruns has no verdict,
+// and a guard must not allow what it could not judge, so the command is judged
+// by its text instead (textDoltStart), which is linear and needs no deadline.
 const doltStartMatchBudget = 200 * time.Millisecond
 
-// matchesDoltServerStartWithin runs matchDoltServerStart for at most budget.
+// matchesDoltServerStartWithin judges command with matchDoltServerStart for at
+// most budget. ok is false when the budget ran out: reason is then the verdict
+// of the text fallback.
 func matchesDoltServerStartWithin(command string, budget time.Duration) (reason string, ok bool) {
-	return judgeWithin(budget, func(ctx context.Context) string {
-		return matchDoltServerStart(ctx, command)
+	return judgeCommand(command, budget, matchDoltServerStart)
+}
+
+// judgeCommand is matchesDoltServerStartWithin with the matcher injected.
+func judgeCommand(command string, budget time.Duration, match func(context.Context, string) string) (reason string, ok bool) {
+	reason, ok = judgeWithin(budget, func(ctx context.Context) string {
+		return match(ctx, command)
 	})
+	if !ok {
+		return textDoltStart(command), false
+	}
+	return reason, true
 }
 
 // judgeWithin runs match, which must stop soon after its context ends, and
