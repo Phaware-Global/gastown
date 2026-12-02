@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/rig"
 )
@@ -324,6 +325,7 @@ func TestWaitForDoltReady_ServerListening(t *testing.T) {
 }
 
 func TestWaitForDoltReady_GracefulDegradation(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Verify that waitForDoltReady doesn't panic or error when Dolt is unreachable.
 	// The wrapper should log a warning and continue (graceful degradation).
 	// Uses a town root with no server metadata so it returns immediately.
@@ -357,6 +359,7 @@ func TestWaitForDoltReady_GracefulDegradation(t *testing.T) {
 }
 
 func TestWaitForDoltReady_WrapperTimesOutAndContinues(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	// Verify the wrapper's error handling path: WaitForReady returns an error
 	// but the wrapper logs a warning and continues (doesn't panic or propagate).
 	// We test WaitForReady directly with a short timeout to verify the error,

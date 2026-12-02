@@ -28,6 +28,10 @@ const (
 	HeartbeatStuck HeartbeatState = "stuck"
 )
 
+// SpawnHeartbeatContext marks the heartbeat the spawner writes once startup
+// waits end. It says nothing about whether the agent got past startup.
+const SpawnHeartbeatContext = "spawn"
+
 // SessionHeartbeat represents a polecat session's heartbeat file.
 // v1: timestamp only. v2 (gt-3vr5): adds agent-reported state, context, and bead.
 type SessionHeartbeat struct {

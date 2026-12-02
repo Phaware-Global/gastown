@@ -13,10 +13,12 @@ import (
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/deps"
+	"github.com/steveyegge/gastown/internal/doltport"
 	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
 func TestBuildBdInitArgs_AlwaysIncludesServerPortWithoutReinit(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townDir := t.TempDir()
 	t.Setenv("GT_DOLT_PORT", "")
 	t.Setenv("BEADS_DOLT_PORT", "")
@@ -43,6 +45,7 @@ func TestBuildBdInitArgs_AlwaysIncludesServerPortWithoutReinit(t *testing.T) {
 }
 
 func TestBuildBdInitArgs_RespectsGTDoltPortEnv(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townDir := t.TempDir()
 
 	t.Setenv("GT_DOLT_PORT", "4400")
@@ -55,6 +58,7 @@ func TestBuildBdInitArgs_RespectsGTDoltPortEnv(t *testing.T) {
 }
 
 func TestBuildBdInitArgs_ConfigYAMLTakesPrecedence(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	townDir := t.TempDir()
 	doltDataDir := filepath.Join(townDir, ".dolt-data")
 	if err := os.MkdirAll(doltDataDir, 0755); err != nil {
@@ -163,6 +167,7 @@ func TestEnsureBeadsConfigYAML_AddsMissingIssuePrefixKey(t *testing.T) {
 }
 
 func TestInstallFailsBeforeMutationWhenDoltMissing(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	tmpDir := t.TempDir()
 	hqPath := filepath.Join(tmpDir, "missing-dolt-hq")
 	gtBinary := buildGT(t)
@@ -187,6 +192,7 @@ func TestInstallFailsBeforeMutationWhenDoltMissing(t *testing.T) {
 }
 
 func TestInstallNoBeadsAllowsMissingDolt(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	tmpDir := t.TempDir()
 	hqPath := filepath.Join(tmpDir, "no-beads-hq")
 	gtBinary := buildGT(t)
@@ -209,6 +215,7 @@ func TestInstallNoBeadsAllowsMissingDolt(t *testing.T) {
 }
 
 func TestInstallFailsBeforeMutationWhenDoltPortOccupiedByNonDolt(t *testing.T) {
+	t.Setenv(doltport.ForceEnv, "") // asserts another port source
 	ln := listenAndHoldTCP(t)
 	tmpDir := t.TempDir()
 	hqPath := filepath.Join(tmpDir, "port-conflict-hq")

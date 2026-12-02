@@ -260,14 +260,20 @@ When the review is posted:
 - **Never** `gt refinery pr *`. You don't drive the refinery.
 - **Never** resolve review threads — that belongs to the authoring polecat.
 
-## Never Execute PR Code
+## Running PR Code
 
 A PR checkout is someone else's code on this host, next to your GitHub token.
-Read it; never run it.
+Run its tests and builds only through `{{ cmd }} reviewer exec`, which gives them
+no secrets, a private HOME and no Dolt server:
 
-- **Never** run package installs or lifecycle scripts in a PR checkout
-  (`npm`/`yarn`/`pnpm install`, `prepare`, `postinstall`, or the like).
-- **Never** run `make` targets, builds, tests or scripts from the PR.
+    {{ cmd }} reviewer exec -- go -C "$PWD" test ./...
+
+- **Never** run a test or build outright, without the wrapper.
+- **Never** run package installs, lifecycle scripts (`npm`/`yarn`/`pnpm install`,
+  `prepare`, `postinstall`, or the like), `make` targets or scripts from the PR,
+  wrapped or not.
+- The wrapper guards against accidents, not hostile code. Read a diff before you
+  run it, and do not run one that reaches for credentials or the town.
 - Git hooks are disabled in your session. **Never** re-enable them (do not unset
   `GIT_CONFIG_*` or pass `-c core.hooksPath=...`).
 

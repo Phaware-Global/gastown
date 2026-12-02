@@ -34,6 +34,9 @@ func (LocalBackend) WrapCommand(_ Endpoint, agentArgv []string, _ map[string]str
 // Teardown is a no-op: there is nothing to release on the host.
 func (LocalBackend) Teardown(context.Context, Endpoint) error { return nil }
 
+// Release is a no-op, like Teardown.
+func (LocalBackend) Release(context.Context, Endpoint) error { return nil }
+
 // Discover returns nothing: local polecats are tracked by tmux sessions, not
 // provider-side state.
 func (LocalBackend) Discover(context.Context, IdentityTags) ([]Endpoint, error) {
