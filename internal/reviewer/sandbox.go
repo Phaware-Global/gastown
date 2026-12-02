@@ -370,26 +370,26 @@ func RunSandbox(opts SandboxOptions, command []string, stdout, stderr io.Writer)
 		remove()
 		grace = time.After(killGrace)
 	}
-	kill := func() (int, error) {
+	kill := func() int {
 		_ = c.Process.Kill()
 		select { // the copying of output ends with the process
 		case <-done:
 		case <-time.After(c.WaitDelay + time.Second):
 		}
-		return stopped, nil
+		return stopped
 	}
 	for {
 		select {
 		case sig := <-signals:
 			if stopped != 0 {
-				return kill()
+				return kill(), nil
 			}
 			stop(128 + int(sig.(syscall.Signal)))
 		case <-timer.C:
 			fmt.Fprintf(tail, "gt reviewer exec: sandbox timed out after %s\n", timeout)
 			stop(124)
 		case <-grace:
-			return kill()
+			return kill(), nil
 		case err := <-done:
 			var exit *exec.ExitError
 			code := 0
