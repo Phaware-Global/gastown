@@ -57,7 +57,7 @@ func storeDispatchFields(townRoot, targetAgent, beadID string, updates beadField
 	if err := recordReviewDispatch(townRoot, targetAgent, beadID, updates.ReviewPR, updates.ReviewBranch); err != nil {
 		style.PrintWarning("could not record the review dispatch (a remote polecat's fix will not be published): %v", err)
 	}
-	return storeFieldsInBead(beadID, updates)
+	return storeFieldsInBeadFn(beadID, updates)
 }
 
 // recordReviewDispatch revokes every earlier grant for the bead and for the
