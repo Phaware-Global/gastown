@@ -25,7 +25,9 @@ interpreters, not every way of running code.
 "gt reviewer exec" is allowed when what it wraps is a test or build named
 directly: go test, build or vet; cargo test or build; pytest; and the test and
 build scripts of npm, pnpm, yarn and bun. Installs, make, shells and scripts
-stay blocked, wrapped or not.
+stay blocked, wrapped or not. It must be the first word of the command line: an
+assignment, wrapper or earlier statement before it, or a word that the shell may
+drop or expand before the subcommand, is refused.
 
 Reads the tool input from stdin in the Claude Code hook protocol.
 
@@ -95,17 +97,15 @@ func globalFlag(tool, flag string) (known, valueFollows bool) {
 	return flags[flag], flags[flag]
 }
 
-// execEnvName matches the variables that change which program or library a
-// command loads, or how gt itself behaves.
-var execEnvName = regexp.MustCompile(`^(PATH|LD_.*|DYLD_.*|BASH_ENV|ENV|GT_.*)$`)
-
-// setsExecEnv reports whether any of the words before a command is an
-// assignment to such a variable. They include env and timeout prefixes.
-func setsExecEnv(prefix []string) bool {
-	return slices.ContainsFunc(prefix, func(w string) bool {
-		m := shellAssignment.FindStringSubmatch(w)
-		return m != nil && execEnvName.MatchString(m[1])
-	})
+// unreadableWord reports whether the shell may drop, split or expand w, so that
+// the words after it are not where the guard reads them. It is true of an empty
+// word, a substitution, a parameter, and glob or brace characters. $PWD is
+// always set, so it is the one word of this kind that is read as it stands.
+func unreadableWord(w string) bool {
+	if w == "$PWD" || w == "${PWD}" {
+		return false
+	}
+	return w == "" || strings.ContainsAny(w, "$`*?[{}")
 }
 
 // wrappedSubcommands are the subcommands of each tool that "gt reviewer exec"
@@ -145,6 +145,9 @@ func mayWrap(argv []string) bool {
 	want := 1 // the subcommand, and the script name after "run"
 	for i := 0; i < len(args) && len(positional) < want; i++ {
 		a := args[i]
+		if unreadableWord(a) {
+			return false
+		}
 		if !strings.HasPrefix(a, "-") {
 			positional = append(positional, a)
 			if runsScripts && len(positional) == 1 && a == "run" {
@@ -158,6 +161,9 @@ func mayWrap(argv []string) bool {
 		}
 		if valueFollows {
 			i++
+			if i < len(args) && unreadableWord(args[i]) {
+				return false
+			}
 		}
 	}
 	if len(positional) < want {
@@ -219,6 +225,7 @@ func prCodeInTokens(tokens []shellToken, depth int) (string, bool) {
 	}
 	var (
 		words []string
+		start int     // index of the current command's first word
 		stdin *string // text the current command is fed
 		fed   bool    // the current command reads a pipe or a file
 		op    string  // redirect operator awaiting its target
@@ -238,7 +245,9 @@ func prCodeInTokens(tokens []shellToken, depth int) (string, bool) {
 		case tok.op && (tok.text == opWrite || tok.text == opRedirect || tok.text == opHereString):
 			op = tok.text
 		case end || tok.op:
-			if what, found := prCodeInCommand(words, stdin, fed, depth); found {
+			// Anything before the command line's first word may change what that
+			// word runs, so only a command that starts the line is the first.
+			if what, found := prCodeInCommand(words, stdin, fed, depth, depth == 0 && start == 0); found {
 				return what, true
 			}
 			// A pipe carries over the line breaks that may follow it.
@@ -246,7 +255,7 @@ func prCodeInTokens(tokens []shellToken, depth int) (string, bool) {
 				fed = tok.text == "|"
 			}
 			words, stdin, op = nil, nil, ""
-		case tok.text == "":
+		case tok.text == "" && tok.sub != nil: // carries the commands of a substitution
 		case op != "":
 			switch op {
 			case opHereString:
@@ -257,6 +266,9 @@ func prCodeInTokens(tokens []shellToken, depth int) (string, bool) {
 			}
 			op = ""
 		default:
+			if len(words) == 0 {
+				start = i
+			}
 			words = append(words, tok.text)
 		}
 	}
@@ -264,8 +276,9 @@ func prCodeInTokens(tokens []shellToken, depth int) (string, bool) {
 }
 
 // prCodeInCommand checks one simple command, fed stdin if non-nil or else a
-// pipe or file if fed.
-func prCodeInCommand(words []string, stdin *string, fed bool, depth int) (string, bool) {
+// pipe or file if fed. first is whether it is the first word of the whole
+// command line.
+func prCodeInCommand(words []string, stdin *string, fed bool, depth int, first bool) (string, bool) {
 	nested := func(text string) (string, bool) { return prCodeInText(text, depth+1) }
 	if line, ok := envString(words); ok {
 		return nested(line)
@@ -276,12 +289,15 @@ func prCodeInCommand(words []string, stdin *string, fed bool, depth int) (string
 		return "", false
 	}
 	if wrapped, ok := reviewerExecArgs(name, args); ok {
-		// Only the gt on PATH is the wrapper: ./gt may be a file from the PR.
+		// The wrapper is only the gt that the shell finds on PATH, and the
+		// assignments, wrappers and earlier statements that can change PATH or
+		// what the shell loads make that gt a file from the PR. So gt must be the
+		// first word of the line, and no other prefix is allowed. ./gt is not it.
 		program := len(words) - len(args) - 1
-		if words[program] == name && !setsExecEnv(words[:program]) && mayWrap(wrapped) {
+		if first && program == 0 && words[0] == name && mayWrap(wrapped) {
 			return "", false
 		}
-		return "gt reviewer exec with something other than a test or build", true
+		return "gt reviewer exec that is not the first word of the command, or that wraps something other than a test or build", true
 	}
 	if name == "eval" {
 		return nested(strings.Join(args, " "))
@@ -323,11 +339,19 @@ func prCodeInCommand(words []string, stdin *string, fed bool, depth int) (string
 	if subcommands == nil {
 		return name, true
 	}
+	// A word the shell may drop or split could shift the subcommand, so the
+	// words up to it must be readable.
+	unclear := name + " with a word the shell may drop or expand"
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
+		case unreadableWord(a):
+			return unclear, true
 		case strings.HasPrefix(a, "-"):
 			if _, valueFollows := globalFlag(name, a); valueFollows {
 				i++
+				if i < len(args) && unreadableWord(args[i]) {
+					return unclear, true
+				}
 			}
 		case slices.Contains(subcommands, a):
 			return name + " " + a, true

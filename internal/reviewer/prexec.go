@@ -59,11 +59,9 @@ const CheckoutEnv = "GT_PR_CHECKOUT"
 // port, gt and bd fall back to the production server's.
 const deadDoltPort = "1"
 
-// prCommandEnv returns the environment of a PR command: the allowed part of
-// environ, less anything secret by name (see config.IsSecretEnvName, given
-// configured), with HOME, gh's configuration, the working directory and tmux in
-// privateDir, and Dolt at a port nothing listens on.
-func prCommandEnv(environ, configured []string, privateDir, checkout string) []string {
+// allowedEnv returns the part of environ that a PR command may inherit: the
+// prEnvNames, less anything secret by name or carrying credentials in a URL.
+func allowedEnv(environ, configured []string) []string {
 	var env []string
 	for _, entry := range environ {
 		name, value, _ := strings.Cut(entry, "=")
@@ -76,6 +74,15 @@ func prCommandEnv(environ, configured []string, privateDir, checkout string) []s
 			env = append(env, entry)
 		}
 	}
+	return env
+}
+
+// prCommandEnv returns the environment of a PR command: the allowed part of
+// environ, less anything secret by name (see config.IsSecretEnvName, given
+// configured), with HOME, gh's configuration, the working directory and tmux in
+// privateDir, and Dolt at a port nothing listens on.
+func prCommandEnv(environ, configured []string, privateDir, checkout string) []string {
+	env := allowedEnv(environ, configured)
 	home := filepath.Join(privateDir, privateHome)
 	return append(env,
 		"HOME="+home,
@@ -102,10 +109,15 @@ func prCommandEnv(environ, configured []string, privateDir, checkout string) []s
 // withGoEnv returns environ with goEnvNames set to what go uses now, and the
 // toolchain in use first on PATH: a version manager's "go" shim finds it through
 // HOME. Without a working go there is nothing to preserve.
-func withGoEnv(environ []string, dir string) []string {
+//
+// go runs with the scrubbed environment, not environ: the caller's GOTOOLCHAIN,
+// GOPROXY or GOENV must not make it fetch and run a toolchain with the caller's
+// secrets in its environment. Only the variables that tell it where its
+// settings file is, and GOTOOLCHAIN=local, are added.
+func withGoEnv(environ, configured []string, dir string) []string {
 	args := append([]string{"env", "-json", "GOROOT"}, goEnvNames...)
 	c := exec.Command("go", args...) //nolint:gosec // fixed arguments
-	c.Dir, c.Env = dir, environ
+	c.Dir, c.Env = dir, goProbeEnv(environ, configured)
 	out, err := c.Output()
 	var values map[string]string
 	if err != nil || json.Unmarshal(out, &values) != nil {
@@ -126,6 +138,24 @@ func withGoEnv(environ []string, dir string) []string {
 		}
 	}
 	return env
+}
+
+// goProbeEnv is the environment that "go env" runs in.
+func goProbeEnv(environ, configured []string) []string {
+	var env []string
+	for _, entry := range allowedEnv(environ, configured) {
+		// Neither is needed to report settings, and a proxy is where a fetch goes.
+		if name, _, _ := strings.Cut(entry, "="); name != "GOTOOLCHAIN" && name != "GOPROXY" {
+			env = append(env, entry)
+		}
+	}
+	for _, entry := range environ {
+		name, _, _ := strings.Cut(entry, "=")
+		if slices.Contains([]string{"HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"}, name) {
+			env = append(env, entry)
+		}
+	}
+	return append(env, "GOTOOLCHAIN=local")
 }
 
 // programPath returns the file to run for name. A bare name is looked up on the
@@ -189,7 +219,7 @@ func RunPRCommand(argv, configured []string, stdin io.Reader, stdout, stderr io.
 		}
 	}
 
-	env := prCommandEnv(withGoEnv(os.Environ(), privateDir), configured, privateDir, checkout)
+	env := prCommandEnv(withGoEnv(os.Environ(), configured, privateDir), configured, privateDir, checkout)
 	program, err := programPath(argv[0], env, checkout)
 	if err != nil {
 		return 0, err

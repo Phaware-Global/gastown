@@ -58,7 +58,7 @@ func TestPRCommandKeepsPrivateModuleSettings(t *testing.T) {
 		`echo '{"GOPRIVATE":"a.example","GONOPROXY":"b.example","GONOSUMDB":"c.example","GOINSECURE":"d.example"}'`)
 	t.Setenv("PATH", bin)
 
-	env := prCommandEnv(withGoEnv([]string{"PATH=/usr/bin"}, bin), nil, bin, "/checkout")
+	env := prCommandEnv(withGoEnv([]string{"PATH=/usr/bin"}, nil, bin), nil, bin, "/checkout")
 	for _, want := range []string{"GOPRIVATE=a.example", "GONOPROXY=b.example", "GONOSUMDB=c.example", "GOINSECURE=d.example"} {
 		if !slices.Contains(env, want) {
 			t.Errorf("%s is missing", want)
@@ -77,7 +77,7 @@ func TestWithGoEnvKeepsTheToolchainInUse(t *testing.T) {
 	t.Setenv("PATH", bin)
 
 	got := map[string]string{}
-	for _, entry := range prCommandEnv(withGoEnv([]string{"PATH=/usr/bin"}, bin), nil, bin, "/checkout") {
+	for _, entry := range prCommandEnv(withGoEnv([]string{"PATH=/usr/bin"}, nil, bin), nil, bin, "/checkout") {
 		name, value, _ := strings.Cut(entry, "=")
 		got[name] = value
 	}
@@ -86,5 +86,36 @@ func TestWithGoEnvKeepsTheToolchainInUse(t *testing.T) {
 	}
 	if got["GOPATH"] != "/real/go" {
 		t.Errorf("GOPATH = %q, want /real/go", got["GOPATH"])
+	}
+}
+
+// "go env" must not see the caller's secrets or its settings that name a
+// toolchain to fetch: GOTOOLCHAIN=go1.99 or GOPROXY would fetch and run one
+// with the token in its environment, and GOENV would read a settings file of
+// the caller's choosing.
+func TestWithGoEnvProbesGoWithAScrubbedEnvironment(t *testing.T) {
+	bin, seen := t.TempDir(), filepath.Join(t.TempDir(), "env")
+	writeScript(t, filepath.Join(bin, "go"), `/usr/bin/env > `+seen+`; echo '{}'`)
+	t.Setenv("PATH", bin)
+
+	withGoEnv([]string{
+		"PATH=" + bin, "HOME=/real/home",
+		"GOTOOLCHAIN=go1.99.0", "GOPROXY=file:///x", "GOENV=./go.env", "GITHUB_TOKEN=secret",
+	}, nil, bin)
+
+	data, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	for _, want := range []string{"HOME=/real/home\n", "GOTOOLCHAIN=local\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("go env ran without %q", want)
+		}
+	}
+	for _, unwanted := range []string{"go1.99.0", "GOPROXY=", "GOENV=", "GITHUB_TOKEN", "secret"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("go env ran with %q in its environment", unwanted)
+		}
 	}
 }

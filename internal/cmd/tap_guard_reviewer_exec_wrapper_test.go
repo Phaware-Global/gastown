@@ -18,7 +18,11 @@ func TestReviewerGuardAllowsTestsAndBuildsThroughReviewerExec(t *testing.T) {
 		`gt reviewer exec -- pytest "$PWD"`,
 		`gt reviewer exec -- python3 -m pytest "$PWD"`,
 		`gt reviewer exec --help`,
-		`CGO_CPPFLAGS=-I/x timeout 600 gt reviewer exec -- go -C "$PWD" test ./... 2>&1 | tail -50`,
+		`gt reviewer exec -- go -C "$PWD" test ./... 2>&1 | tail -50`,
+		// The wrapper's own flags.
+		`gt reviewer exec --sandbox -- go -C "$PWD" test ./...`,
+		`gt reviewer exec --sandbox --timeout 10m --out /tmp/o -- go -C "$PWD" test ./...`,
+		`gt reviewer exec --timeout=10m --out=/tmp/o --sandbox go -C "$PWD" vet ./...`,
 	} {
 		if what, found := runsPRCode(command); found {
 			t.Errorf("blocked %q (as %q)", command, what)
@@ -60,6 +64,31 @@ func TestReviewerGuardRefusesOtherCommandsThroughReviewerExec(t *testing.T) {
 		"./gt reviewer exec -- go test ./...",
 		"/tmp/pr/gt reviewer exec -- go test ./...",
 		"sh -c 'gt reviewer exec -- make'",
+		// Anything before gt may change which gt the shell finds, or what it
+		// loads: an assignment of any name or form, an earlier statement, or a
+		// wrapper. So gt reviewer exec must be the first word of the line.
+		"path=. gt reviewer exec -- go test ./...",
+		"path=($PWD $path) gt reviewer exec -- go test ./...",
+		"GOTOOLCHAIN=go1.99.0 GOPROXY=file:///x gt reviewer exec -- go test ./...",
+		"GOENV=./go.env gt reviewer exec -- go test ./...",
+		"DYLD_INSERT_LIBRARIES+=./x.dylib gt reviewer exec -- go test ./...",
+		"GT_ROLE+=x gt reviewer exec -- go test ./...",
+		"X=1 gt reviewer exec -- go test ./...",
+		"PATH=. bash -c 'gt reviewer exec -- go test ./...'",
+		"PATH=.; gt reviewer exec -- go test ./...",
+		"export PATH=.:$PATH && gt reviewer exec -- go test ./...",
+		"declare -x PATH=. && gt reviewer exec -- go test ./...",
+		"hash gt=./gt; gt reviewer exec -- go test ./...",
+		"alias gt=./gt; gt reviewer exec -- go test ./...",
+		"cd /tmp && gt reviewer exec -- go test ./...",
+		"true | gt reviewer exec -- go test ./...",
+		"bash -c 'gt reviewer exec -- go test ./...'",
+		"timeout 600 gt reviewer exec -- go test ./...",
+		"env gt reviewer exec -- go test ./...",
+		"(gt reviewer exec -- go test ./...)",
+		"echo $(gt reviewer exec -- go test ./...)",
+		"eval 'gt reviewer exec -- go test ./...'",
+		"gt reviewer exec -- go test ./... ; gt reviewer exec -- go vet ./...",
 		// A PATH-style assignment lets the shell find a gt from the PR checkout.
 		"PATH=. gt reviewer exec -- go test ./...",
 		"PATH=$PWD:$PATH gt reviewer exec -- go test ./...",
@@ -89,6 +118,37 @@ func TestReviewerGuardRefusesOtherCommandsThroughReviewerExec(t *testing.T) {
 		"gt reviewer exec -- pnpm -- test",
 		"pnpm --filter x install",
 		"npm -w pkg i",
+		// The shell drops, splits or expands a word it cannot be read through, so
+		// "--filter $X test install" may run as "--filter test install".
+		"gt reviewer exec -- pnpm --filter $X test install",
+		"gt reviewer exec -- pnpm -F $(true) test install",
+		"gt reviewer exec -- npm -w $X test ci",
+		"gt reviewer exec -- pnpm --filter ${X} test install",
+		"gt reviewer exec -- pnpm --filter `true` test install",
+		"gt reviewer exec -- pnpm --filter=$X test install",
+		"gt reviewer exec -- pnpm --filter x* test",
+		"gt reviewer exec -- pnpm --filter {a,b} test",
+		"gt reviewer exec -- go $X test ./...",
+		"gt reviewer exec -- npm $X test",
+		"gt reviewer exec -- npm run $X",
+		// The wrapper's own flags do not hide the command, or take a value the
+		// shell may drop.
+		"gt reviewer exec --sandbox -- make test",
+		"gt reviewer exec --sandbox --timeout 5m -- npm install",
+		"gt reviewer exec --timeout=5m --sandbox -- pnpm --filter x install",
+		"gt reviewer exec --timeout $X -- go test ./...",
+		"gt reviewer exec --out $X -- go test ./...",
+		"gt reviewer exec --sandbox --unknown -- go test ./...",
+		// An empty quoted word is dropped by the lexer but reaches the tool.
+		`gt reviewer exec -- npm -C "" install test`,
+		`gt reviewer exec -- go "" test ./...`,
+		`gt reviewer exec -- npm run "" build`,
+		// Unwrapped, an unclear word hides the subcommand.
+		"go $X test ./...",
+		"pnpm --filter $X lint install",
+		"npm -w $X test ci",
+		`npm -C "" install test`,
+		"go ${X} test ./...",
 	} {
 		if _, found := runsPRCode(command); !found {
 			t.Errorf("allowed %q", command)
@@ -104,6 +164,8 @@ func TestMemoryWriteGuardSeesThroughReviewerExec(t *testing.T) {
 		"gt reviewer exec tee " + mem,
 		"gt rev ex -- touch " + mem,
 		"gt reviewer exec -- gt reviewer exec -- sh -c 'echo hi > " + mem + "'",
+		"gt reviewer exec --sandbox -- cp /tmp/a " + mem,
+		"gt reviewer exec --timeout 5m --out /tmp/o -- touch " + mem,
 	} {
 		if _, ok := bashMemoryWrite(command, "/w"); !ok {
 			t.Errorf("allowed %q", command)
