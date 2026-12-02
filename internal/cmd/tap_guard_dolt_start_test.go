@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"encoding/json"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,6 +47,58 @@ func TestMatchesDoltServerStart(t *testing.T) {
 		`bd --db "/x/.beads" dolt start`,
 		`echo 'it'"'"'s' ; bd dolt start`,
 		"bd create --title \"x\"\nbd dolt start",
+		// Here-strings and arithmetic << are not heredocs: the lines after
+		// them still run.
+		"cat <<< hello\nbd dolt start",
+		"echo $((1 << 2))\nbd dolt start",
+		"x=$((1<<3)); bd dolt start",
+		"read -r x <<<\"$y\"\ndolt sql-server",
+		// Compound-command and wrapper prefixes.
+		"if bd dolt start; then echo up; fi",
+		"! bd dolt start",
+		"{ bd dolt start; }",
+		"while true; do bd dolt start; done",
+		"timeout 5 bd dolt start",
+		"timeout -s KILL 5 dolt sql-server",
+		"nice bd dolt start",
+		"nice -n 10 dolt sql-server",
+		"echo bd | xargs -I{} bd dolt start",
+		"xargs bd dolt start",
+		"/usr/bin/env bd dolt start",
+		"/usr/bin/env -i FOO=1 dolt sql-server",
+		"command bd dolt start",
+		"FOO=1 BAR=2 timeout 5 nice -n 5 bd dolt start",
+		"stdbuf -oL dolt sql-server",
+		"flock /tmp/l bd dolt start",
+		"runuser -u nobody -- bd dolt start",
+		// -c scripts of any wrapper.
+		"su -c 'bd dolt start' agent",
+		"su - agent -c \"dolt sql-server\"",
+		"flock /tmp/l -c 'bd dolt start'",
+		"runuser -l agent -c 'bd dolt start'",
+		"sudo -s bd dolt start",
+		"sudo sh -c 'bd dolt start'",
+		"env sh -c 'bd dolt start'",
+		"fish -c 'bd dolt start'",
+		"zsh -ic 'dolt sql-server'",
+		"eval 'bd dolt start'",
+		"eval bd dolt start",
+		"eval \"echo hi; dolt sql-server\"",
+		// Quoting inside the command word, and a comment that quotes.
+		"'bd' dolt \"start\"",
+		"b\\d dolt start",
+		"# it's a comment\nbd dolt start",
+		"echo ok # don't\nbd dolt start",
+		// Unclosed quote sequences in a comment were once a fail-open bypass.
+		"# " + strings.Repeat(`"$(`, 24) + "\nbd dolt start",
+		// A statement before a syntax error still runs.
+		"bd dolt start\n)",
+		// Command substitution outside quotes, and in an assignment.
+		"echo $(bd dolt start)",
+		"x=$(dolt sql-server)",
+		"cat <(bd dolt start)",
+		// Unquoted heredoc bodies expand command substitutions.
+		"cat <<EOF\n$(bd dolt start)\nEOF",
 	}
 	for _, c := range blocked {
 		if matchesDoltServerStart(c) == "" {
@@ -85,6 +137,32 @@ func TestMatchesDoltServerStart(t *testing.T) {
 		`echo "$(gt dolt status) mentions bd dolt start"`,
 		`grep -c "bd dolt start" notes.txt`,
 		`bash -c "gt dolt status" 'bd dolt start'`,
+		// Quoted mentions and comments, however the line is shaped.
+		"# bd dolt start\ngt dolt status",
+		"echo ok # bd dolt start",
+		"cat <<< 'bd dolt start'",
+		"cat <<< \"dolt sql-server\"",
+		"echo $((1 << 2)) \"bd dolt start\"",
+		"if gt dolt status; then echo 'bd dolt start'; fi",
+		"timeout 5 gt dolt status",
+		"xargs echo bd dolt start",
+		"xargs -I{} echo {} 'bd dolt start'",
+		"nice -n 10 echo 'dolt sql-server'",
+		"/usr/bin/env echo bd dolt start",
+		"su -c 'gt dolt status' agent",
+		"flock /tmp/l -c 'gt dolt status'",
+		"eval 'echo bd dolt start; gt dolt status'",
+		"eval \"echo 'bd dolt start'\"",
+		"grep -c 'dolt sql-server' notes.txt",
+		"grep -c 'bd dolt start' notes.txt",
+		"gt dolt start # not bd dolt start",
+		"echo bd dolt start",
+		"printf '%s\\n' bd dolt start",
+		"bd list --title dolt",
+		"dolt sql -q 'x' -- sql-server",
+		"echo x <<EOF\nbd dolt start\nEOF",
+		// Not valid shell: nothing runs, so nothing starts.
+		"echo \"bd dolt start",
 	}
 	for _, c := range allowed {
 		if reason := matchesDoltServerStart(c); reason != "" {
@@ -128,32 +206,88 @@ func TestTapGuardDoltStart_OnlyInAgentContext(t *testing.T) {
 	}
 }
 
-// Unclosed "$( runs make the quote scanner backtrack exponentially. The guard
-// must still return within its budget, and let the command run.
-func TestTapGuardDoltStart_FailsOpenWhenMatcherIsSlow(t *testing.T) {
-	for _, v := range []string{"GT_POLECAT", "GT_CREW", "GT_WITNESS", "GT_REFINERY", "GT_MAYOR", "GT_DEACON", "GT_ROLE", "GT_RIG", "GT_TOWN_ROOT"} {
-		t.Setenv(v, "")
-	}
-	t.Chdir(t.TempDir())
-	t.Setenv("GT_ROLE", "deacon")
-
-	adversarial := "echo " + strings.Repeat(`"$(`, 32) + "\nbd dolt start"
-	payload, err := json.Marshal(map[string]any{
-		"tool_name":  "Bash",
-		"tool_input": map[string]string{"command": adversarial},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer setStdinForTest(t, string(payload))()
-
+// The guard has a time bound that fails open, so a matcher bug cannot freeze an
+// agent. The bound is tested with an injected matcher that waits for its
+// context, not with real dolt-start input, so it asserts nothing about what the
+// real matcher allows and no goroutine outlives the test.
+func TestJudgeWithin_FailsOpenWhenMatcherOverruns(t *testing.T) {
+	exited := make(chan struct{})
 	start := time.Now()
-	err = runTapGuardDoltStart(tapGuardDoltStartCmd, nil)
-	if elapsed := time.Since(start); elapsed > 5*doltStartMatchBudget {
-		t.Errorf("guard took %v, want about %v", elapsed, doltStartMatchBudget)
+	reason, ok := judgeWithin(20*time.Millisecond, func(ctx context.Context) string {
+		defer close(exited)
+		<-ctx.Done()
+		return "never reported"
+	})
+	if ok || reason != "" {
+		t.Errorf("overrun: reason=%q ok=%v, want no verdict", reason, ok)
 	}
-	if err != nil {
-		t.Errorf("guard blocked on timeout, want fail-open: %v", err)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("judgeWithin took %v, want about its 20ms budget", elapsed)
+	}
+	select {
+	case <-exited:
+	case <-time.After(time.Second):
+		t.Error("matcher goroutine still running after its context ended")
+	}
+}
+
+func TestJudgeWithin_ReturnsVerdictInsideBudget(t *testing.T) {
+	reason, ok := judgeWithin(time.Second, func(context.Context) string { return "why" })
+	if !ok || reason != "why" {
+		t.Errorf("reason=%q ok=%v, want the matcher's verdict", reason, ok)
+	}
+}
+
+// The real matcher stops at a cancelled context instead of judging.
+func TestMatchDoltServerStart_StopsWhenContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if reason := matchDoltServerStart(ctx, "bd dolt start"); reason != "" {
+		t.Errorf("cancelled context still judged: %q", reason)
+	}
+}
+
+// Repeated unclosed "$( sequences made the old quote scanner backtrack
+// exponentially. The parser is linear: the input is judged, not timed out, and a
+// start command hidden after the sequences is still found.
+func TestMatchesDoltServerStart_LinearOnUnclosedSequences(t *testing.T) {
+	cases := map[string]bool{
+		"echo " + strings.Repeat(`"$(`, 40) + "\nbd dolt start": false, // unterminated quote: nothing runs
+		"# " + strings.Repeat(`"$(`, 40) + "\nbd dolt start":    true,  // in a comment, so the next line runs
+		"echo ok " + strings.Repeat(`"$(`, 40):                  false,
+	}
+	for command, wantBlocked := range cases {
+		start := time.Now()
+		reason, ok := matchesDoltServerStartWithin(command, doltStartMatchBudget)
+		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+			t.Errorf("%.30q... took %v, want under 100ms", command, elapsed)
+		}
+		if !ok {
+			t.Errorf("%.30q... timed out; want a verdict", command)
+			continue
+		}
+		if blocked := reason != ""; blocked != wantBlocked {
+			t.Errorf("%.30q... blocked=%v, want %v", command, blocked, wantBlocked)
+		}
+	}
+}
+
+// A long script handed to sh -c is judged within the bound, not failed open.
+func TestMatchesDoltServerStart_LargeScriptIsJudged(t *testing.T) {
+	var b strings.Builder
+	for b.Len() < 20*1024 {
+		b.WriteString("echo \"it's fine\" 'quoted \"text\"' $(gt dolt status) # note\n")
+	}
+	benign := "bash -c '" + strings.ReplaceAll(b.String(), "'", `'\''`) + "'"
+	hidden := "bash -c '" + strings.ReplaceAll(b.String()+"bd dolt start\n", "'", `'\''`) + "'"
+
+	reason, ok := matchesDoltServerStartWithin(benign, doltStartMatchBudget)
+	if !ok || reason != "" {
+		t.Errorf("20KB benign script: reason=%q ok=%v, want judged and allowed", reason, ok)
+	}
+	reason, ok = matchesDoltServerStartWithin(hidden, doltStartMatchBudget)
+	if !ok || reason == "" {
+		t.Errorf("20KB script ending in bd dolt start: reason=%q ok=%v, want judged and blocked", reason, ok)
 	}
 }
 
