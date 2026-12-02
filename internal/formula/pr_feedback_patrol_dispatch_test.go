@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// patrolBlocks returns the bash blocks of one step of the PR feedback patrol.
-func patrolBlocks(t *testing.T, stepID string) []string {
+// patrolStepBlocks returns the bash blocks of one step of the PR feedback patrol.
+func patrolStepBlocks(t *testing.T, stepID string) []string {
 	t.Helper()
 	content, err := GetEmbeddedFormulaContent("mol-pr-feedback-patrol")
 	if err != nil {
@@ -174,7 +174,7 @@ func patrolBead(t *testing.T, dir, id string) []string {
 }
 
 func TestPRFeedbackPatrolDispatch(t *testing.T) {
-	blocks := patrolBlocks(t, "dispatch-work")
+	blocks := patrolStepBlocks(t, "dispatch-work")
 	if len(blocks) != 1 {
 		t.Fatalf("dispatch-work has %d bash blocks, want the dispatch loop alone", len(blocks))
 	}
@@ -435,7 +435,7 @@ func TestPRFeedbackPatrolFindsFailedChecks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "open-prs-filtered.json"), []byte(prs), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, block := range patrolBlocks(t, "check-ci-status") {
+	for _, block := range patrolStepBlocks(t, "check-ci-status") {
 		runPatrolBlock(t, "bash", dir, block)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "patrol-findings.txt"))
