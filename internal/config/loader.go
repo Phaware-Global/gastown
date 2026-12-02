@@ -264,6 +264,16 @@ func validateReviewConfig(c *ReviewConfig) error {
 			return fmt.Errorf("review.perspectives[%d] must not be empty", i)
 		}
 	}
+	if sb := c.Sandbox; sb != nil {
+		if sb.PidsLimit < 0 {
+			return fmt.Errorf("review.sandbox.pids_limit must be non-negative, got %d", sb.PidsLimit)
+		}
+		if sb.Timeout != "" {
+			if d, err := time.ParseDuration(sb.Timeout); err != nil || d <= 0 {
+				return fmt.Errorf("review.sandbox.timeout must be a positive duration, got %q", sb.Timeout)
+			}
+		}
+	}
 	return nil
 }
 

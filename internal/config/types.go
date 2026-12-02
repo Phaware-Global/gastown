@@ -1701,7 +1701,50 @@ type ReviewConfig struct {
 	// perspectives sequentially regardless; the field exists so enabling
 	// parallelism later is non-breaking.
 	Parallel bool `json:"parallel,omitempty"`
+
+	// Sandbox configures "gt reviewer exec --sandbox", which runs PR code in a
+	// container without network access.
+	Sandbox *ReviewSandboxConfig `json:"sandbox,omitempty"`
 }
+
+// ReviewSandboxConfig holds the settings of the reviewer's container sandbox.
+// Everything the container is started with comes from here, never from the
+// command being run or the checkout.
+type ReviewSandboxConfig struct {
+	// Required marks the sandbox as the only way this rig's PR code may run.
+	Required bool `json:"required,omitempty"`
+
+	// Profile names the language profile of the rig. Only "go" exists.
+	Profile string `json:"profile,omitempty"`
+
+	// Docker is the absolute path of the docker binary.
+	Docker string `json:"docker,omitempty"`
+
+	// Image is the local image name, and ImageDigest its ID ("sha256:..."). The
+	// container is started from the ID, so a moved tag cannot change what runs.
+	Image       string `json:"image,omitempty"`
+	ImageDigest string `json:"image_digest,omitempty"`
+
+	// ModCache and BuildCache are host directories holding the Go module cache
+	// (mounted read-only) and a build cache (copied into the container per run).
+	ModCache   string `json:"mod_cache,omitempty"`
+	BuildCache string `json:"build_cache,omitempty"`
+
+	// CPUs, Memory and PidsLimit bound the container; Timeout bounds a run.
+	// Empty values take the Default... constants below.
+	CPUs      string `json:"cpus,omitempty"`
+	Memory    string `json:"memory,omitempty"`
+	PidsLimit int    `json:"pids_limit,omitempty"`
+	Timeout   string `json:"timeout,omitempty"`
+}
+
+// Defaults for the sandbox limits.
+const (
+	DefaultSandboxCPUs      = "2"
+	DefaultSandboxMemory    = "4g"
+	DefaultSandboxPidsLimit = 512
+	DefaultSandboxTimeout   = 30 * time.Minute
+)
 
 // GetPerspectives returns the configured perspective list, or the built-in
 // defaults when none are configured. Nil-safe.
