@@ -62,6 +62,21 @@ func (f *fakeSandbox) touch(t *testing.T, name string) {
 	}
 }
 
+// gitCheckout makes a git repository with one tracked file and returns it.
+func gitCheckout(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "tracked.txt"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	return dir
+}
+
 func (f *fakeSandbox) ran() bool {
 	_, err := os.Stat(filepath.Join(f.dir, "run.args"))
 	return err == nil
@@ -155,7 +170,7 @@ func TestSandboxFailsClosed(t *testing.T) {
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeSandbox(t)
-			opts := SandboxOptions{Config: f.cfg, Checkout: t.TempDir()}
+			opts := SandboxOptions{Config: f.cfg, Checkout: gitCheckout(t)}
 			mutate(f, &opts)
 			var out, errOut bytes.Buffer
 			code, err := RunSandbox(opts, []string{"go", "test"}, &out, &errOut)
@@ -176,7 +191,7 @@ func TestRunSandboxPassesExitCodeAndOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	code, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: t.TempDir()}, []string{"go", "test"}, &out, &errOut)
+	code, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: gitCheckout(t)}, []string{"go", "test"}, &out, &errOut)
 	if err != nil || code != 7 {
 		t.Fatalf("code %d, err %v; want 7", code, err)
 	}
@@ -193,7 +208,7 @@ func TestRunSandboxTimeoutRemovesContainer(t *testing.T) {
 	f := newFakeSandbox(t)
 	f.touch(t, "block")
 	var out, errOut bytes.Buffer
-	code, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: t.TempDir(), Timeout: 300 * time.Millisecond}, []string{"sleep", "60"}, &out, &errOut)
+	code, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: gitCheckout(t), Timeout: 300 * time.Millisecond}, []string{"sleep", "60"}, &out, &errOut)
 	if err != nil || code != 124 {
 		t.Fatalf("code %d, err %v; want 124", code, err)
 	}
@@ -214,7 +229,7 @@ func TestRunSandboxDockerFailureIsNotARun(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out, errOut bytes.Buffer
-		_, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: t.TempDir()}, []string{"go", "test"}, &out, &errOut)
+		_, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: gitCheckout(t)}, []string{"go", "test"}, &out, &errOut)
 		var unavail *SandboxUnavailableError
 		if !errors.As(err, &unavail) {
 			t.Errorf("exit %s: err %v, want SandboxUnavailableError", exit, err)
@@ -233,7 +248,7 @@ func TestSandboxScriptReservesCodes(t *testing.T) {
 		}
 	}
 	run := func(cmd string) int {
-		err := exec.Command("sh", "-c", script, "sh", "30", "sh", "-c", cmd).Run()
+		err := exec.Command("sh", "-c", script, "sh", "30", "", "sh", "-c", cmd).Run()
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			return exit.ExitCode()
@@ -266,7 +281,7 @@ func TestRunSandboxTimeoutKillsStuckClient(t *testing.T) {
 	f.touch(t, "rmfail")
 	var out, errOut bytes.Buffer
 	start := time.Now()
-	code, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: t.TempDir(), Timeout: 200 * time.Millisecond}, []string{"sleep", "60"}, &out, &errOut)
+	code, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: gitCheckout(t), Timeout: 200 * time.Millisecond}, []string{"sleep", "60"}, &out, &errOut)
 	if err != nil || code != 124 {
 		t.Fatalf("code %d, err %v; want 124", code, err)
 	}
@@ -303,7 +318,7 @@ func TestRunSandboxOutDir(t *testing.T) {
 	f := newFakeSandbox(t)
 	out := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	if _, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: t.TempDir(), OutDir: out}, []string{"true"}, &stdout, &stderr); err != nil {
+	if _, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: gitCheckout(t), OutDir: out}, []string{"true"}, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	args, _ := os.ReadFile(filepath.Join(f.dir, "run.args"))
@@ -334,5 +349,99 @@ func TestTailWriterKeepsHeadAndTail(t *testing.T) {
 	}
 	if !strings.Contains(got, "bytes of output omitted") || len(got) > outputHeadLimit+outputTailLimit+100 {
 		t.Errorf("output not capped: %d bytes", len(got))
+	}
+}
+
+// Only tracked files are staged: untracked and ignored files stay behind, tracked
+// ones come with readable modes, and a link out of the checkout is not followed.
+func TestStageTrackedCopiesOnlyTrackedFiles(t *testing.T) {
+	co := gitCheckout(t)
+	write := func(name string, mode os.FileMode) {
+		t.Helper()
+		path := filepath.Join(co, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("pkg/run.sh", 0o700)
+	write("secret.json", 0o600)
+	if err := os.Symlink("/etc/hosts", filepath.Join(co, "hosts")); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "pkg/run.sh", "secret.json", "hosts"}} {
+		if out, err := exec.Command("git", append([]string{"-C", co}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	write("untracked.txt", 0o644)
+	write(".codegraph/index.db", 0o644)
+	if err := os.WriteFile(filepath.Join(co, ".gitignore"), []byte("ignored.bin\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write("ignored.bin", 0o644)
+
+	stage, err := stageTracked(co)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(stage) })
+	for _, name := range []string{"untracked.txt", ".codegraph", "ignored.bin", ".gitignore", ".git"} {
+		if _, err := os.Lstat(filepath.Join(stage, name)); err == nil {
+			t.Errorf("%s was staged", name)
+		}
+	}
+	for name, want := range map[string]os.FileMode{"tracked.txt": 0o644, "secret.json": 0o644, "pkg/run.sh": 0o755} {
+		if info, err := os.Lstat(filepath.Join(stage, name)); err != nil || info.Mode().Perm() != want {
+			t.Errorf("%s: %v, %v; want mode %v", name, info, err, want)
+		}
+	}
+	if target, err := os.Readlink(filepath.Join(stage, "hosts")); err != nil || target != "/etc/hosts" {
+		t.Errorf("link: %q, %v", target, err)
+	}
+}
+
+// RunSandbox mounts the staged copy, never the checkout itself.
+func TestRunSandboxMountsStagedCopy(t *testing.T) {
+	f := newFakeSandbox(t)
+	co := gitCheckout(t)
+	var out, errOut bytes.Buffer
+	if _, err := RunSandbox(SandboxOptions{Config: f.cfg, Checkout: co, Subdir: "pkg"}, []string{"true"}, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(filepath.Join(f.dir, "run.args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(args), co+":/src") || !strings.Contains(string(args), "gt-sandbox-src-") {
+		t.Errorf("the checkout was mounted: %s", args)
+	}
+	if !strings.Contains(string(args), "\npkg\ntrue\n") {
+		t.Errorf("the subdirectory did not reach the script: %s", args)
+	}
+}
+
+// The script runs the command in the subdirectory of /work it is given.
+func TestSandboxScriptRunsInSubdir(t *testing.T) {
+	root := t.TempDir()
+	script := strings.NewReplacer("/src", root+"/src", "/work", root+"/work", "/gocache", root+"/gocache", "/out", root+"/none").Replace(sandboxScript)
+	if err := os.MkdirAll(filepath.Join(root, "src", "pkg", "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"work", "gocache"} {
+		if err := os.Mkdir(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for sub, want := range map[string]string{"": "work", "pkg/deep": "work/pkg/deep"} {
+		out, err := exec.Command("sh", "-c", script, "sh", "30", sub, "pwd").Output()
+		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), want) {
+			t.Errorf("subdir %q: ran in %q, %v; want ...%s", sub, out, err, want)
+		}
+	}
+	if err := exec.Command("sh", "-c", script, "sh", "30", "missing", "true").Run(); err == nil {
+		t.Error("a missing subdirectory did not fail the setup")
 	}
 }

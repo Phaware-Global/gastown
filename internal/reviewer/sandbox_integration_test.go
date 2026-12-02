@@ -123,7 +123,7 @@ func TestSandboxIntegrationHostFilesUnreadable(t *testing.T) {
 		}
 		t.Cleanup(func() { os.Remove(hosts) })
 	}
-	code, out := runIntegration(t, cfg, t.TempDir(), "cat", hosts)
+	code, out := runIntegration(t, cfg, gitCheckout(t), "cat", hosts)
 	if code == 0 || strings.Contains(out, marker) {
 		t.Errorf("read %s in the sandbox (exit %d): %q", hosts, code, out)
 	}
@@ -131,7 +131,7 @@ func TestSandboxIntegrationHostFilesUnreadable(t *testing.T) {
 
 func TestSandboxIntegrationSelftest(t *testing.T) {
 	cfg := integrationConfig(t)
-	code, out := runIntegration(t, cfg, t.TempDir(), SandboxSelftest...)
+	code, out := runIntegration(t, cfg, gitCheckout(t), SandboxSelftest...)
 	if code != 0 || !strings.Contains(out, "selftest: ok") {
 		t.Errorf("selftest exited %d:\n%s", code, out)
 	}
@@ -142,8 +142,33 @@ func TestSandboxIntegrationSelftest(t *testing.T) {
 func TestSandboxIntegrationReservedExitCodes(t *testing.T) {
 	cfg := integrationConfig(t)
 	for _, c := range []string{"111", "125", "126", "127"} {
-		if code, out := runIntegration(t, cfg, t.TempDir(), "sh", "-c", "exit "+c); code != 1 {
+		if code, out := runIntegration(t, cfg, gitCheckout(t), "sh", "-c", "exit "+c); code != 1 {
 			t.Errorf("exit %s came back as %d:\n%s", c, code, out)
 		}
+	}
+}
+
+// An untracked file of the checkout is not in the container, and a run from a
+// subdirectory starts in the same subdirectory of the copy.
+func TestSandboxIntegrationTrackedOnlyAndSubdir(t *testing.T) {
+	cfg := integrationConfig(t)
+	co := gitCheckout(t)
+	if err := os.WriteFile(filepath.Join(co, "untracked.txt"), []byte("u"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(co, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(co, "pkg", "in.txt"), []byte("i"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", co, "add", "pkg/in.txt").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, out)
+	}
+	var out bytes.Buffer
+	code, err := RunSandbox(SandboxOptions{Config: cfg, Checkout: co, Subdir: "pkg"},
+		[]string{"sh", "-c", "pwd; ls -A . ..; test ! -e ../untracked.txt"}, &out, &out)
+	if err != nil || code != 0 || !strings.HasPrefix(out.String(), "/work/pkg\n") || strings.Contains(out.String(), "untracked.txt") {
+		t.Errorf("code %d, err %v, output %q", code, err, out.String())
 	}
 }
