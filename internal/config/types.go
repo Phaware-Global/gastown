@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -1705,6 +1706,12 @@ type ReviewConfig struct {
 	// Sandbox configures "gt reviewer exec --sandbox", which runs PR code in a
 	// container without network access.
 	Sandbox *ReviewSandboxConfig `json:"sandbox,omitempty"`
+
+	// ExecEnv sets variables in the environment of "gt reviewer exec", which
+	// otherwise passes on a few fixed ones. It is for the compiler settings a
+	// host needs to build cgo code, so only CC, CXX and CGO_* names are
+	// accepted (see ValidateExecEnvName).
+	ExecEnv map[string]string `json:"exec_env,omitempty"`
 }
 
 // ReviewSandboxConfig holds the settings of the reviewer's container sandbox.
@@ -1739,6 +1746,18 @@ const (
 	DefaultSandboxPidsLimit = 512
 	DefaultSandboxTimeout   = 30 * time.Minute
 )
+
+// execEnvName matches the names that review.exec_env may set. They choose the
+// compiler and its flags and nothing that loads code or finds a program.
+var execEnvName = regexp.MustCompile(`^(CC|CXX|CGO_[A-Z0-9_]+)$`)
+
+// ValidateExecEnvName reports why review.exec_env may not set name, or nil.
+func ValidateExecEnvName(name string) error {
+	if !execEnvName.MatchString(name) {
+		return fmt.Errorf("review.exec_env[%q]: only CC, CXX and CGO_* names are allowed", name)
+	}
+	return nil
+}
 
 // GetPerspectives returns the configured perspective list, or the built-in
 // defaults when none are configured. Nil-safe.

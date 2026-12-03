@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -47,6 +50,10 @@ This guards against accidents and casual reads, not hostile code: the command
 runs as the same user, so it can still read credentials by absolute path or from
 the OS keychain, read other processes' environments, write files (the town's and
 the Go caches included) and reach the town's servers by name.
+
+The rig's review.exec_env setting adds compiler variables (CC, CXX, CGO_*) to that
+environment, for hosts that need flags to build cgo code. It is read from the
+rig's settings, never from the checkout.
 
 The exit code is the command's.
 
@@ -94,7 +101,12 @@ never from files in the checkout.`,
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
 			return NewSilentExit(reviewer.SandboxUnavailableExit)
 		}
-		code, err := reviewer.RunPRCommand(args, config.ConfiguredSecretEnvNames(townRoot), os.Stdin, os.Stdout, os.Stderr)
+		checkout, _ := os.Getwd()
+		extra, err := reviewerExecEnv(townRoot, checkout)
+		if err != nil {
+			return err
+		}
+		code, err := reviewer.RunPRCommandWithEnv(args, config.ConfiguredSecretEnvNames(townRoot), extra, os.Stdin, os.Stdout, os.Stderr)
 		if err != nil {
 			return err
 		}
@@ -283,4 +295,62 @@ func init() {
 	// The command's own flags are not ours, with or without "--".
 	reviewerExecCmd.Flags().SetInterspersed(false)
 	reviewerCmd.AddCommand(reviewerExecCmd)
+}
+
+// reviewerExecEnv returns the NAME=value entries of the rig's review.exec_env,
+// for the rig that checkout is under. The rig's settings file must lie outside
+// the checkout's work tree: a PR could otherwise carry a file where the town
+// root is looked for, and so choose the compiler.
+func reviewerExecEnv(townRoot, checkout string) ([]string, error) {
+	if townRoot == "" || checkout == "" {
+		return nil, nil
+	}
+	rel, err := filepath.Rel(townRoot, checkout)
+	if err != nil {
+		return nil, nil
+	}
+	rig, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	if rig == "" || rig == "." || rig == ".." {
+		return nil, nil
+	}
+	path := config.RigSettingsPath(filepath.Join(townRoot, rig))
+	settings, err := config.LoadRigSettings(path)
+	if errors.Is(err, config.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("loading rig review settings: %w", err)
+	}
+	if settings.Review == nil || len(settings.Review.ExecEnv) == 0 {
+		return nil, nil
+	}
+	top, err := exec.Command("git", "-C", checkout, "rev-parse", "--show-toplevel").Output() //nolint:gosec // fixed arguments
+	if err != nil {
+		return nil, fmt.Errorf("review.exec_env: cannot tell where the checkout is: %w", err)
+	}
+	if inside(strings.TrimSpace(string(top)), path) {
+		return nil, fmt.Errorf("review.exec_env: %s is inside the checkout, so it is not trusted", path)
+	}
+	names := make([]string, 0, len(settings.Review.ExecEnv))
+	for name := range settings.Review.ExecEnv {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	env := make([]string, 0, len(names))
+	for _, name := range names {
+		env = append(env, name+"="+settings.Review.ExecEnv[name])
+	}
+	return env, nil
+}
+
+// inside reports whether path is dir or lies under it, with symlinks resolved.
+func inside(dir, path string) bool {
+	real := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return filepath.Clean(p)
+	}
+	rel, err := filepath.Rel(real(dir), real(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

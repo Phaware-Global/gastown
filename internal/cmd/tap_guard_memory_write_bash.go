@@ -483,7 +483,7 @@ const maxShellDepth = 6
 
 var (
 	shellVarRef     = regexp.MustCompile(`\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)`)
-	shellAssignment = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
+	shellAssignment = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$`)
 )
 
 // expand substitutes variables the command itself assigned; others stay as
@@ -711,10 +711,37 @@ func reviewerExecArgs(name string, args []string) ([]string, bool) {
 	if err != nil || c != reviewerExecCmd {
 		return nil, false
 	}
+	// The wrapper's own flags come before the command. One whose value the shell
+	// may drop is left in place, so that the command is not read.
+	for len(rest) > 0 && rest[0] != "--" {
+		flag, attached, hasValue := strings.Cut(rest[0], "=")
+		takesValue, known := reviewerExecFlags[flag]
+		switch {
+		case !known || hasValue && !takesValue:
+		case hasValue && !unreadableWord(attached):
+			rest = rest[1:]
+			continue
+		case !hasValue && !takesValue:
+			rest = rest[1:]
+			continue
+		case !hasValue && len(rest) > 1 && !unreadableWord(rest[1]):
+			rest = rest[2:]
+			continue
+		}
+		break
+	}
 	if len(rest) > 0 && rest[0] == "--" {
 		rest = rest[1:]
 	}
 	return rest, true
+}
+
+// reviewerExecFlags are the flags of "gt reviewer exec" itself, and whether each
+// takes a value as the next word.
+var reviewerExecFlags = map[string]bool{
+	"--sandbox": false,
+	"--timeout": true,
+	"--out":     true,
 }
 
 func isShell(name string) bool {

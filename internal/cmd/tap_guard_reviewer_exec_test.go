@@ -84,6 +84,8 @@ func TestRunsPRCode(t *testing.T) {
 		"cat <<'EOF' > notes\ngo test ./...\nEOF",
 		"yarn --version",
 		"npm view left-pad",
+		`go -C "$PWD" list ./...`,
+		`npm --prefix "$PWD" view left-pad`,
 		"gt reviewer checkout 12",
 		"python3 --version",
 		"node --version",
