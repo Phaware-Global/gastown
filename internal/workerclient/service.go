@@ -111,6 +111,7 @@ type session struct {
 	replacing   bool              // a fresh attach is ending the previous exec: refuse other fresh attaches
 	certWanted  bool              // SignCSR is awaiting a cert
 	certTaken   bool              // a cert has been claimed for this session
+	replaced    *orphan           // the orphan record this session's open replaced
 	releasing   bool              // release_idle is judging the worktree: refuse new attaches
 	tearingDown bool              // the session is ending (teardown or graceful shutdown): suppress a racing orphan insert and refuse new attaches
 	stopping    bool              // the supervisor is stopping the session (any reason): refuse new attaches. Not tearingDown, which orphanSession reads as "teardown owns the cleanup"
@@ -534,7 +535,10 @@ func (s *Service) handleSessionOpen(ctx context.Context, c *connState, m *sockpr
 		buildDone:     make(chan struct{}),
 	}
 	s.sessions[m.Session] = sess
-	delete(s.orphans, m.Session) // a re-opened identity replaces its orphan record
+	if o, ok := s.orphans[m.Session]; ok {
+		sess.replaced = &o
+		delete(s.orphans, m.Session) // a re-opened identity replaces its orphan record
+	}
 	s.mu.Unlock()
 
 	// nolint is reported here, on the goroutine: bringUp's teardown path uses a
@@ -638,6 +642,10 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		we := sess.workEnv
 		delete(s.sessions, sess.summary.Session)
 		sess.gone = true
+		// A bringup that never took the worktree leaves the orphan's as it was.
+		if worktree == "" && sess.replaced != nil {
+			s.orphans[sess.summary.Session] = *sess.replaced
+		}
 		s.mu.Unlock()
 		if we != nil {
 			// Deliberately detached from ctx: this teardown runs BECAUSE the
@@ -727,6 +735,23 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 			fail(replyID, "workenv", err)
 			return
 		}
+	}
+	// The clone replaces what is there, which is the only copy of anything an
+	// earlier session of this polecat never pushed. Refuse while it holds any;
+	// sess.worktree is still unset, so fail leaves it alone.
+	checkCtx, checkCancel := context.WithTimeout(buCtx, unsavedCheckTimeout)
+	unsaved, err := worker.UnsavedWork(checkCtx, worktree)
+	checkCancel()
+	if err != nil {
+		unsaved = "worktree state unknown: " + err.Error()
+	}
+	if unsaved != "" {
+		code := sockproto.CodeUnsavedWork
+		if sess.replaced != nil {
+			code = sockproto.CodeOrphanedUnsavedWork
+		}
+		fail(replyID, code, fmt.Errorf("%s in %s", unsaved, worktree))
+		return
 	}
 	s.mu.Lock()
 	sess.worktree = worktree
