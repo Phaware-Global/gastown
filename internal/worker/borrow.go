@@ -151,6 +151,9 @@ func checkPlain(root *os.Root, name string) (fs.FileInfo, error) {
 	}
 }
 
+// testBeforeOpen lets a test change name between the check and the open.
+var testBeforeOpen = func(name string) {}
+
 // openChecked opens name only if it is of the wanted type (0 for a regular
 // file) before it is opened: opening a device or a pipe has effects of its
 // own. The opened file must be the one that was checked.
@@ -166,6 +169,7 @@ func openChecked(root *os.Root, name string, want fs.FileMode) (*os.File, fs.Fil
 		}
 		return nil, nil, fmt.Errorf("%s is not %s", name, kind)
 	}
+	testBeforeOpen(name)
 	f, err := openNode(root, name)
 	if err != nil {
 		return nil, nil, err

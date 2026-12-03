@@ -14,6 +14,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/reaper"
 	"github.com/steveyegge/gastown/internal/util"
 )
@@ -35,6 +36,12 @@ const (
 	defaultCompactorCommitThreshold = 2000
 	// compactorQueryTimeout is the timeout for individual SQL queries during compaction.
 	compactorQueryTimeout = 30 * time.Second
+	// compactorFlattenTimeout bounds one database's whole flatten, and is the
+	// driver read deadline for it: a flatten statement sends nothing back until
+	// it finishes.
+	compactorFlattenTimeout = 5 * time.Minute
+	// compactorFlattenQuiet is how long a database must stay unchanged before a
+	// flatten is attempted.
 	// compactorGCTimeout is the timeout for CALL dolt_gc() after compaction.
 	compactorGCTimeout = 5 * time.Minute
 	// compactorPushTimeout is the timeout for DOLT_PUSH after compaction.
@@ -264,6 +271,10 @@ func (d *Daemon) compactorProcessDatabase(dbName string, threshold int, mode str
 	} else {
 		compactErr = d.compactDatabase(dbName)
 	}
+	if errors.Is(compactErr, doltserver.ErrFlattenWritersActive) {
+		d.logger.Printf("compactor_dog: %s: writers are active, history left unchanged — retrying next cycle: %v", dbName, compactErr)
+		return compactorSkipped
+	}
 	if compactErr != nil {
 		d.logger.Printf("compactor_dog: %s: compaction FAILED: %v", dbName, compactErr)
 		d.escalate("compactor_dog", fmt.Sprintf("Compaction failed for %s: %v", dbName, compactErr))
@@ -339,84 +350,40 @@ func (d *Daemon) compactorCountCommits(dbName string) (int, error) {
 	return count, nil
 }
 
-// compactDatabase performs the full flatten operation on a single database.
-// Uses direct SQL on the running server — no branches, no downtime.
-// Per Tim Sehn (2026-02-28): DOLT_RESET --soft + DOLT_COMMIT is safe on a
-// running server. Concurrent writes are safe — merge base shifts but diff
-// is just the txn.
+// compactorFlattenQuiet is how long a database must stay unchanged before a
+// flatten is attempted; a variable so tests can shorten it.
+var compactorFlattenQuiet = 5 * time.Second
+
+// compactDatabase flattens a single database's history to one commit.
+//
+// The flattened commit is built on a temporary branch and compared with main
+// there (row counts and DOLT_HASHOF_DB); main is soft-reset onto it only if
+// they match and main did not change meanwhile. A failure leaves main's history
+// untouched. See doltserver.FlattenVerified.
 func (d *Daemon) compactDatabase(dbName string) error {
-	db, err := d.compactorOpenDB(dbName)
+	dsn := fmt.Sprintf("root@tcp(%s:%d)/%s?parseTime=true&timeout=5s&readTimeout=%s&writeTimeout=30s",
+		"127.0.0.1", d.doltServerPort(), dbName, compactorFlattenTimeout)
+	db, err := sql.Open(compactorOpenDriver, dsn)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
-	// Step 1: Record pre-flight state — row counts for integrity verification.
-	preCounts, err := d.compactorGetRowCounts(db, dbName)
-	if err != nil {
-		return fmt.Errorf("pre-flight row counts: %w", err)
-	}
-	d.logger.Printf("compactor_dog: %s: pre-flight tables=%d", dbName, len(preCounts))
-
-	// Step 2: Find the root commit (earliest in history).
-	rootHash, err := d.compactorGetRootCommit(db, dbName)
-	if err != nil {
-		return fmt.Errorf("find root commit: %w", err)
-	}
-	d.logger.Printf("compactor_dog: %s: root commit=%s", dbName, shortHash(rootHash))
-
-	// Step 3: USE database for session-scoped operations.
-	ctx, cancel := context.WithTimeout(context.Background(), compactorQueryTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), compactorFlattenTimeout)
 	defer cancel()
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("USE `%s`", dbName)); err != nil {
-		return fmt.Errorf("use database: %w", err)
+	if err := doltserver.FlattenVerified(ctx, db, dbName, doltserver.FlattenOpts{
+		Quiet:   compactorFlattenQuiet,
+		Message: fmt.Sprintf("compaction: flatten %s history to single commit", dbName),
+	}); err != nil {
+		return err
 	}
+	d.logger.Printf("compactor_dog: %s: flattened history verified against main and made live", dbName)
 
-	// Step 4: Soft-reset to root commit on main — all data remains staged.
-	// This is trivially cheap: just moves the parent pointer (Tim Sehn).
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("CALL DOLT_RESET('--soft', '%s')", rootHash)); err != nil {
-		return fmt.Errorf("soft reset to root: %w", err)
-	}
-	d.logger.Printf("compactor_dog: %s: soft-reset to root %s", dbName, shortHash(rootHash))
-
-	// Step 5: Commit all data as a single commit.
-	commitMsg := fmt.Sprintf("compaction: flatten %s history to single commit", dbName)
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("CALL DOLT_COMMIT('-Am', '%s')", commitMsg)); err != nil {
-		return fmt.Errorf("commit flattened data: %w", err)
-	}
-	d.logger.Printf("compactor_dog: %s: committed flattened data", dbName)
-
-	// Step 6: Verify integrity — row counts must not decrease (data loss).
-	// Concurrent writes may increase counts during compaction — this is safe
-	// since the flattened commit includes those rows.
-	postCounts, err := d.compactorGetRowCounts(db, dbName)
-	if err != nil {
-		return fmt.Errorf("post-compact row counts: %w", err)
-	}
-
-	for table, preCount := range preCounts {
-		postCount, ok := postCounts[table]
-		if !ok {
-			return fmt.Errorf("integrity check: table %q missing after compaction", table)
-		}
-		if postCount < preCount {
-			return fmt.Errorf("integrity check: table %q lost rows: pre=%d post=%d", table, preCount, postCount)
-		}
-		if postCount > preCount {
-			d.logger.Printf("compactor_dog: %s: table %q gained %d rows during compaction (concurrent write, safe)",
-				dbName, table, postCount-preCount)
-		}
-	}
-	d.logger.Printf("compactor_dog: %s: integrity verified (%d tables match)", dbName, len(preCounts))
-
-	// Step 7: Verify final commit count.
-	finalCount, err := d.compactorCountCommits(dbName)
-	if err != nil {
+	if finalCount, err := d.compactorCountCommits(dbName); err != nil {
 		d.logger.Printf("compactor_dog: %s: warning: could not verify final commit count: %v", dbName, err)
 	} else {
 		d.logger.Printf("compactor_dog: %s: compaction complete — %d commits remain", dbName, finalCount)
 	}
-
 	return nil
 }
 

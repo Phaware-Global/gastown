@@ -13,18 +13,18 @@ import (
 	"github.com/steveyegge/gastown/internal/polecat"
 )
 
-// heldBackend is a worker holding one session until it is torn down.
+// heldBackend is a worker holding one session until it is released.
 type heldBackend struct {
 	execution.Backend
-	teardowns int
+	releases int
 }
 
 func (b *heldBackend) Discover(context.Context, execution.IdentityTags) ([]execution.Endpoint, error) {
 	return []execution.Endpoint{{ID: "w1"}}, nil
 }
 
-func (b *heldBackend) Teardown(context.Context, execution.Endpoint) error {
-	b.teardowns++
+func (b *heldBackend) Release(context.Context, execution.Endpoint) error {
+	b.releases++
 	return nil
 }
 
@@ -64,7 +64,7 @@ func TestSessionStop_KeepWorkerDoesNotReleaseTheWorkerSession(t *testing.T) {
 	if !errors.Is(err, polecat.ErrSessionNotFound) {
 		t.Errorf("stop --keep-worker = %v, want ErrSessionNotFound", err)
 	}
-	if backend.teardowns != 0 {
+	if backend.releases != 0 {
 		t.Errorf("stop --keep-worker released the worker session")
 	}
 
@@ -72,7 +72,7 @@ func TestSessionStop_KeepWorkerDoesNotReleaseTheWorkerSession(t *testing.T) {
 	if err := runSessionStop(sessionStopCmd, []string{"keeprig/gtkeepworkercat"}); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	if backend.teardowns != 1 {
-		t.Errorf("teardowns = %d, want 1", backend.teardowns)
+	if backend.releases != 1 {
+		t.Errorf("releases = %d, want 1", backend.releases)
 	}
 }
