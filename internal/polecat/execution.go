@@ -22,8 +22,8 @@ import (
 	_ "github.com/steveyegge/gastown/internal/socket"
 )
 
-// releaseWorkerTimeout bounds releaseWorker, whose teardown waits for the
-// worker's final checkpoint flush.
+// releaseWorkerTimeout bounds releaseWorker, which waits for the agent to exit
+// and for the worker's final checkpoint flush.
 const releaseWorkerTimeout = 2 * time.Minute
 
 // rigExecutionConfig loads the rig's execution block from settings/config.json.
@@ -78,14 +78,21 @@ type remoteProvision struct {
 // teardown releases the provisioned worker. Best-effort — used on the
 // start-failure cleanup path so a provisioned worker is never orphaned when a
 // later step of session start errors out (remote-polecat-execution §9.5).
+// Provision may have reattached to an earlier session, so this is a Release:
+// a worker holding unsaved work keeps it. Start may have only just killed the
+// pane, so a busy worker is asked again while the agent exits.
 func (r *remoteProvision) teardown() {
 	if r == nil || r.backend == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := r.backend.Teardown(ctx, r.ep); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: tearing down remote worker after failed session start: %v\n", err)
+	releaseAfterFailedStart(ctx, r.backend, r.ep)
+}
+
+func releaseAfterFailedStart(ctx context.Context, backend execution.Backend, ep execution.Endpoint) {
+	if err := execution.ReleaseWhenIdle(ctx, backend, ep); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: releasing remote worker after failed session start: %v\n", err)
 	}
 }
 
@@ -110,11 +117,11 @@ func buildRemoteArgv(ctx context.Context, execCfg *config.ExecutionConfig, spec 
 	wrapped, err := backend.WrapCommand(ep, agentArgv, env)
 	if err != nil {
 		// Provision succeeded but wrapping failed — release the worker now.
-		_ = backend.Teardown(ctx, ep)
+		releaseAfterFailedStart(ctx, backend, ep)
 		return nil, fmt.Errorf("wrapping command for backend %s: %w", execCfg.BackendName(), err)
 	}
 	if len(wrapped) == 0 {
-		_ = backend.Teardown(ctx, ep)
+		releaseAfterFailedStart(ctx, backend, ep)
 		return nil, fmt.Errorf("backend %s returned an empty launcher argv", execCfg.BackendName())
 	}
 	return &remoteProvision{argv: wrapped, backend: backend, ep: ep}, nil
@@ -158,11 +165,28 @@ func (m *SessionManager) lockWorkerSession(polecatName string) (func(), error) {
 	return unlock, nil
 }
 
+// teardownFailedStart is prov.teardown for a Start that no longer holds the
+// worker-session lock. It takes it again, and leaves the worker alone if a pane
+// exists: a later Start is then attached to that session.
+func (m *SessionManager) teardownFailedStart(prov *remoteProvision, polecatName, sessionID string) {
+	unlock, err := m.lockWorkerSession(polecatName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: keeping remote worker after failed session start: %v\n", err)
+		return
+	}
+	defer unlock()
+	if running, err := m.tmux.HasSession(sessionID); err == nil && running {
+		return
+	}
+	prov.teardown()
+}
+
 // releaseWorker ends the polecat's sessions on the rig's remote worker, which
 // frees their slots, and reports how many it ended. A local rig has none.
 //
 // A worker holds a slot until its session is torn down: ending the host pane,
-// or the agent exiting, does not do that.
+// or the agent exiting, does not do that. A session whose worktree holds
+// unsaved work is kept, and reported as an error.
 func (m *SessionManager) releaseWorker(polecatName string) (int, error) {
 	cfg := rigExecutionConfig(m.rig.Path)
 	if !cfg.IsRemote() {
@@ -183,8 +207,8 @@ func (m *SessionManager) releaseWorker(polecatName string) (int, error) {
 	var errs []error
 	for _, ep := range eps {
 		// The session can end by itself or through the daemon after Discover,
-		// so a failed teardown of a session no longer listed has its slot free.
-		if err := backend.Teardown(ctx, ep); err != nil && !sessionGone(ctx, backend, tags, ep.ID) {
+		// so a failed release of a session no longer listed has its slot free.
+		if err := execution.ReleaseWhenIdle(ctx, backend, ep); err != nil && !sessionGone(ctx, backend, tags, ep.ID) {
 			errs = append(errs, fmt.Errorf("releasing worker session %s: %w", ep.ID, err))
 			continue
 		}
@@ -201,7 +225,7 @@ func sessionGone(ctx context.Context, backend execution.Backend, tags execution.
 
 // StopAndRelease is Stop for a polecat that is not about to be restarted: it
 // also ends the polecat's remote worker session, after the worker's final
-// checkpoint. Restart must use Stop, so that Start reattaches to the session
+// checkpoint, unless that would lose unsaved work. Restart must use Stop, so that Start reattaches to the session
 // and its worktree.
 //
 // With no host session, it succeeds if there was a worker session to end and

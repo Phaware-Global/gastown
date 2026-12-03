@@ -264,6 +264,14 @@ func validateReviewConfig(c *ReviewConfig) error {
 			return fmt.Errorf("review.perspectives[%d] must not be empty", i)
 		}
 	}
+	for name, value := range c.ExecEnv {
+		if err := ValidateExecEnvName(name); err != nil {
+			return err
+		}
+		if strings.ContainsAny(value, "\x00\n") {
+			return fmt.Errorf("review.exec_env[%q] must not contain a newline or NUL", name)
+		}
+	}
 	return nil
 }
 
