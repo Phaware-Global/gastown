@@ -31,9 +31,9 @@ All operations run via SQL on the running server — no downtime needed.
 
 Safety protocol:
   1. Pre-flight: verifies backup freshness and records row counts
-  2. Soft-resets to root commit on main (keeps all data staged)
-  3. Commits all data as single commit
-  4. Verifies row counts match (integrity check)
+  2. Builds the single-commit history on a temporary branch
+  3. Compares row counts and the database content hash with main's
+  4. Soft-resets main onto it only if they match and main is unchanged
 
 Requires --yes-i-am-sure flag as safety interlock.`,
 	Args: cobra.ExactArgs(1),
@@ -67,9 +67,11 @@ func runDoltFlatten(cmd *cobra.Command, args []string) error {
 	config := doltserver.DefaultConfig(townRoot)
 	// wa-d6f: socket-first DSN (TCP fallback) — eliminates TIME_WAIT churn.
 	dsn := buildDoltDSNFromConfig(config, dbName, dsnOpts{
-		ParseTime:    true,
-		Timeout:      "5s",
-		ReadTimeout:  "30s",
+		ParseTime: true,
+		Timeout:   "5s",
+		// The driver's read deadline is per socket read; a flatten statement
+		// sends nothing back until it finishes.
+		ReadTimeout:  maintainFlattenTimeout.String(),
 		WriteTimeout: "30s",
 	})
 
@@ -128,58 +130,23 @@ func runDoltFlatten(cmd *cobra.Command, args []string) error {
 		fmt.Printf("    %s: %d rows\n", table, count)
 	}
 
-	// Get root commit.
-	var rootHash string
-	if err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT commit_hash FROM `%s`.dolt_log ORDER BY date ASC LIMIT 1", dbName)).Scan(&rootHash); err != nil {
-		return fmt.Errorf("finding root commit: %w", err)
-	}
-	fmt.Printf("  Root: %s\n", rootHash[:12])
+	fmt.Printf("\n%s Flattening %s (built on a temporary branch, verified before it goes live)...\n", style.Bold.Render("●"), dbName)
 
-	fmt.Printf("\n%s Flattening %s (direct SQL — no downtime)...\n", style.Bold.Render("●"), dbName)
-
-	// USE database for session-scoped operations.
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("USE `%s`", dbName)); err != nil {
-		return fmt.Errorf("use database: %w", err)
+	// The flattened commit is built beside main and only replaces main's
+	// history once its contents match. An error leaves history unchanged.
+	flattenCtx, flattenCancel := context.WithTimeout(context.Background(), maintainFlattenTimeout)
+	defer flattenCancel()
+	if err := doltserver.FlattenVerified(flattenCtx, db, dbName, doltserver.FlattenOpts{
+		Quiet:   maintainFlattenQuiet,
+		Message: fmt.Sprintf("flatten: compact %s history to single commit", dbName),
+	}); err != nil {
+		return fmt.Errorf("flatten %s: %w", dbName, err)
 	}
-
-	// Soft-reset to root on main — all data remains staged.
-	// This is trivially cheap: just moves the parent pointer (Tim Sehn).
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("CALL DOLT_RESET('--soft', '%s')", rootHash)); err != nil {
-		return fmt.Errorf("soft reset: %w", err)
-	}
-	fmt.Printf("  Soft-reset to root %s\n", rootHash[:12])
-
-	// Commit flattened data.
-	commitMsg := fmt.Sprintf("flatten: compact %s history to single commit", dbName)
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("CALL DOLT_COMMIT('-Am', '%s')", commitMsg)); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-	fmt.Printf("  Committed flattened data\n")
-
-	// Verify integrity.
-	postCounts, err := flattenGetRowCounts(db, dbName)
-	if err != nil {
-		return fmt.Errorf("post-compact row counts: %w", err)
-	}
-
-	for table, preCount := range preCounts {
-		postCount, ok := postCounts[table]
-		if !ok {
-			return fmt.Errorf("integrity FAIL: table %q missing after flatten", table)
-		}
-		if postCount < preCount {
-			return fmt.Errorf("integrity FAIL: %q lost rows: pre=%d post=%d", table, preCount, postCount)
-		}
-		if postCount > preCount {
-			fmt.Printf("  %s table %q gained %d rows during flatten (concurrent write, safe)\n",
-				style.Bold.Render("⚠"), table, postCount-preCount)
-		}
-	}
-	fmt.Printf("  %s Integrity verified (%d tables match)\n", style.Bold.Render("✓"), len(preCounts))
+	fmt.Printf("  %s Integrity verified (%d tables match) before the flatten went live\n", style.Bold.Render("✓"), len(preCounts))
 
 	// Verify final state.
 	var finalCount int
-	if err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM `%s`.dolt_log", dbName)).Scan(&finalCount); err == nil {
+	if err := db.QueryRowContext(flattenCtx, fmt.Sprintf("SELECT COUNT(*) FROM `%s`.dolt_log", dbName)).Scan(&finalCount); err == nil {
 		fmt.Printf("  Final commit count: %d\n", finalCount)
 	}
 

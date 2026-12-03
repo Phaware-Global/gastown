@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -239,5 +240,37 @@ func TestRealDolt_MaintainFlattenRefusesActiveWriter(t *testing.T) {
 	}
 	if history, _ := flattenSnapshot(t, db); history != before {
 		t.Errorf("history changed:\n got %s\nwant %s", history, before)
+	}
+}
+
+// gt dolt rebase compares the rebased branch with main before it swaps them:
+// a branch that differs is refused, one that matches is accepted.
+func TestRealDolt_RebaseVerifyBeforeSwap(t *testing.T) {
+	_, db := startFlattenDolt(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	flattenExec(t, db, "CALL DOLT_BRANCH('compact-work', 'main')")
+	if err := rebaseVerifyBeforeSwap(ctx, db, "compact-work"); err != nil {
+		t.Fatalf("identical branch refused: %v", err)
+	}
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, query := range []string{
+		"USE `gt/compact-work`",
+		"INSERT INTO issues VALUES (99)",
+		"CALL DOLT_COMMIT('-Am', 'diverge')",
+	} {
+		if _, err := conn.ExecContext(ctx, query); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	err = rebaseVerifyBeforeSwap(ctx, db, "compact-work")
+	if !errors.Is(err, errMaintainIntegrity) {
+		t.Fatalf("diverged branch: err = %v, want an integrity error", err)
 	}
 }

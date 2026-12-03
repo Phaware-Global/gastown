@@ -297,6 +297,14 @@ func runDoltRebase(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("ABORT: main HEAD moved during rebase (%s → %s)", shortHash(preHead), shortHash(currentHead))
 	}
 
+	// Compare before the swap: the rebased history must hold exactly what main
+	// holds, or main is left alone. Squashing never changes the final tree.
+	if err := rebaseVerifyBeforeSwap(ctx, db, workBranch); err != nil {
+		rebaseCleanupAll(db, baseBranch, workBranch)
+		return fmt.Errorf("ABORT: main left unchanged: %w", err)
+	}
+	fmt.Printf("  %s Integrity verified before the swap\n", style.Bold.Render("✓"))
+
 	// Step 8: Swap branches — make compact-work the new main.
 	// We're already on compact-work from the rebase.
 	if _, err := db.ExecContext(ctx, "CALL DOLT_BRANCH('-D', 'main')"); err != nil {
@@ -314,35 +322,6 @@ func runDoltRebase(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Printf("  Branch swap complete — compact-work is now main\n")
 
-	// Step 9: Verify integrity — row counts must match pre-flight.
-	// This runs AFTER the branch swap so we're reading from the new main,
-	// not from compact-work (which may have different table visibility during rebase).
-	postCounts, err := flattenGetRowCounts(db, dbName)
-	if err != nil {
-		fmt.Printf("  %s WARNING: could not verify row counts after rebase: %v\n",
-			style.Bold.Render("!"), err)
-		fmt.Printf("  Branch swap already complete — verify manually with 'gt dolt status'\n")
-	} else {
-		integrityOK := true
-		for table, preCount := range preCounts {
-			postCount, ok := postCounts[table]
-			if !ok {
-				fmt.Printf("  %s INTEGRITY WARNING: table %q missing after rebase (was %d rows)\n",
-					style.Bold.Render("!"), table, preCount)
-				integrityOK = false
-			} else if preCount != postCount {
-				fmt.Printf("  %s INTEGRITY WARNING: %q row count changed: pre=%d post=%d\n",
-					style.Bold.Render("!"), table, preCount, postCount)
-				integrityOK = false
-			}
-		}
-		if integrityOK {
-			fmt.Printf("  %s Integrity verified (%d tables match)\n", style.Bold.Render("✓"), len(preCounts))
-		} else {
-			fmt.Printf("  %s Some integrity checks failed — review above warnings\n", style.Bold.Render("!"))
-		}
-	}
-
 	// Verify final state.
 	var finalCount int
 	if err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM `%s`.dolt_log", dbName)).Scan(&finalCount); err == nil {
@@ -352,6 +331,21 @@ func runDoltRebase(cmd *cobra.Command, args []string) error {
 	fmt.Printf("\n%s Surgical rebase complete: %d → %d commits (kept %d recent)\n",
 		style.Bold.Render("✓"), commitCount, finalCount, doltRebaseKeepRecent)
 	return nil
+}
+
+// rebaseVerifyBeforeSwap errors unless workBranch holds exactly what main holds
+// (row counts and database content hash). Nothing has been swapped yet when it
+// runs, so an error leaves main intact.
+func rebaseVerifyBeforeSwap(ctx context.Context, db *sql.DB, workBranch string) error {
+	want, err := doltserver.ReadBranchContents(ctx, db, "main")
+	if err != nil {
+		return fmt.Errorf("read main contents: %w", err)
+	}
+	got, err := doltserver.ReadBranchContents(ctx, db, workBranch)
+	if err != nil {
+		return fmt.Errorf("read %s contents: %w", workBranch, err)
+	}
+	return doltserver.CompareFlattenContents(want, got)
 }
 
 // rebaseCleanup removes leftover branches from a previous failed rebase.
