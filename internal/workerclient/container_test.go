@@ -210,10 +210,11 @@ func TestBringUp_RemovesAStaleContainerBeforeTheWorktree(t *testing.T) {
 	}
 	svc.mu.Unlock()
 
-	// The previous session's worktree, which the stale container has mounted.
+	// The previous session's worktree, which the stale container has mounted:
+	// a clone with nothing unsaved, so the bringup may replace it.
 	worktree := filepath.Join(svc.cfg.StateDir, "worktrees", "a-b", "c")
-	sentinel := filepath.Join(worktree, "left-by-the-previous-session")
-	require.NoError(t, os.MkdirAll(worktree, 0755))
+	git(t, townRoot, "clone", "-q", filepath.Join(townRoot, "a-b", ".repo.git"), worktree)
+	sentinel := filepath.Join(worktree, ".git", "left-by-the-previous-session")
 	require.NoError(t, os.WriteFile(sentinel, []byte("x"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(dockerDir, "sentinel"), []byte(sentinel), 0644))
 

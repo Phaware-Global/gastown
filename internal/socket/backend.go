@@ -214,15 +214,16 @@ func (b *SocketBackend) provisionOnce(ctx context.Context, spec execution.Poleca
 	// The session id names the polecat, not its work: a polecat that finished
 	// one bead and is started on the next has a new branch, while the worker
 	// still holds the session, worktree and branch of the old one. That
-	// session is torn down (which flushes it) and a fresh one opened below.
+	// session is released and a fresh one opened below. The worker refuses the
+	// release, and so the provision, while the old worktree holds unsaved work.
+	// It also answers busy until the old agent has exited, which is waited for.
 	//
 	// A provision with no branch (the host worktree is detached, or its
 	// branch could not be read) says nothing about the session being stale,
 	// so it reattaches whatever the session is on. A worker that predates the
 	// summary's branch reports none; when a branch is asked for, its session
-	// cannot be told apart from a stale one and is replaced too. Reusing it
-	// unseen is the failure this guards against, and such a worker only takes
-	// its upgrade once the session is gone.
+	// cannot be told apart from a stale one. It cannot check for unsaved work
+	// either, so the provision is refused rather than the session reused unseen.
 	for i, sess := range c.ack.Sessions {
 		if sess.Session != spec.Session || sess.State == "orphaned" {
 			continue
@@ -232,12 +233,16 @@ func (b *SocketBackend) provisionOnce(ctx context.Context, spec execution.Poleca
 		}
 		slog.Default().Info("socket: replacing a live session that is on another branch",
 			"session", spec.Session, "branch", sess.Branch, "want", spec.Branch)
-		tdCtx, cancel := context.WithTimeout(ctx, controlTimeout)
-		err := teardownOn(tdCtx, c, spec.Session)
-		// The connection's deadline is the context's, and can fire first.
-		timedOut := tdCtx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)
-		cancel()
-		// A teardown that empties the worker is also when it applies a staged
+		var timedOut bool
+		err := execution.RetryBusy(ctx, func() error {
+			tdCtx, cancel := context.WithTimeout(ctx, controlTimeout)
+			defer cancel()
+			err := releaseOn(tdCtx, c, spec.Session)
+			// The connection's deadline is the context's, and can fire first.
+			timedOut = tdCtx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)
+			return err
+		})
+		// A release that empties the worker is also when it applies a staged
 		// binary: it exits for its supervisor before it can answer. So a
 		// connection that drops here, rather than a refusal or a worker that
 		// hangs, is taken for that restart, whether or not this provision did
@@ -348,6 +353,9 @@ func (b *SocketBackend) provisionOnce(ctx context.Context, spec execution.Poleca
 		if resp.Code == "restarting" {
 			return execution.Endpoint{}, fmt.Errorf("%w: %s", errWorkerRestarting, resp.Msg)
 		}
+		if sentinel := refusal(resp.Code); errors.Is(sentinel, execution.ErrUnsavedWork) {
+			return execution.Endpoint{}, fmt.Errorf("socket: worker rejected session %s: %w: %q", spec.Session, sentinel, resp.Msg)
+		}
 		return execution.Endpoint{}, fmt.Errorf("socket: worker rejected session %s: %s: %s", spec.Session, resp.Code, resp.Msg)
 	default:
 		return execution.Endpoint{}, fmt.Errorf("socket: unexpected response %q to session bringup", resp.Type)
@@ -405,7 +413,7 @@ func (b *SocketBackend) Teardown(ctx context.Context, ep execution.Endpoint) err
 	return teardownOn(ctx, c, ep.ID)
 }
 
-// Release ends an abandoned session only if the worker finds nothing in its
+// Release ends a session only if the worker finds nothing in its
 // worktree would be lost (see execution.Backend). No shutdown precedes it: a
 // kept session stays as it was, so a restarted polecat can still attach.
 func (b *SocketBackend) Release(ctx context.Context, ep execution.Endpoint) error {
@@ -417,22 +425,40 @@ func (b *SocketBackend) Release(ctx context.Context, ep execution.Endpoint) erro
 		return err
 	}
 	defer func() { _ = c.close() }()
-	resp, err := c.request(ctx, &sockproto.Message{Type: sockproto.TypeReleaseIdle, Session: ep.ID})
+	return releaseOn(ctx, c, ep.ID)
+}
+
+// refusal is the execution sentinel for a worker's error code, nil if none.
+func refusal(code string) error {
+	return map[string]error{
+		sockproto.CodeUnsavedWork:         execution.ErrUnsavedWork,
+		sockproto.CodeOrphanedUnsavedWork: execution.ErrOrphanedUnsavedWork,
+		sockproto.CodeUnknown:             execution.ErrReleaseUnsupported,
+		"busy":                            execution.ErrBusy,
+	}[code]
+}
+
+// releaseOn sends release_idle for session on an open control connection.
+func releaseOn(ctx context.Context, c *conn, session string) error {
+	resp, err := c.request(ctx, &sockproto.Message{Type: sockproto.TypeReleaseIdle, Session: session})
 	if err != nil {
-		return fmt.Errorf("socket: release %s: %w", ep.ID, err)
+		return fmt.Errorf("socket: release %s: %w: %w", session, errNoReply, err)
 	}
-	if resp.Type == sockproto.TypeError {
-		sentinel := map[string]error{
-			sockproto.CodeUnsavedWork:         execution.ErrUnsavedWork,
-			sockproto.CodeOrphanedUnsavedWork: execution.ErrOrphanedUnsavedWork,
-			sockproto.CodeUnknown:             execution.ErrReleaseUnsupported,
-		}[resp.Code]
-		if sentinel != nil {
-			return fmt.Errorf("socket: release %s: %w: %s", ep.ID, sentinel, resp.Msg)
+	if resp.Type != sockproto.TypeError {
+		return nil
+	}
+	if resp.Code == "no_session" {
+		return fmt.Errorf("socket: release %s: %w: %q", session, errNoSession, resp.Msg)
+	}
+	if sentinel := refusal(resp.Code); sentinel != nil {
+		if errors.Is(sentinel, execution.ErrReleaseUnsupported) {
+			// Nothing automatic ends this session, and the worker applies a
+			// pushed binary only once it holds none.
+			return fmt.Errorf("socket: release %s: %w: %q (the worker is too old: save the session's work on it, then see `gt worker teardown --help`)", session, sentinel, resp.Msg)
 		}
-		return fmt.Errorf("socket: release %s: %s: %s", ep.ID, resp.Code, resp.Msg)
+		return fmt.Errorf("socket: release %s: %w: %q", session, sentinel, resp.Msg)
 	}
-	return nil
+	return fmt.Errorf("socket: release %s: %s: %q", session, resp.Code, resp.Msg)
 }
 
 // errNoReply marks a request the worker never answered: the connection
