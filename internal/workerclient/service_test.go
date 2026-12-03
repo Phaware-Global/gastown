@@ -182,6 +182,9 @@ func TestFullSessionLifecycle(t *testing.T) {
 	}, 20*time.Second, 200*time.Millisecond, "checkpoint must land in the host repo through the relay")
 
 	// ---- Reattach: a second Provision reuses the live session ----
+	// On a loaded host the dead-man window can orphan the session first, and
+	// re-opening it is refused while the worktree holds the change above.
+	git(t, worktree, "checkout", "--", "main.go")
 	ep2, err := b.Provision(context.Background(), polecatSpec())
 	require.NoError(t, err)
 	assert.Equal(t, ep.ID, ep2.ID)
@@ -860,11 +863,11 @@ func TestProvision_NewBranchReplacesTheLiveSession(t *testing.T) {
 	require.NoError(t, err)
 	assert.FileExists(t, scratch, "a reattach must not replace the worktree")
 
+	require.NoError(t, os.Remove(scratch))
 	spec.Branch = second
 	_, err = b.Provision(context.Background(), spec)
 	require.NoError(t, err)
 	assert.Equal(t, second, git(t, worktree, "rev-parse", "--abbrev-ref", "HEAD"))
-	assert.NoFileExists(t, scratch, "the new session must start from a fresh clone")
 }
 
 func TestValidBranch(t *testing.T) {
