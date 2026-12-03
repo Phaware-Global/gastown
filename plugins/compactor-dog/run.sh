@@ -136,6 +136,84 @@ log() {
   echo "[compactor-dog] $*"
 }
 
+# db_contents DB BRANCH: the content hash of the database at BRANCH and its
+# per-table row counts, as one comparable line.
+db_contents() {
+  local db="$1" branch="$2" hash tables table out
+  hash=$(dolt_query "$db" "SELECT DOLT_HASHOF_DB('$branch')" | head -1)
+  tables=$(dolt_query "$db" "SHOW FULL TABLES AS OF '$branch'" | grep ',BASE TABLE$' | sed 's/,BASE TABLE$//' | sort)
+  [[ -n "$hash" ]] || return 1
+  out="$hash"
+  while IFS= read -r table; do
+    [[ -z "$table" ]] && continue
+    validate_name "$table" "table" || return 1
+    out="$out|$table=$(dolt_query "$db" "SELECT COUNT(*) FROM \`$table\` AS OF '$branch'" | head -1)"
+  done <<< "$tables"
+  printf '%s\n' "$out"
+}
+
+# db_state DB: what main holds: its commit and the content hashes of its staged
+# and working roots (the working root includes dolt-ignored tables).
+db_state() {
+  dolt_query "$1" "SELECT CONCAT_WS(',', HASHOF('main'), DOLT_HASHOF_DB('STAGED'), DOLT_HASHOF_DB('WORKING'))" | head -1 | tr -d '"'
+}
+
+# flatten_verified DB ROOT_HASH MESSAGE: flatten DB's history to one commit on
+# top of ROOT_HASH. The flattened commit is built on a temporary branch and
+# compared with main's contents there; main is soft-reset onto it only if they
+# match and main did not change meanwhile (Dolt has no compare-and-swap for a
+# branch, so a commit landing between the last check and the reset drops out of
+# history; its rows stay in the working set). Main is never reset to the root
+# first and checked afterwards.
+# Returns 0 flattened and live; 10 nothing to commit; 11 writers active; 12
+# integrity mismatch; 1 any other failure. Anything but 0 leaves main's history
+# unchanged. FLATTEN_QUIET (seconds, default 5) is how long main must stay
+# unchanged before the flatten starts.
+flatten_verified() {
+  local db="$1" root="$2" msg="$3" before after head branch want got flat out rc=0
+  validate_hash "$root" "root commit" || return 1
+  before=$(db_state "$db")
+  [[ -n "$before" ]] || return 1
+  sleep "${FLATTEN_QUIET:-5}"
+  after=$(db_state "$db")
+  [[ "$after" == "$before" ]] || return 11
+  head="${before%%,*}"
+
+  branch="gt-flatten-$$-$(date +%s)"
+  dolt_exec "$db" "CALL DOLT_BRANCH('$branch', '$head')" || return 1
+  want=$(db_contents "$db" "$branch") || rc=1
+  if [[ $rc -eq 0 ]]; then
+    # One session: the current branch is session state.
+    out=$(dolt --host="$DOLT_HOST" --port="$DOLT_PORT" --no-tls -u "$DOLT_USER" -p "" --use-db "$db" \
+      sql -q "USE \`$db/$branch\`; CALL DOLT_RESET('--soft', '$root'); CALL DOLT_COMMIT('-Am', '$msg')" 2>&1 >/dev/null) || rc=1
+    if [[ $rc -ne 0 ]]; then
+      printf '%s\n' "$out" >> "$LOGFILE"
+      if [[ "$out" == *"nothing to commit"* ]]; then rc=10; fi
+    fi
+  fi
+  if [[ $rc -eq 0 ]]; then
+    got=$(db_contents "$db" "$branch") || rc=1
+    if [[ $rc -eq 0 && "$got" != "$want" ]]; then
+      log "  integrity mismatch: before=$want flattened=$got"
+      rc=12
+    fi
+  fi
+  if [[ $rc -eq 0 ]]; then
+    flat=$(dolt_query "$db" "SELECT HASHOF('$branch')" | head -1)
+    validate_hash "$flat" "flattened commit" || rc=1
+  fi
+  if [[ $rc -eq 0 ]]; then
+    after=$(db_state "$db")
+    if [[ "$after" != "$before" ]]; then
+      rc=11
+    else
+      dolt_exec "$db" "USE \`$db/main\`; CALL DOLT_RESET('--soft', '$flat')" || rc=1
+    fi
+  fi
+  dolt_exec "$db" "CALL DOLT_BRANCH('-D', '$branch')" || log "  [handled] could not delete temporary branch $branch in $db"
+  return "$rc"
+}
+
 # INVARIANT: a database with a configured Dolt remote is never flattened in a
 # cycle that cannot push to it. Flatten rewrites the commit graph, so a remote
 # we could not push after it keeps an old HEAD that is no longer in local
@@ -467,9 +545,7 @@ COMPACTED=0
 ERRORS=0
 ERROR_DETAILS=""
 
-# Temp file for pre-flight row counts (bash 3.2 compatible — no associative arrays).
-PRE_COUNTS_FILE=$(mktemp /tmp/compactor-dog-precounts.XXXXXX)
-trap 'rmdir "$LOCKFILE" 2>/dev/null; rm -f "$LOGFILE" "$PRE_COUNTS_FILE"' EXIT
+trap 'rmdir "$LOCKFILE" 2>/dev/null; rm -f "$LOGFILE"' EXIT
 
 for entry in "${CANDIDATES[@]}"; do
   DB="${entry%%:*}"
@@ -477,27 +553,6 @@ for entry in "${CANDIDATES[@]}"; do
 
   log ""
   log "=== Compacting $DB ($COMMIT_COUNT commits) ==="
-
-  # Step 3a: Record pre-flight row counts for integrity verification.
-  log "  Recording pre-flight row counts..."
-  PRE_TABLES=$(dolt_query "$DB" \
-    "SELECT table_name FROM information_schema.tables WHERE table_schema = '$DB' AND table_name NOT LIKE 'dolt_%' AND table_type = 'BASE TABLE'")
-
-  # Clear pre-counts file for this database.
-  : > "$PRE_COUNTS_FILE"
-  TABLE_COUNT=0
-
-  while IFS= read -r TABLE; do
-    [[ -z "$TABLE" ]] && continue
-    if ! validate_name "$TABLE" "table"; then
-      continue
-    fi
-    ROW_COUNT=$(dolt_query "$DB" "SELECT COUNT(*) FROM \`$TABLE\`" 2>/dev/null | head -1)
-    printf '%s\t%s\n' "$TABLE" "${ROW_COUNT:-0}" >> "$PRE_COUNTS_FILE"
-    TABLE_COUNT=$((TABLE_COUNT + 1))
-  done <<< "$PRE_TABLES"
-
-  log "  Pre-flight: $TABLE_COUNT tables recorded"
 
   # Step 3a.5: Fetch from remote before compaction to check for divergence.
   # Without this, flatten rewrites the commit graph and DoltHub push can never
@@ -573,83 +628,43 @@ for entry in "${CANDIDATES[@]}"; do
   fi
   log "  Root commit: ${ROOT_HASH:0:8}"
 
-  # Step 3c: Soft-reset to root commit (moves parent pointer, keeps data staged).
-  log "  Soft-resetting to root..."
-  if ! dolt_exec "$DB" "CALL DOLT_RESET('--soft', '$ROOT_HASH')"; then
-    log "  ERROR: Soft reset failed for $DB"
-    ERRORS=$((ERRORS + 1))
-    ERROR_DETAILS="${ERROR_DETAILS}${DB}: soft reset failed\n"
-    continue
-  fi
-
-  # Step 3d: Commit all data as a single commit.
-  # "nothing to commit" is valid when soft-reset lands on identical data
-  # (e.g., only commit metadata changed, not table content). dolt_exec
-  # sends stderr to LOGFILE, so check LOGFILE for the "nothing to commit"
-  # message when the command fails.
-  COMMIT_MSG="compaction: flatten history to single commit"
-  log "  Committing flattened data..."
-  if ! dolt_exec "$DB" "CALL DOLT_COMMIT('-Am', '$COMMIT_MSG')"; then
-    if grep -q "nothing to commit" "$LOGFILE" 2>/dev/null; then
+  # Step 3c: Flatten on a temporary branch and verify it there (row counts and
+  # content hash against main) before main's history is replaced. A failure
+  # leaves the database as it was.
+  log "  Flattening on a temporary branch, verifying before it goes live..."
+  FLATTEN_RC=0
+  flatten_verified "$DB" "$ROOT_HASH" "compaction: flatten history to single commit" || FLATTEN_RC=$?
+  case "$FLATTEN_RC" in
+    0) ;;
+    10)
       log "  Nothing to commit (data unchanged) — compaction is a no-op, skipping"
       SKIPPED+=("$DB (nothing to commit)")
       continue
-    fi
-    log "  ERROR: Flatten commit failed for $DB"
-    ERRORS=$((ERRORS + 1))
-    ERROR_DETAILS="${ERROR_DETAILS}${DB}: commit failed\n"
-    continue
-  fi
-
-  # --- Step 4: Verify data integrity (row counts before/after) ----------------
-
-  log "  Verifying integrity..."
-  INTEGRITY_OK=true
-
-  while IFS= read -r TABLE; do
-    [[ -z "$TABLE" ]] && continue
-    if ! validate_name "$TABLE" "table"; then
+      ;;
+    11)
+      log "  Writers are active — history left unchanged, retrying next cycle"
+      SKIPPED+=("$DB (writers active)")
       continue
-    fi
-    POST_COUNT=$(dolt_query "$DB" "SELECT COUNT(*) FROM \`$TABLE\`" 2>/dev/null | head -1)
-    PRE=$(grep "^${TABLE}	" "$PRE_COUNTS_FILE" 2>/dev/null | cut -f2)
-    if [[ -z "$PRE" ]]; then
-      log "  [info] Table $TABLE appeared after compaction (new table — concurrent write)"
+      ;;
+    12)
+      log "  ERROR: Integrity check FAILED for $DB — the flattened history was NOT made live"
+      ERRORS=$((ERRORS + 1))
+      ERROR_DETAILS="${ERROR_DETAILS}${DB}: integrity check failed (history left unchanged)\n"
+      gt escalate "compactor-dog: integrity failure in $DB" -s HIGH \
+        --reason "The flattened history of $DB did not match main (row counts or content hash), so it was NOT made live. History is unchanged; inspect before retrying." 2>/dev/null || true
       continue
-    fi
-    # Only fail on data loss (postCount < preCount).
-    # postCount > preCount is safe: concurrent writes during flatten add rows
-    # (merge base shifts, txn is preserved — see compactor_dog.go).
-    if [[ -n "$POST_COUNT" && "$POST_COUNT" -lt "$PRE" ]]; then
-      log "  INTEGRITY FAILURE: $DB.$TABLE — data loss: pre=$PRE post=$POST_COUNT"
-      INTEGRITY_OK=false
-    fi
-  done <<< "$PRE_TABLES"
-
-  # Check for missing tables (tables present before but gone after).
-  POST_TABLES=$(dolt_query "$DB" \
-    "SELECT table_name FROM information_schema.tables WHERE table_schema = '$DB' AND table_name NOT LIKE 'dolt_%' AND table_type = 'BASE TABLE'")
-  while IFS=$'\t' read -r TABLE _; do
-    [[ -z "$TABLE" ]] && continue
-    if ! printf '%s' "$POST_TABLES" | grep -qx "$TABLE"; then
-      log "  INTEGRITY FAILURE: Table $TABLE missing after compaction"
-      INTEGRITY_OK=false
-    fi
-  done < "$PRE_COUNTS_FILE"
-
-  if ! $INTEGRITY_OK; then
-    log "  ERROR: Integrity check FAILED for $DB"
-    log "  WARNING: DATABASE LEFT IN COMPACTED STATE — MANUAL INSPECTION REQUIRED"
-    ERRORS=$((ERRORS + 1))
-    ERROR_DETAILS="${ERROR_DETAILS}${DB}: integrity check failed (DB left in compacted state)\n"
-    gt escalate "compactor-dog: integrity failure in $DB" -s HIGH \
-      --reason "Row count mismatch after flatten compaction on $DB. DATABASE LEFT IN COMPACTED STATE — MANUAL INSPECTION REQUIRED." 2>/dev/null || true
-    continue
-  fi
+      ;;
+    *)
+      log "  ERROR: Flatten failed for $DB"
+      ERRORS=$((ERRORS + 1))
+      ERROR_DETAILS="${ERROR_DETAILS}${DB}: flatten failed (history left unchanged)\n"
+      continue
+      ;;
+  esac
 
   # Verify final commit count
   FINAL_COUNT=$(dolt_query "$DB" "SELECT COUNT(*) AS cnt FROM dolt_log" 2>/dev/null | head -1)
-  log "  Integrity verified ($TABLE_COUNT tables). $FINAL_COUNT commits remain."
+  log "  Flattened history verified before it went live. $FINAL_COUNT commits remain."
 
   # --- Step 5: Run dolt_gc after compaction -----------------------------------
 

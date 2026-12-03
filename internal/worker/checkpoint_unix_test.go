@@ -4,10 +4,10 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -15,13 +15,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// git blocks forever opening a FIFO, and the agent needs no privilege to
-// leave one where `add -u` looks for attributes.
-func TestCheckpoint_FIFOAttributesFailsWithinGitTimeout(t *testing.T) {
+// slowGit puts a git on PATH that stalls before running the named commands.
+func slowGit(t *testing.T, seconds int, commands string) {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), fmt.Appendf(nil, `#!/bin/sh
+for a in "$@"; do case "$a" in %s) sleep %d ;; esac; done
+exec "%s" "$@"
+`, commands, seconds, realGit), 0755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestCheckpoint_HungLocalGitFailsWithinGitTimeout(t *testing.T) {
 	wt, _, c := newCheckpointRepo(t)
-	c.GitTimeout = time.Second
 	require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("v2\n"), 0644))
-	require.NoError(t, syscall.Mkfifo(filepath.Join(wt, ".gitattributes"), 0644))
+	c.GitTimeout = 3 * time.Second
+	slowGit(t, 30, "hash-object")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -39,16 +50,8 @@ func TestCheckpoint_NetworkGitOutlivesGitTimeout(t *testing.T) {
 	c.GitTimeout = 3 * time.Second
 	require.NoError(t, os.WriteFile(filepath.Join(wt, "main.go"), []byte("v2\n"), 0644))
 
-	// Host git reads no repository config that could slow the transport, so
-	// the delay comes from a git wrapper on PATH.
-	realGit, err := exec.LookPath("git")
-	require.NoError(t, err)
-	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(`#!/bin/sh
-for a in "$@"; do case "$a" in push|ls-remote) sleep 4 ;; esac; done
-exec "`+realGit+`" "$@"
-`), 0755))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Host git reads no repository config that could slow the transport.
+	slowGit(t, 4, "push|ls-remote")
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

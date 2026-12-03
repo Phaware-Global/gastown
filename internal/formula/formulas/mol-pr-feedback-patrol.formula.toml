@@ -19,17 +19,41 @@ per rig, or configure a single instance to scan multiple repos.
 ## Dispatch Strategy
 
 For each actionable PR finding, the patrol:
-1. Checks for an existing open bead tagged with the PR number (dedup guard)
+1. Checks for an unclosed bead tagged with the PR number and finding type (dedup guard)
 2. If no existing bead, creates a new bead with PR context (URL, type, check names)
 3. Slings a polecat to the appropriate rig to address the finding
 
-One bead per PR item. If a bead already exists for that PR, it is skipped.
+One bead per PR and finding type. Slung beads are hooked or in progress, so any
+status other than closed counts as existing.
+
+## Failed Slings
+
+A sling that fails (rig full, worker down) leaves its bead open, unassigned, and
+marked with labels. The patrol never closes it and never creates a second bead for
+the same PR and type, so a lasting failure costs a few label updates, not a new
+bead every cycle.
+
+| Label | Meaning |
+|-------|---------|
+| `sling-failures-N` | N consecutive failed slings of this bead |
+| `sling-retry-T` | Unix time T before which the patrol does not sling it again |
+| `sling-halted` | the failures reached `sling_max_failures`: no more retries |
+| `sling-escalated` | the halt was escalated |
+
+The wait after failure N is `sling_backoff_base_seconds` doubled N-1 times, up to
+`sling_backoff_cap_seconds`. A bead in backoff counts as being handled. Once its
+time has passed, the next cycle slings the same bead again; on success the failure
+labels are removed. Failure number `sling_max_failures` halts the bead and escalates
+once; the patrol then skips it until a human fixes the cause and closes it, and
+the next cycle dispatches the PR again with a new bead. A retry creates no bead,
+so max_open_beads does not hold it back.
 
 ## PR Actionability Criteria
 
 A PR is actionable if any of the following are true:
 - reviewDecision == "CHANGES_REQUESTED"
-- statusCheckRollup contains any check with state FAILURE or ERROR
+- statusCheckRollup contains a check run with conclusion FAILURE, TIMED_OUT or
+  STARTUP_FAILURE, or a status context with state FAILURE or ERROR
 - Any unresolved review thread (requires additional gh api call)
 
 Draft PRs are excluded from actionability by default.
@@ -74,11 +98,14 @@ start the cycle again from list-open-prs. Never use another cycle's directory.
 | base_branch | main | Base branch filter for open PRs |
 | scan_interval_seconds | 300 | Seconds to sleep between patrol cycles |
 | exclude_drafts | true | Whether to skip draft PRs |
-| max_open_beads | 20 | Stop dispatching if this many open PR-patrol beads exist (safety valve) |
+| max_open_beads | 20 | Stop creating beads if this many unclosed PR-patrol beads exist (safety valve) |
+| sling_backoff_base_seconds | 300 | Wait after a bead's first failed sling; doubles with each further failure |
+| sling_backoff_cap_seconds | 21600 | Longest wait between slings of a failing bead |
+| sling_max_failures | 5 | Consecutive failed slings after which the bead is halted and escalated |
 | patrol_label | pr-feedback-patrol | Label applied to dispatched beads for dedup tracking |"""
 
 formula = "mol-pr-feedback-patrol"
-version = 2
+version = 3
 
 [vars]
 [vars.wisp_type]
@@ -106,12 +133,24 @@ description = "Whether to skip draft PRs (true/false)"
 default = "true"
 
 [vars.max_open_beads]
-description = "Safety valve — stop dispatching if this many pr-feedback-patrol beads are already open"
+description = "Safety valve — stop dispatching if this many pr-feedback-patrol beads are not yet closed"
 default = "20"
 
 [vars.patrol_label]
 description = "Label applied to dispatched beads used for dedup guard"
 default = "pr-feedback-patrol"
+
+[vars.sling_backoff_base_seconds]
+description = "Seconds to wait after a bead's first failed sling; the wait doubles with each further failure"
+default = "300"
+
+[vars.sling_backoff_cap_seconds]
+description = "Longest wait in seconds between slings of a failing bead"
+default = "21600"
+
+[vars.sling_max_failures]
+description = "Consecutive failed slings after which a bead is halted and escalated once"
+default = "5"
 
 [[steps]]
 id = "list-open-prs"
@@ -303,10 +342,10 @@ Identify PRs where CI checks have failed or errored.
 ```bash
 PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
 [ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
-jq '[.[] | select(
-  .statusCheckRollup != null and
-  (.statusCheckRollup | map(select(.state == "FAILURE" or .state == "ERROR")) | length > 0)
-)]' "$PATROL_DIR/open-prs-filtered.json" > "$PATROL_DIR/prs-ci-failing.json"
+# Check runs report .conclusion and .name; status contexts report .state and .context.
+jq 'def failed: (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE"))
+    or (.state | IN("FAILURE", "ERROR"));
+  [.[] | select(any(.statusCheckRollup[]?; failed))]' "$PATROL_DIR/open-prs-filtered.json" > "$PATROL_DIR/prs-ci-failing.json"
 
 CI_COUNT=$(jq length "$PATROL_DIR/prs-ci-failing.json")
 echo "PRs with failing CI: ${CI_COUNT}"
@@ -318,16 +357,18 @@ PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
 [ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
 jq -c '
   def clean(n): gsub("[\\\\p{Cc}\\\\p{Cf}\\\\p{Zl}\\\\p{Zp}]+"; " ") | .[0:n];
+  def failed: (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE"))
+    or (.state | IN("FAILURE", "ERROR"));
   .[] | {type: "ci-failure", number, url, title: (.title | clean(200)),
-         checks: [.statusCheckRollup[] | select(.state == "FAILURE" or .state == "ERROR")
-                  | .name // "" | clean(100)][0:10]}
+         checks: [.statusCheckRollup[] | select(failed)
+                  | .name // .context // "" | clean(100)][0:10]}
 ' "$PATROL_DIR/prs-ci-failing.json" >> "$PATROL_DIR/patrol-findings.txt"
 ```
 
 **3. Dedup findings:**
 A PR may appear in both review-feedback and ci-failure categories. That is fine —
 each creates a separate, distinctly-typed bead. The dedup guard (next step)
-checks for existing open beads by PR number AND type.
+checks for unclosed beads by PR number AND type.
 
 **Exit criteria:** $PATROL_DIR/patrol-findings.txt contains all actionable PRs (review + CI).
 """
@@ -339,19 +380,80 @@ needs = ["check-review-status", "check-ci-status"]
 description = """
 For each finding in $PATROL_DIR/patrol-findings.txt, create a work bead and sling a polecat.
 
-**Safety valve — check open bead count first:**
-```bash
-OPEN_COUNT=$(bd list --label {{patrol_label}} --status open 2>/dev/null | wc -l || echo "0")
-if [ "$OPEN_COUNT" -ge {{max_open_beads}} ]; then
-  echo "Safety valve: ${OPEN_COUNT} open patrol beads already exist (max {{max_open_beads}}). Skipping dispatch."
-  exit 0
-fi
-```
+Count beads from `--json` output only: the text output of an empty `bd list` is a
+line of its own. Without `--status`, `bd list` returns every unclosed bead.
+
+**Safety valve — the loop below counts unclosed patrol beads before EACH new bead**
+and stops at {{max_open_beads}}, so one cycle cannot create beads past the cap. A
+count that fails stops the loop too. Slinging a bead again after a failed sling
+creates no bead, so the cap does not apply to it.
+
+**Failed slings:** a bead whose sling failed stays open and unassigned, carrying
+`sling-failures-N` and `sling-retry-T` labels (see the formula description). The
+dedup guard treats it as being handled until time T, then slings the same bead
+again. Failure {{sling_max_failures}} halts it with `sling-halted`, escalates once, and
+stops retries until a human closes the bead. Never close a bead just because its
+sling failed.
 
 **For each finding:**
 ```bash
 PATROL_DIR='<PATROL_DIR printed by list-open-prs>'
 [ -d "$PATROL_DIR" ] || { echo "PATROL_DIR is not set to this cycle's directory" >&2; exit 1; }
+NOW=$(date +%s) || exit 1
+# True when no more beads may be created: the cap is reached or the count failed.
+at_cap() {
+  if ! LIST=$(bd list --label "{{patrol_label}}" --limit 0 --json) ||
+     ! OPEN_COUNT=$(printf '%s\\n' "$LIST" | jq -e 'arrays | length'); then
+    echo "Safety valve: cannot count patrol beads. Skipping dispatch."
+    return 0
+  fi
+  if [ "$OPEN_COUNT" -ge {{max_open_beads}} ]; then
+    echo "Safety valve: ${OPEN_COUNT} unclosed patrol beads already exist (max {{max_open_beads}}). Skipping dispatch."
+    return 0
+  fi
+  return 1
+}
+
+# Escalate a halted bead ($1) once. The sling-escalated label is added only after
+# the escalation went out, so a failed escalation is tried again next cycle.
+escalate_halted() {
+  if gt escalate "PR patrol: sling keeps failing for PR #${PR_NUM} (${TYPE})" --severity medium \\
+       --reason "Slinging $1 to {{rig}} failed {{sling_max_failures}} times in a row. Retries have stopped. Fix the cause, then close $1: the next cycle dispatches the PR again with a new bead."; then
+    bd update "$1" --add-label sling-escalated ||
+      echo "Warning: could not mark $1 escalated; the next cycle escalates it again"
+  else
+    echo "Warning: could not escalate $1; the next cycle tries again"
+  fi
+}
+
+# Record a failed sling of bead $1 that had $2 failures before. The other arguments
+# are the bead's old sling-failures-N and sling-retry-T labels, which are replaced.
+sling_failed() {
+  local bead=$1 fails=$(( $2 + 1 )) delay={{sling_backoff_base_seconds}} step=1 old args
+  shift 2
+  args=(--add-label "sling-failures-${fails}")
+  for old in "$@"; do args+=(--remove-label "$old"); done
+  while [ "$step" -lt "$fails" ] && [ "$delay" -lt {{sling_backoff_cap_seconds}} ]; do
+    delay=$(( delay * 2 ))
+    step=$(( step + 1 ))
+  done
+  [ "$delay" -le {{sling_backoff_cap_seconds}} ] || delay={{sling_backoff_cap_seconds}}
+  if [ "$fails" -ge {{sling_max_failures}} ]; then
+    args+=(--add-label sling-halted)
+    echo "Sling failed ${fails} times for ${bead}; no more retries until a human closes it"
+  else
+    args+=(--add-label "sling-retry-$(( NOW + delay ))")
+    echo "Sling failed for ${bead} (failure ${fails}); next try in ${delay}s"
+  fi
+  if ! bd update "$bead" "${args[@]}"; then
+    echo "Warning: could not record the failure on ${bead}; no later cycle will sling it. Close it by hand."
+    return 0
+  fi
+  if [ "$fails" -ge {{sling_max_failures}} ]; then
+    escalate_halted "$bead"
+  fi
+}
+
 # printf, not echo: zsh's echo would rewrite the backslashes in the JSON.
 while IFS= read -r FINDING; do
   TYPE=$(printf '%s\\n' "$FINDING" | jq -r '.type')
@@ -361,11 +463,43 @@ while IFS= read -r FINDING; do
   REVIEWERS=$(printf '%s\\n' "$FINDING" | jq -r '[.reviewers[]? | "@" + .] | join(", ")')
   OMITTED=$(printf '%s\\n' "$FINDING" | jq -r '.omitted // 0')
 
-  # Dedup guard: check for existing open bead for this PR + type
-  EXISTING=$(bd list --label "pr-num-${PR_NUM}" --label "{{patrol_label}}" --status open 2>/dev/null | wc -l || echo "0")
-  if [ "$EXISTING" -gt 0 ]; then
-    echo "Skipping PR #${PR_NUM} (${TYPE}): open bead already exists"
+  # Dedup guard: check for an unclosed bead for this PR + type. A failed lookup
+  # skips the finding rather than risk a duplicate.
+  if ! LIST=$(bd list --label "pr-num-${PR_NUM}" --label "pr-type-${TYPE}" --label "{{patrol_label}}" --limit 0 --json) ||
+     ! EXISTING=$(printf '%s\\n' "$LIST" | jq -e 'arrays | length'); then
+    echo "Skipping PR #${PR_NUM} (${TYPE}): dedup lookup failed"
     continue
+  fi
+  # An existing bead is being handled, unless it is open with failed slings: then it
+  # is slung again once its backoff has passed, and not at all once it is halted.
+  RETRY=""
+  FAILS=0
+  OLD_LABELS=()
+  if [ "$EXISTING" -gt 0 ]; then
+    BEAD=$(printf '%s\\n' "$LIST" | jq -c '.[0]') || BEAD='{}'
+    BEAD_ID=$(printf '%s\\n' "$BEAD" | jq -r '.id // ""')
+    BEAD_STATE=$(printf '%s\\n' "$BEAD" | jq -r '.status // ""')
+    FAILS=$(printf '%s\\n' "$BEAD" | jq -r '[(.labels // [])[] | capture("^sling-failures-(?<n>[0-9]+)$").n | tonumber] | max // 0')
+    RETRY_AT=$(printf '%s\\n' "$BEAD" | jq -r '[(.labels // [])[] | capture("^sling-retry-(?<n>[0-9]+)$").n | tonumber] | max // 0')
+    HALTED=$(printf '%s\\n' "$BEAD" | jq -r 'any((.labels // [])[]; . == "sling-halted")')
+    ESCALATED=$(printf '%s\\n' "$BEAD" | jq -r 'any((.labels // [])[]; . == "sling-escalated")')
+    if [ -z "$BEAD_ID" ] || [ "$BEAD_STATE" != "open" ] || [ "${FAILS:-0}" -eq 0 ]; then
+      echo "Skipping PR #${PR_NUM} (${TYPE}): unclosed bead already exists"
+      continue
+    fi
+    if [ "$HALTED" = "true" ]; then
+      echo "Skipping PR #${PR_NUM} (${TYPE}): ${BEAD_ID} halted after ${FAILS} failed slings; close it once the cause is fixed"
+      [ "$ESCALATED" = "true" ] || escalate_halted "$BEAD_ID"
+      continue
+    fi
+    if [ "$NOW" -lt "${RETRY_AT:-0}" ]; then
+      echo "Skipping PR #${PR_NUM} (${TYPE}): ${BEAD_ID} is backing off until ${RETRY_AT} after ${FAILS} failed slings"
+      continue
+    fi
+    while IFS= read -r OLD; do
+      [ -z "$OLD" ] || OLD_LABELS+=("$OLD")
+    done < <(printf '%s\\n' "$BEAD" | jq -r '(.labels // [])[] | select(test("^sling-(failures|retry)-[0-9]+$"))')
+    RETRY=$BEAD_ID
   fi
 
   # Construct bead body based on type
@@ -424,31 +558,53 @@ ${NOTICE}
 ${EXTERNAL}
 --- END EXTERNAL CONTENT ---"
 
-  # Create the bead with dedup labels
-  BEAD_ID=$(bd create \
-    --title "$TITLE" \
-    --type task \
-    --priority 2 \
-    --label "{{patrol_label}}" \
-    --label "pr-num-${PR_NUM}" \
-    --description "$BODY" \
-    --format id 2>/dev/null)
+  if [ -n "$RETRY" ]; then
+    # The bead keeps the description it was created with.
+    BEAD_ID=$RETRY
+    echo "Slinging ${BEAD_ID} again for PR #${PR_NUM} (${TYPE}) after ${FAILS} failed slings"
+  else
+    at_cap && break
 
-  if [ -z "$BEAD_ID" ]; then
-    echo "Failed to create bead for PR #${PR_NUM} (${TYPE})"
-    continue
+    # Create the bead with dedup labels
+    BEAD_ID=$(bd create \
+      --title "$TITLE" \
+      --type task \
+      --priority 2 \
+      --label "{{patrol_label}}" \
+      --label "pr-num-${PR_NUM}" \
+      --label "pr-type-${TYPE}" \
+      --description "$BODY" \
+      --silent)
+
+    if [ -z "$BEAD_ID" ]; then
+      echo "Failed to create bead for PR #${PR_NUM} (${TYPE})"
+      continue
+    fi
+
+    echo "Created bead ${BEAD_ID} for PR #${PR_NUM} (${TYPE})"
   fi
 
-  echo "Created bead ${BEAD_ID} for PR #${PR_NUM} (${TYPE})"
-
-  # Sling a polecat to handle it
-  gt sling {{rig}} "$BEAD_ID" 2>/dev/null || echo "Warning: sling failed for ${BEAD_ID}"
+  # Sling a polecat to handle it. A failed sling leaves the bead open and unassigned
+  # with its dedup labels; sling_failed marks it for a later retry of this same bead.
+  if gt sling "$BEAD_ID" {{rig}}; then
+    if [ -n "$RETRY" ]; then
+      ARGS=()
+      for OLD in "${OLD_LABELS[@]}"; do ARGS+=(--remove-label "$OLD"); done
+      bd update "$BEAD_ID" "${ARGS[@]}" ||
+        echo "Warning: could not clear the failure labels on ${BEAD_ID}"
+    fi
+  else
+    sling_failed "$BEAD_ID" "$FAILS" "${OLD_LABELS[@]}"
+  fi
 
 done < "$PATROL_DIR/patrol-findings.txt"
 ```
 
 **Exit criteria:** All actionable PRs have either a newly created+slung bead, or were
-skipped because an open bead already exists.
+skipped because an unclosed bead already exists, is in backoff or halted, or the
+lookup failed. A bead whose sling failed stays open with its failure labels and is
+slung again after its backoff; one that reached the failure limit is escalated once.
+The loop stops creating beads at the safety valve.
 """
 
 [[steps]]

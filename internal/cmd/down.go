@@ -398,7 +398,7 @@ func runDown(cmd *cobra.Command, args []string) error {
 			fmt.Println()
 			fmt.Printf("This may indicate a process manager is respawning agents.\n")
 			fmt.Printf("Check with:\n")
-			fmt.Printf("  %s\n", style.Dim.Render("ps aux | grep claude  # Find respawned processes"))
+			fmt.Printf("  %s\n", style.Dim.Render("ps -Af | grep claude  # Find respawned processes"))
 			fmt.Printf("  %s\n", style.Dim.Render("gt status             # Verify town state"))
 			allOK = false
 		}

@@ -90,48 +90,53 @@ func TestRigWorkerPoolContextTimeout(t *testing.T) {
 }
 
 // TestRigWorkerPoolSlowRigDoesNotBlockOthers verifies that one slow rig does not
-// prevent the remaining rigs from completing within a reasonable wall-clock window.
+// prevent the remaining rigs from running. The slow rig holds its worker slot
+// until every fast rig has finished, and the fast rigs wait for it to hold that
+// slot, so the test passes only if they run alongside it. The result does not
+// depend on how fast the host is; rigTimeout only bounds a failing run.
 func TestRigWorkerPoolSlowRigDoesNotBlockOthers(t *testing.T) {
 	const (
 		slowRig    = "slow-rig"
-		rigTimeout = 200 * time.Millisecond
-		fastDelay  = 10 * time.Millisecond
+		numFast    = 4
+		rigTimeout = 30 * time.Second
 	)
 
-	pool := newRigWorkerPool(10, rigTimeout, nil)
+	pool := newRigWorkerPool(numFast+1, rigTimeout, nil)
 
+	slowStarted := make(chan struct{})
+	allFastDone := make(chan struct{})
 	var fastDone atomic.Int64
+	var slowOutlastedFast atomic.Bool
 
 	rigs := []string{slowRig, "fast-1", "fast-2", "fast-3", "fast-4"}
 
-	start := time.Now()
 	pool.runPerRig(context.Background(), rigs, func(ctx context.Context, rigName string) error {
 		if rigName == slowRig {
-			// Slow rig blocks until its context times out.
+			close(slowStarted)
 			select {
+			case <-allFastDone:
+				slowOutlastedFast.Store(true)
+				return nil
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(10 * time.Second): // never fires in practice
-				return nil
 			}
 		}
-		time.Sleep(fastDelay)
-		fastDone.Add(1)
+		select {
+		case <-slowStarted:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if fastDone.Add(1) == numFast {
+			close(allFastDone)
+		}
 		return nil
 	})
-	elapsed := time.Since(start)
 
-	// All fast rigs must have completed.
-	if got := fastDone.Load(); got != 4 {
-		t.Errorf("expected 4 fast rigs to complete, got %d", got)
+	if got := fastDone.Load(); got != numFast {
+		t.Errorf("expected %d fast rigs to complete, got %d", numFast, got)
 	}
-
-	// Total elapsed should be dominated by rigTimeout (≈200ms), not by a serial
-	// execution of the slow rig (which would exceed rigTimeout without the pool).
-	// Allow 3× to account for test environment jitter.
-	limit := 3 * rigTimeout
-	if elapsed > limit {
-		t.Errorf("runPerRig took %v, expected < %v (slow rig should not block overall)", elapsed, limit)
+	if !slowOutlastedFast.Load() {
+		t.Error("fast rigs did not complete while the slow rig was still running")
 	}
 }
 

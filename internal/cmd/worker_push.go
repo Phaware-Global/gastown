@@ -32,7 +32,8 @@ in ways that look like agent bugs.
 
 The worker installs gt-proxy-client immediately. gt-worker-client is the running
 service, so it is staged and applied when that worker next has no live session —
-a restart would abandon a polecat mid-work.`,
+a restart would abandon a polecat mid-work. A worker too old to release a
+session holding it open needs "gt worker teardown" first.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		rigName := args[0]

@@ -56,8 +56,8 @@ func checkForcedDoltPort(cmd *cobra.Command) error {
 func forcedPortRefusal(cmd *cobra.Command) error {
 	refused := false
 	switch cmd {
-	case downCmd, shutdownCmd, daemonStartCmd, daemonRunCmd, daemonStopCmd, rigAddCmd, rigRemoveCmd,
-		installCmd, repairCmd, maintainCmd:
+	case downCmd, shutdownCmd, daemonStartCmd, daemonRunCmd, daemonStopCmd, daemonEnableSupervisorCmd,
+		rigAddCmd, rigRemoveCmd, installCmd, repairCmd, maintainCmd:
 		refused = true
 	case upgradeCmd:
 		refused = !upgradeDryRun

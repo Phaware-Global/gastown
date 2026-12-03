@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -84,6 +86,73 @@ func TestMaintainRewritesHistoryOnlyAfterBackup(t *testing.T) {
 	}
 }
 
+func TestMaintainReportsUnflattenedDatabases(t *testing.T) {
+	// The refusals come from the real integrity compare.
+	mismatch := doltserver.CompareFlattenContents(doltserver.FlattenContents{Hash: "a"}, doltserver.FlattenContents{Hash: "b"})
+	tests := []struct {
+		name    string
+		errs    map[string]error // flatten result per database
+		want    []string         // substrings of the summary
+		wantErr string
+	}{
+		{name: "all flattened",
+			want: []string{"Maintenance complete", "Databases flattened: 2\n"}},
+		{name: "integrity compare refuses",
+			errs:    map[string]error{"hq": mismatch, "gt": mismatch},
+			want:    []string{"Databases flattened: 0\n", "Databases flatten refused: 2 (hq, gt)"},
+			wantErr: "flatten refused for 2 database(s): hq, gt"},
+		{name: "writers active on one database",
+			errs:    map[string]error{"gt": fmt.Errorf("%w: database changed", errMaintainWritersActive)},
+			want:    []string{"Databases flattened: 1\n", "Databases flatten refused: 1 (gt)"},
+			wantErr: "flatten refused for 1 database(s): gt"},
+		{name: "flatten errors",
+			errs:    map[string]error{"hq": errors.New("connection lost")},
+			want:    []string{"Databases flattened: 1\n", "Databases flatten failed: 1 (hq)"},
+			wantErr: "flatten failed for 1 database(s): hq"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeDoltBackup(t, "echo hq-backup; echo gt-backup", "exit 0")
+			dataDir := t.TempDir()
+			for _, db := range []string{"hq", "gt"} {
+				if err := os.Mkdir(filepath.Join(dataDir, db), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			count := func(string) (int, error) { return 500, nil }
+			infos := maintainPlanDatabases(dataDir, []string{"hq", "gt"}, count, 30*time.Second)
+
+			var err error
+			out := captureStdout(t, func() {
+				err = maintainExecute(dataDir, infos, 100, maintainOps{
+					reap:    func(string) (int, error) { return 0, nil },
+					count:   count,
+					flatten: func(db string) error { return tt.errs[db] },
+					gc:      func(string) error { return nil },
+				})
+			})
+
+			for _, want := range tt.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("output lacks %q:\n%s", want, out)
+				}
+			}
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tt.wantErr {
+				t.Errorf("error = %v, want %q", err, tt.wantErr)
+			}
+			if strings.Contains(out, "Maintenance complete") {
+				t.Errorf("output reports success:\n%s", out)
+			}
+		})
+	}
+}
+
 func TestMaintainQuoteDBName(t *testing.T) {
 	tests := []struct {
 		name string
@@ -118,7 +187,7 @@ func TestMaintainRefusesInvalidDBName(t *testing.T) {
 	}
 	for step, err := range map[string]error{
 		"count":   func() error { _, err := maintainCountCommits(&doltserver.Config{}, bad); return err }(),
-		"flatten": maintainFlattenDB(&doltserver.Config{Port: 1}, bad),
+		"flatten": maintainFlattenDB(&doltserver.Config{Port: 1}, bad, maintainFlattenOpts{}),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "invalid database name") {
 			t.Errorf("%s error = %v, want invalid database name", step, err)
