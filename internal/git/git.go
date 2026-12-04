@@ -1780,7 +1780,16 @@ func (g *Git) IsPRApproved(prNumber int) (bool, error) {
 // The method parameter should be "merge", "squash", or "rebase".
 // Returns the merge commit SHA on success.
 func (g *Git) GhPrMerge(prNumber int, method string) (string, error) {
+	return g.GhPrMergeAtHead(prNumber, method, "")
+}
+
+// GhPrMergeAtHead is GhPrMerge that, when head is non-empty, GitHub refuses if
+// the PR's head is no longer that commit.
+func (g *Git) GhPrMergeAtHead(prNumber int, method, head string) (string, error) {
 	args := []string{"pr", "merge", fmt.Sprintf("%d", prNumber), "--" + method, "--delete-branch"}
+	if head != "" {
+		args = append(args, "--match-head-commit", head)
+	}
 	cmd := exec.Command("gh", args...)
 	cmd.Dir = g.workDir
 	out, err := cmd.CombinedOutput()
@@ -2615,6 +2624,36 @@ func (g *Git) GhPrApprovedBy(prNumber int, user string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// PRApproval is a PR's newest APPROVED verdict from one reviewer.
+type PRApproval struct {
+	At       time.Time
+	CommitID string // the commit the review names, as GitHub reports it
+}
+
+// GhPrApprovals maps each lower-cased login whose newest verdict on the PR is
+// APPROVED to that review's submission time and the commit it names.
+func (g *Git) GhPrApprovals(prNumber int) (map[string]PRApproval, error) {
+	reviews, err := g.ghFetchReviews(prNumber)
+	if err != nil {
+		return nil, err
+	}
+	approvals := map[string]PRApproval{}
+	for _, r := range reviews {
+		login := strings.ToLower(r.Author.Login)
+		switch r.State {
+		case "APPROVED":
+			at, err := time.Parse(time.RFC3339, r.SubmittedAt)
+			if err != nil {
+				return nil, fmt.Errorf("parsing approval time on PR #%d: %w", prNumber, err)
+			}
+			approvals[login] = PRApproval{At: at, CommitID: r.Commit.OID}
+		case "CHANGES_REQUESTED", "DISMISSED":
+			delete(approvals, login)
+		}
+	}
+	return approvals, nil
 }
 
 // GhPrApprovalTimeAtSHA returns when user's newest verdict on the PR was

@@ -92,16 +92,23 @@ Compact commit history on databases above the commit threshold.
 Mode is configurable: "flatten" (default) or "surgical".
 
 **Flatten mode algorithm (per database):**
-1. Record pre-flight row counts for all user tables (integrity baseline)
+1. Record main's state: its commit and the content hashes of its staged and
+   working roots. Wait for the database to stay unchanged (about 5s); if main
+   changed, skip it this cycle (history untouched)
 2. Find root (earliest) commit hash
-3. USE database for session-scoped operations
-4. Soft-reset to root: CALL DOLT_RESET('--soft', '<root>') — moves parent
-   pointer, keeps all data staged (trivially cheap, per Tim Sehn)
-5. Commit all data: CALL DOLT_COMMIT('-Am', 'compaction: flatten history')
-6. Verify row counts match pre-flight (integrity check)
-7. Verify final commit count
+3. Create a temporary branch at main's commit: CALL DOLT_BRANCH('gt-flatten-<id>', '<head>')
+4. On that branch only: CALL DOLT_RESET('--soft', '<root>'), then
+   CALL DOLT_COMMIT('-Am', 'compaction: flatten history')
+5. Verify on the branch, BEFORE main moves: per-table row counts and
+   DOLT_HASHOF_DB must equal main's. A mismatch aborts with main untouched
+6. Re-check that main's state is unchanged, then soft-reset main onto the
+   flattened commit: CALL DOLT_RESET('--soft', '<flat>'). Dolt has no
+   compare-and-swap for a branch, so a commit landing between that check and
+   the reset drops out of history (its rows stay in the working set)
+7. Always delete the temporary branch; verify final commit count
 
-Concurrent writes are safe — merge base shifts but diff is just the txn.
+Main is never soft-reset to the root first and checked afterwards: a failed
+check there would leave the live database already flattened.
 
 **Surgical mode algorithm (per database):**
 1. Record pre-flight state (HEAD hash, row counts)
@@ -113,8 +120,9 @@ Concurrent writes are safe — merge base shifts but diff is just the txn.
 7. Start interactive rebase: CALL DOLT_REBASE('--interactive', 'compact-base')
 8. Read rebase plan bounds, mark old commits as squash (keep recent N)
 9. Execute rebase: CALL DOLT_REBASE('--continue')
-10. Verify row counts match pre-flight
-11. Verify HEAD hasn't moved (concurrency check)
+10. Verify HEAD hasn't moved (concurrency check)
+11. Verify compact-work's row counts and DOLT_HASHOF_DB equal main's, BEFORE the
+    swap; a mismatch aborts with main untouched
 12. Swap branches: delete main, rename compact-work to main
 13. Clean up compact-base branch
 
@@ -130,14 +138,15 @@ id = "verify"
 title = "Verify data integrity"
 needs = ["compact"]
 description = """
-Integrity verification is performed inline during compaction (row count
-comparison before/after). This step tracks the overall verification status
-across all databases.
+Integrity verification is performed inline during compaction, before the
+compacted history replaces main's (row counts and DOLT_HASHOF_DB compared with
+main's). This step tracks the overall verification status across all databases.
 
 **Verification performed per database during compact step:**
-- Pre-flight: record row counts for all user tables (excluding dolt_* system tables)
-- Post-compaction: re-count all tables, compare against pre-flight
-- Any mismatch → compaction error, database left in pre-compaction state
+- On the temporary branch: compare every user table's row count and the
+  database content hash against main's
+- Any mismatch -> compaction error, main's history left untouched (never
+  "compacted first, checked afterwards")
 
 **Exit criteria:** All compacted databases passed integrity checks."""
 

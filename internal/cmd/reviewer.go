@@ -54,9 +54,10 @@ var (
 
 	reviewerDonePR int
 
-	reviewerPassDir          string
-	reviewerConsolidatePR    int
-	reviewerConsolidateEdits string
+	reviewerPassDir                string
+	reviewerConsolidatePR          int
+	reviewerConsolidateEdits       string
+	reviewerConsolidateCarriedFrom string
 
 	reviewerConsolidateBaseReason string
 )
@@ -239,6 +240,8 @@ enabled perspective must supply a result. The diff base is not set in this file:
 
 Every posted finding traces to a raw id. The review body lists each dropped
 finding with its reason, and labels reworded and added text as the reviewer's.
+--carried-from <sha> reuses the passes of an earlier head when this PR's own
+diff is unchanged, and the body names that head.
 
 The output is the findings JSON that 'gt reviewer post' consumes:
 
@@ -325,6 +328,8 @@ func init() {
 		`JSON file of your changes to the raw findings (or "-" for stdin)`)
 	reviewerConsolidateCmd.Flags().StringVar(&reviewerConsolidateBaseReason, "base-reason", "",
 		"why --base-sha differs from the derived base (shown in the review)")
+	reviewerConsolidateCmd.Flags().StringVar(&reviewerConsolidateCarriedFrom, "carried-from", "",
+		"earlier head the passes ran at; allowed only if the PR's own diff is unchanged at --sha")
 	_ = reviewerConsolidateCmd.MarkFlagRequired("pr")
 	_ = reviewerConsolidateCmd.MarkFlagRequired("sha")
 	reviewerConsolidateCmd.Flags().StringVar(&reviewerConsolidateBaseSHA, "base-sha", "",
@@ -869,7 +874,8 @@ func runReviewerConsolidate(cmd *cobra.Command, args []string) error {
 		reviewerConsolidateBaseSHA, reviewerConsolidateBaseReason); err != nil {
 		return err
 	}
-	fs, err := consolidateVerifiedPasses(reviewerConsolidatePR, reviewerConsolidateSHA, edits)
+	fs, err := consolidateVerifiedPasses(reviewerConsolidatePR, reviewerConsolidateSHA,
+		reviewerConsolidateCarriedFrom, edits)
 	if err != nil {
 		return err
 	}

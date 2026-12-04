@@ -88,7 +88,7 @@ func TestMaintainRewritesHistoryOnlyAfterBackup(t *testing.T) {
 
 func TestMaintainReportsUnflattenedDatabases(t *testing.T) {
 	// The refusals come from the real integrity compare.
-	mismatch := maintainCompareContents(maintainContents{hash: "a"}, maintainContents{hash: "b"})
+	mismatch := doltserver.CompareFlattenContents(doltserver.FlattenContents{Hash: "a"}, doltserver.FlattenContents{Hash: "b"})
 	tests := []struct {
 		name    string
 		errs    map[string]error // flatten result per database

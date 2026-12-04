@@ -29,6 +29,10 @@ type fakeDoltConn struct {
 	urlErr    error // the dolt_remotes url lookup fails
 	branchErr error // the dolt_remote_branches lookup fails
 	logErr    error // the ancestor lookup in dolt_log fails
+
+	// flattenMismatch makes the flattened branch hash differently from main's.
+	flattenMismatch bool
+	hashCalls       int
 	mu        sync.Mutex
 	execs     []string
 }
@@ -107,6 +111,19 @@ func (c *fakeDoltConn) QueryContext(_ context.Context, q string, args []driver.N
 		return none("table_name"), nil
 	case "SELECT commit_hash FROM `" + db + "`.dolt_log ORDER BY date ASC LIMIT 1":
 		return one("commit_hash", "rootrootroot"), nil
+	case "SELECT HASHOF('main'), DOLT_HASHOF_DB('STAGED'), DOLT_HASHOF_DB('WORKING')":
+		return &fakeRows{cols: []string{"head", "staged", "working"}, rows: [][]driver.Value{{"headhash", "stagedhash", "workinghash"}}}, nil
+	case "SELECT DOLT_HASHOF_DB(?)":
+		c.hashCalls++
+		if c.flattenMismatch && c.hashCalls > 1 {
+			return one("hash", "otherhash"), nil
+		}
+		return one("hash", "contenthash"), nil
+	case "SELECT HASHOF(?)":
+		return one("hash", "flathash"), nil
+	}
+	if strings.HasPrefix(q, "SHOW FULL TABLES AS OF 'gt-flatten-") {
+		return none("Tables"), nil
 	}
 	return nil, fmt.Errorf("fakeDoltConn: unexpected query %q (args %v) — the fake answers only exact query text", q, args)
 }
@@ -187,6 +204,8 @@ func useFakeDoltForCompactor(t *testing.T, conn *fakeDoltConn) {
 	t.Cleanup(func() { compactorOpenDriver = orig })
 	compactorOpenDriver = name
 }
+
+func init() { compactorFlattenQuiet = 0 }
 
 func compactorTestDaemon() *Daemon {
 	return &Daemon{logger: log.New(io.Discard, "", 0)}
