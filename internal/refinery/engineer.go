@@ -204,6 +204,12 @@ type MergeQueueConfig struct {
 	// Only meaningful when MergeStrategy="pr".
 	ReviewBypassBranches []string `json:"review_bypass_branches,omitempty"`
 
+	// AllowedTargets names the branches, besides the rig's default branch,
+	// that a PR under an approval gate may merge into (e.g. "main" for release
+	// PRs on a rig whose default branch is "develop"). Exact names. Only
+	// meaningful when MergeStrategy="pr".
+	AllowedTargets []string `json:"allowed_targets,omitempty"`
+
 	// PRApprover is the GitHub user whose approving review gates the merge.
 	// Required when MergeStrategy="pr" UNLESS the resolved count gate is
 	// zero — i.e., GetPRRequiredApprovals() returns 0. The two shapes
@@ -622,6 +628,7 @@ func (e *Engineer) LoadConfig() error {
 		RequireReview        *bool                     `json:"require_review"`
 		PRReviewer           *string                   `json:"pr_reviewer"`
 		ReviewBypassBranches []string                  `json:"review_bypass_branches"`
+		AllowedTargets       []string                  `json:"allowed_targets"`
 		PRApprover           *string                   `json:"pr_approver"`
 		PRRequiredApprovals  *int                      `json:"pr_required_approvals"`
 		PRReviewLoopMax      *int                      `json:"pr_review_loop_max"`
@@ -724,6 +731,9 @@ func (e *Engineer) LoadConfig() error {
 	}
 	if mqRaw.ReviewBypassBranches != nil {
 		e.config.ReviewBypassBranches = mqRaw.ReviewBypassBranches
+	}
+	if mqRaw.AllowedTargets != nil {
+		e.config.AllowedTargets = mqRaw.AllowedTargets
 	}
 	if mqRaw.PRApprover != nil {
 		e.config.PRApprover = *mqRaw.PRApprover
@@ -1331,7 +1341,7 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 	// gate can call it merely unapproved.
 	coverage := e.ApprovalCoverage(mrID, e.config.PRApprover, e.config.GetPRRequiredApprovals())
 	coverage.Target = func(pr int) (string, error) {
-		return trustedTarget(pr, target, e.rig.DefaultBranch())
+		return trustedTarget(pr, target, e.rig.DefaultBranch(), e.config.AllowedTargets)
 	}
 	coverage.Out = e.output
 	if err := coverage.CheckBase(prNumber); err != nil {

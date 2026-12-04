@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -18,8 +19,9 @@ import (
 // commit_id to the new head. What an approval covers is therefore proven from
 // our own record of what the approver was handed: the head SHA, its own-diff
 // fingerprint, the base branch, the merge base and the time, kept on the MR
-// bead. The base branch is the rig's default branch, never the PR's own base or
-// the MR's target field, which a worker can change. An approval counts only if
+// bead. The base branch is the MR's target only when the rig allows it (its
+// default branch or one in merge_queue.allowed_targets), and never the PR's own
+// base, which its author can change. An approval counts only if
 //   - the PR's base is exactly that branch, which still contains the merge base
 //     recorded at the handoff,
 //   - it was submitted after that record,
@@ -55,13 +57,14 @@ type PRBaseMismatchError struct {
 	PRNumber int
 	Recorded string // the branch the PR may merge into
 	Current  string // the PR's base now
-	MRTarget string // set instead of Current when the MR names another target
+	MRTarget string // set instead of Current when the MR's target is not allowed
 }
 
 func (e *PRBaseMismatchError) Error() string {
 	if e.MRTarget != "" {
-		return fmt.Sprintf("PR #%d: its MR targets %q, but a PR under an approval gate merges only into %s; set the MR target and the PR base to %s",
-			e.PRNumber, e.MRTarget, e.Recorded, e.Recorded)
+		return fmt.Sprintf("PR #%d: its MR targets %q, which is neither the default branch %s nor in merge_queue.allowed_targets; "+
+			"add it to the rig settings, or change the MR target and the PR base",
+			e.PRNumber, e.MRTarget, e.Recorded)
 	}
 	return fmt.Sprintf("PR #%d targets %q, but it is to be merged into %s; set its base back to %s",
 		e.PRNumber, e.Current, e.Recorded, e.Recorded)
@@ -552,12 +555,12 @@ func (s *mrHandoffStore) resolve(prNumber int) (string, error) {
 
 // MRTarget returns the Target of a PR tracked by the MR bead mrID, or by the
 // live MR tracking the PR when mrID is empty. See trustedTarget.
-func MRTarget(bd *beads.Beads, mrID, defaultBranch string) func(prNumber int) (string, error) {
-	return mrTarget(bd.FindMRForReviewPR, bd.Show, mrID, defaultBranch)
+func MRTarget(bd *beads.Beads, mrID, defaultBranch string, allowed []string) func(prNumber int) (string, error) {
+	return mrTarget(bd.FindMRForReviewPR, bd.Show, mrID, defaultBranch, allowed)
 }
 
 // mrTarget is MRTarget with its bead access injected.
-func mrTarget(findMR func(prNumber int) (*beads.Issue, error), show BeadShower, mrID, defaultBranch string) func(prNumber int) (string, error) {
+func mrTarget(findMR func(prNumber int) (*beads.Issue, error), show BeadShower, mrID, defaultBranch string, allowed []string) func(prNumber int) (string, error) {
 	return func(prNumber int) (string, error) {
 		var issue *beads.Issue
 		var err error
@@ -576,18 +579,22 @@ func mrTarget(findMR func(prNumber int) (*beads.Issue, error), show BeadShower, 
 		if fields.ReviewPR != 0 && fields.ReviewPR != prNumber {
 			return "", fmt.Errorf("MR %s tracks PR #%d, not #%d", issue.ID, fields.ReviewPR, prNumber)
 		}
-		return trustedTarget(prNumber, fields.Target, defaultBranch)
+		return trustedTarget(prNumber, fields.Target, defaultBranch, allowed)
 	}
 }
 
-// trustedTarget returns the branch a gated PR may merge into: the rig's default
-// branch. The MR's target is written by the worker whose PR is being gated, so
-// it is never taken as the expectation; naming any other branch is refused.
-func trustedTarget(prNumber int, mrTargetField, defaultBranch string) (string, error) {
-	if mrTargetField != "" && mrTargetField != defaultBranch {
-		return "", &PRBaseMismatchError{PRNumber: prNumber, Recorded: defaultBranch, MRTarget: mrTargetField}
+// trustedTarget returns the branch a gated PR must be based on. The MR's target
+// is written by the worker whose PR is being gated, so it only chooses among
+// the branches the rig allows: its default branch and allowed. An MR naming no
+// target means the default branch; one naming any other branch is refused.
+func trustedTarget(prNumber int, mrTargetField, defaultBranch string, allowed []string) (string, error) {
+	if mrTargetField == "" || mrTargetField == defaultBranch {
+		return defaultBranch, nil
 	}
-	return defaultBranch, nil
+	if slices.Contains(allowed, mrTargetField) {
+		return mrTargetField, nil
+	}
+	return "", &PRBaseMismatchError{PRNumber: prNumber, Recorded: defaultBranch, MRTarget: mrTargetField}
 }
 
 func (s *mrHandoffStore) show(id string, prNumber int) (*beads.Issue, *beads.MRFields, error) {

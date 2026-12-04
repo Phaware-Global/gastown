@@ -272,7 +272,7 @@ func approvalCoverageForCLI(r *rig.Rig, mrID, approver string, minApprovals int)
 	}
 	bd := beads.New(dir)
 	coverage.Store = refinery.NewMRHandoffStore(bd, mrID)
-	coverage.Target = refinery.MRTarget(bd, mrID, r.DefaultBranch())
+	coverage.Target = refinery.MRTarget(bd, mrID, r.DefaultBranch(), eng.Config().AllowedTargets)
 	return coverage, nil
 }
 

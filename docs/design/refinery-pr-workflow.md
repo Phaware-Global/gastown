@@ -149,6 +149,12 @@ New fields on `config.MergeQueueConfig` (`internal/config/types.go`):
 - `PRReviewer string` — GitHub user/bot to request a review from. Defaults
   to empty (no automated review requested; loop skipped, flow jumps
   straight to the human-approval gate).
+- `AllowedTargets []string` (`allowed_targets`) — branches, besides the rig's
+  default branch, that a PR under an approval gate may merge into. Exact names,
+  empty by default. A rig that works on `develop` and releases to `main` sets
+  `"allowed_targets": ["main"]`. An MR naming any other target is held, as is a
+  PR whose base is not its MR's target. Read from the rig's own settings, never
+  from the MR bead or the repository.
 - `PRApprover string` — GitHub user whose approving review gates the
   merge. Required when `merge_strategy=pr`. Hard-fail on refinery start if
   unset.

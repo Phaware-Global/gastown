@@ -624,7 +624,8 @@ func TestMRTarget(t *testing.T) {
 		wantErr bool
 	}{
 		"default target":  {issue: mr("target: main\nreview_pr: 1"), want: "main"},
-		"another target":  {issue: mr("target: release\nreview_pr: 1"), wantErr: true},
+		"allowed target":  {issue: mr("target: release\nreview_pr: 1"), want: "release"},
+		"another target":  {issue: mr("target: payload\nreview_pr: 1"), wantErr: true},
 		"no target":       {issue: mr("branch: x\nreview_pr: 1"), want: "main"},
 		"no MR":           {want: "main"},
 		"another PR's MR": {issue: mr("target: release\nreview_pr: 2"), wantErr: true},
@@ -633,7 +634,7 @@ func TestMRTarget(t *testing.T) {
 		for _, mrID := range []string{"", "gt-mr-1"} {
 			find := func(int) (*beads.Issue, error) { return tc.issue, tc.err }
 			show := func(string) (*beads.Issue, error) { return tc.issue, tc.err }
-			got, err := mrTarget(find, show, mrID, "main")(1)
+			got, err := mrTarget(find, show, mrID, "main", []string{"release"})(1)
 			if got != tc.want || (err != nil) != tc.wantErr {
 				t.Errorf("%s (mrID %q) = %q, %v; want %q, error %v", name, mrID, got, err, tc.want, tc.wantErr)
 			}
