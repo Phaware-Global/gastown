@@ -204,6 +204,13 @@ type MergeQueueConfig struct {
 	// Only meaningful when MergeStrategy="pr".
 	ReviewBypassBranches []string `json:"review_bypass_branches,omitempty"`
 
+	// AllowedTargets names the branches, besides the rig's default branch,
+	// that a PR under an approval gate may merge into (e.g. "main" for release
+	// PRs on a rig whose default branch is "develop"). path.Match globs, where
+	// "*" does not cross "/": "integration/*" allows the per-epic integration
+	// branches. Only meaningful when MergeStrategy="pr".
+	AllowedTargets []string `json:"allowed_targets,omitempty"`
+
 	// PRApprover is the GitHub user whose approving review gates the merge.
 	// Required when MergeStrategy="pr" UNLESS the resolved count gate is
 	// zero — i.e., GetPRRequiredApprovals() returns 0. The two shapes
@@ -622,6 +629,7 @@ func (e *Engineer) LoadConfig() error {
 		RequireReview        *bool                     `json:"require_review"`
 		PRReviewer           *string                   `json:"pr_reviewer"`
 		ReviewBypassBranches []string                  `json:"review_bypass_branches"`
+		AllowedTargets       []string                  `json:"allowed_targets"`
 		PRApprover           *string                   `json:"pr_approver"`
 		PRRequiredApprovals  *int                      `json:"pr_required_approvals"`
 		PRReviewLoopMax      *int                      `json:"pr_review_loop_max"`
@@ -724,6 +732,9 @@ func (e *Engineer) LoadConfig() error {
 	}
 	if mqRaw.ReviewBypassBranches != nil {
 		e.config.ReviewBypassBranches = mqRaw.ReviewBypassBranches
+	}
+	if mqRaw.AllowedTargets != nil {
+		e.config.AllowedTargets = mqRaw.AllowedTargets
 	}
 	if mqRaw.PRApprover != nil {
 		e.config.PRApprover = *mqRaw.PRApprover
@@ -1327,6 +1338,17 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 		}
 	}
 
+	// A PR aimed at the wrong branch is reported as that, before the approval
+	// gate can call it merely unapproved.
+	coverage := e.ApprovalCoverage(mrID, e.config.PRApprover, e.config.GetPRRequiredApprovals())
+	coverage.Target = func(pr int) (string, error) {
+		return trustedTarget(pr, target, e.rig.DefaultBranch(), e.config.AllowedTargets)
+	}
+	coverage.Out = e.output
+	if err := coverage.CheckBase(prNumber); err != nil {
+		return coverageResult(err)
+	}
+
 	// Step PR.2b: Check approval policy.
 	//
 	// Policy is driven by MergeQueueConfig (PRApprover + GetPRRequiredApprovals).
@@ -1348,24 +1370,9 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 	}
 
 	// The approval must cover what is about to merge, not just exist.
-	coverage := e.ApprovalCoverage(mrID, e.config.PRApprover, e.config.GetPRRequiredApprovals())
-	coverage.Target = func(int) (string, error) {
-		if target == "" {
-			return e.rig.DefaultBranch(), nil
-		}
-		return target, nil
-	}
-	coverage.Out = e.output
 	head, err := coverage.Check(prNumber)
 	if err != nil {
-		var needsApproval *NeedsApprovalError
-		var wrongBase *PRBaseMismatchError
-		return ProcessResult{
-			Success:       false,
-			NeedsApproval: errors.As(err, &needsApproval),
-			Held:          errors.As(err, &wrongBase),
-			Error:         err.Error(),
-		}
+		return coverageResult(err)
 	}
 
 	// Step PR.3: Merge via VCS provider API using the configured method.
@@ -1374,12 +1381,11 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 		method = "squash"
 	}
 	_, _ = fmt.Fprintf(e.output, "[Engineer] Merging PR #%d via %s API (%s)...\n", prNumber, provider, method)
-	mergeCommit, err := MergeAtHead(e.prProvider, prNumber, method, head)
+	mergeCommit, err := coverage.Merge(prNumber, method, head)
 	if err != nil {
-		return ProcessResult{
-			Success: false,
-			Error:   fmt.Sprintf("PR merge failed for PR #%d: %v", prNumber, err),
-		}
+		res := coverageResult(err)
+		res.Error = fmt.Sprintf("PR merge failed for PR #%d: %v", prNumber, err)
+		return res
 	}
 
 	// Step PR.4: Sync local target branch after remote merge
@@ -1405,6 +1411,18 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 	return ProcessResult{
 		Success:     true,
 		MergeCommit: mergeCommit,
+	}
+}
+
+// coverageResult is the ProcessResult for a coverage gate refusal.
+func coverageResult(err error) ProcessResult {
+	var needsApproval *NeedsApprovalError
+	var wrongBase *PRBaseMismatchError
+	return ProcessResult{
+		Success:       false,
+		NeedsApproval: errors.As(err, &needsApproval),
+		Held:          errors.As(err, &wrongBase),
+		Error:         err.Error(),
 	}
 }
 

@@ -272,7 +272,7 @@ func approvalCoverageForCLI(r *rig.Rig, mrID, approver string, minApprovals int)
 	}
 	bd := beads.New(dir)
 	coverage.Store = refinery.NewMRHandoffStore(bd, mrID)
-	coverage.Target = refinery.MRTarget(bd, mrID, r.DefaultBranch())
+	coverage.Target = refinery.MRTarget(bd, mrID, r.DefaultBranch(), eng.Config().AllowedTargets)
 	return coverage, nil
 }
 
@@ -660,6 +660,16 @@ func runRefineryPrMerge(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// A PR aimed at the wrong branch is reported as that, before the approval
+	// gate can call it merely unapproved.
+	coverage, err := approvalCoverageForCLI(r, refPrMergeMR, cfg.PRApprover, cfg.GetPRRequiredApprovals())
+	if err != nil {
+		return err
+	}
+	if err := coverage.CheckBase(prNumber); err != nil {
+		return err
+	}
+
 	// G21 fix: enforce the same approval gate the patrol formula asserts at
 	// PR.6 (wait-approval). Before this check, the CLI subcommand called
 	// provider.MergePR() directly — making `gt refinery pr merge <n>` a
@@ -688,16 +698,12 @@ func runRefineryPrMerge(cmd *cobra.Command, args []string) error {
 	}
 
 	// The approval must cover what is about to merge, not just exist.
-	coverage, err := approvalCoverageForCLI(r, refPrMergeMR, cfg.PRApprover, cfg.GetPRRequiredApprovals())
-	if err != nil {
-		return err
-	}
 	head, err := coverage.Check(prNumber)
 	if err != nil {
 		return err
 	}
 
-	sha, err := refinery.MergeAtHead(provider, prNumber, refPrMergeMethod, head)
+	sha, err := coverage.Merge(prNumber, refPrMergeMethod, head)
 	if err != nil {
 		return err
 	}
