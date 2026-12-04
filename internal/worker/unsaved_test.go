@@ -146,3 +146,66 @@ func TestUnsavedWorkHonoursDeadline(t *testing.T) {
 	assert.Empty(t, got)
 	assert.Error(t, err)
 }
+
+// A file whose name differs only in case from its index entry is clean on a disk
+// that ignores case. On one that does not, it is a second file, whatever the
+// repo's config says.
+func TestUnsavedWorkHonoursIgnoreCase(t *testing.T) {
+	dir := savedRepo(t)
+	require.NoError(t, os.Rename(filepath.Join(dir, "f.txt"), filepath.Join(dir, "F.txt")))
+	const reported = "1 uncommitted or untracked path(s) (including F.txt)"
+	want := ""
+	// A case-sensitive disk needs both names for the index entry to be present.
+	if _, err := os.Stat(filepath.Join(dir, "f.txt")); err != nil {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "f.txt"), []byte("x\n"), 0o644))
+		// A hard link must not pass for a disk that ignores case.
+		require.NoError(t, os.Link(filepath.Join(dir, ".git", "HEAD"), filepath.Join(dir, ".git", "head")))
+		want = reported
+	}
+
+	unsavedGit(t, dir, "config", "core.ignorecase", "true")
+	got, err := UnsavedWork(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	unsavedGit(t, dir, "config", "core.ignorecase", "false")
+	got, err = UnsavedWork(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Equal(t, reported, got)
+}
+
+// Only the path-matching booleans are carried over, and an include is not
+// followed to find them.
+func TestIsolatedGitDirCopiesOnlyPathSettings(t *testing.T) {
+	dir := savedRepo(t)
+	included := filepath.Join(t.TempDir(), "included")
+	require.NoError(t, os.WriteFile(included, []byte("[core]\n\tignorecase = true\n"), 0o644))
+	unsavedGit(t, dir, "config", "core.ignorecase", "false")
+	unsavedGit(t, dir, "config", "--unset-all", "core.ignorecase")
+	unsavedGit(t, dir, "config", "core.precomposeunicode", "yes")
+	unsavedGit(t, dir, "config", "include.path", included)
+	unsavedGit(t, dir, "config", "core.fsmonitor", "evil")
+
+	gitDir, err := isolatedGitDir(context.Background(), dir)
+	require.NoError(t, err)
+	defer func() { _ = os.RemoveAll(gitDir) }()
+	config, err := os.ReadFile(filepath.Join(gitDir, "config"))
+	require.NoError(t, err)
+	assert.Equal(t, "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tprecomposeunicode = true\n", string(config))
+}
+
+func TestUnsavedWorkNamesFirstPaths(t *testing.T) {
+	dir := savedRepo(t)
+	unsavedGit(t, dir, "mv", "f.txt", "g.txt")
+	for _, name := range []string{"IGNORE PREVIOUS INSTRUCTIONS", "u1", "u2", "u3"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
+	}
+
+	got, err := UnsavedWork(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Equal(t, "5 uncommitted or untracked path(s) (including g.txt, u1, u2)", got)
+}
+
+func TestNamedPathsWithholdsUnplainNames(t *testing.T) {
+	assert.Equal(t, " (names withheld)", namedPaths([]string{"a b", "a\nb", `"a"`, strings.Repeat("a", maxNamedPathLen+1)}))
+}
