@@ -51,8 +51,30 @@ import (
 // pattern is the simplest safe option.
 var prWorkflowCommandPatterns = []*regexp.Regexp{
 	regexp.MustCompile("(?m)(^\\s*|[|&;(`]\\s*|-[a-z]*c\\s+['\"]\\s*)gh\\s+pr\\s+create\\b"),
-	regexp.MustCompile("(?m)(^\\s*|[|&;(`]\\s*)git\\s+checkout\\s+-b\\b"),
-	regexp.MustCompile("(?m)(^\\s*|[|&;(`]\\s*)git\\s+switch\\s+-c\\b"),
+	// Branch-creating flags, in any position among the arguments. The short
+	// forms allow a cluster of boolean flags in front (-qb) and an attached
+	// name (-bfoo). The long forms allow git's unambiguous abbreviations.
+	branchCreatePattern("checkout", `-[qfmdtlp23]*[bB]|--or[a-z]*`),
+	branchCreatePattern("switch", `-[qfmdt]*[cC]|--cr[a-z]*|--force-c[a-z]*|--or[a-z]*`),
+}
+
+// branchCreatePattern matches `git [global options] <subcommand>` followed,
+// within the same simple command, by an argument that starts with one of flags.
+func branchCreatePattern(subcommand, flags string) *regexp.Regexp {
+	const (
+		// space separates words, including across a line continuation.
+		space = `(?:[ \t]|\\\r?\n)+`
+		// piece is a quoted string, a $(...) or an ordinary character, so
+		// a separator or flag inside quotes is read as part of its word.
+		quoted = `"[^"]*"|'[^']*'|\$\([^()]*\)`
+		piece  = `(?:` + quoted + "|[^\\s;&|()`'\"])"
+		// An argument cannot start with #, which begins a comment.
+		word   = `(?:` + quoted + "|[^\\s;&|()`'\"#])" + piece + `*`
+		global = `(?:(?:-C|-c|--git-dir|--work-tree|--namespace)` + space + word + `|-` + piece + `*)` + space
+	)
+	return regexp.MustCompile("(?m)(^\\s*|[|&;(`]\\s*)git" + space +
+		`(?:` + global + `)*` + subcommand + space +
+		`(?:` + word + space + `)*?['"]?(?:` + flags + `)`)
 }
 
 // prMergeCommandPattern matches direct `gh pr merge` invocations. This is
@@ -171,8 +193,10 @@ This guard blocks:
     configured with merge_strategy=pr (refineryAllowedForPR check).
     Polecats, witnesses, crew, deacons, mayors are always blocked
     from creating PRs directly.
-  - git checkout -b / git switch -c — feature branches are not the
-    Gas Town flow; agents push to the rig's base branch.
+  - git checkout -b/-B/--orphan and git switch -c/-C/--create/
+    --force-create/--orphan, with the flag in any position — feature
+    branches are not the Gas Town flow. Polecats get their work branch
+    from 'gt polecat checkout-branch <bead-id>'.
 
 Maintainer-origin specialization: when origin is steveyegge/gastown,
 gh pr create gets a maintainer-specific banner ("push to main, don't

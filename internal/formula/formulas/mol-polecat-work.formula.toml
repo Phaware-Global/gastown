@@ -52,7 +52,7 @@ stale, the refinery falls through to normal gate execution.
 | Context filling | Use gt handoff to cycle to fresh session |
 | Unsure what to do | Mail Witness, don't guess |"""
 formula = "mol-polecat-work"
-version = 12
+version = 13
 
 [[steps]]
 id = "load-context"
@@ -139,9 +139,8 @@ git status
 git branch --show-current
 ```
 
-If the current branch name embeds a bead-id that is not {{issue}}, it is
-leftover from a previous assignment. Do NOT work on it — create a fresh
-branch in step 3.
+If the current branch name embeds {{issue}}, it is the branch created for this
+assignment. Stay on it and go to step 4.
 
 **2. Exception — rejected-MR rework for THIS bead only:**
 
@@ -151,23 +150,29 @@ holds previous work on {{issue}} itself. Reusing it preserves all previous work:
 git fetch origin
 # Check for prior branch
 git branch -r | grep <prior-branch>
-# If found, check it out:
-git checkout -b <prior-branch> origin/<prior-branch>
+# If found, check it out (git creates the local branch from origin):
+git checkout <prior-branch>
 git rebase origin/{{base_branch}}
 ```
 
 This exception applies ONLY when the prior branch is for {{issue}}. A branch
 from a different bead is never reusable.
 
-**3. Otherwise, create a fresh branch NAMED FOR THE HOOKED BEAD:**
+**3. Otherwise, get a branch NAMED FOR THE HOOKED BEAD:**
 ```bash
-git fetch origin
-git checkout -b "polecat/<name>/{{issue}}@$(openssl rand -hex 3)" origin/{{base_branch}}
+gt polecat checkout-branch {{issue}} --base {{base_branch}}
 ```
 
-The format is `polecat/<your-name>/<bead-id>@<short-unique-suffix>`. The
-embedded bead-id is what makes MR attribution work; the suffix keeps the
-name unique across re-dispatches of the same bead.
+Do not create branches with git directly: the pr-workflow guard blocks it. The
+command creates `polecat/<your-name>-{{issue}}` from origin/{{base_branch}}. The
+embedded bead-id is what makes MR attribution work.
+
+It refuses to leave another `polecat/` branch. If that branch is leftover from a
+previous assignment, commit any work on it, then detach and run it again:
+```bash
+git checkout --detach origin/{{base_branch}}
+gt polecat checkout-branch {{issue}} --base {{base_branch}}
+```
 
 **4. Ensure clean working state:**
 ```bash
