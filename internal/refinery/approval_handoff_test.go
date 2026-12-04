@@ -759,3 +759,91 @@ func TestHandoffFromFields(t *testing.T) {
 		t.Errorf("half a base = %+v, want no record", *h)
 	}
 }
+
+// An approval given between an early record and the gate's first run counts, and
+// stops counting once the PR's own diff changes.
+func TestApprovalCoverage_ApprovalBeforeFirstCheckCountsAfterEarlyRecord(t *testing.T) {
+	f := newCoverageFixture(t)
+	record := func() {
+		t.Helper()
+		if err := f.gate.RecordHandoff(1); err != nil {
+			t.Fatalf("RecordHandoff: %v", err)
+		}
+	}
+	record()
+	f.approve("kevin", f.prov.head())
+	f.passes()
+
+	f.write("fix.txt", "review fix\n")
+	f.commit("review fix")
+	f.push()
+	f.now = f.now.Add(time.Hour)
+	record()
+	f.approve("kevin", f.prov.head())
+	f.passes()
+
+	f.write("more.txt", "unreviewed\n")
+	f.commit("unreviewed change")
+	f.push()
+	f.refused("pushed after the handoff")
+}
+
+// Recording alone asks nobody; the gate then asks the approver once, though the
+// record it finds already covers the head.
+func TestApprovalCoverage_ApproverRequestedByGateNotByRecord(t *testing.T) {
+	f := newCoverageFixture(t)
+	if err := f.gate.RecordHandoff(1); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.prov.requested) != 0 {
+		t.Fatalf("RecordHandoff requested %v, want nobody", f.prov.requested)
+	}
+	at := f.store.h.At
+	f.now = f.now.Add(time.Hour)
+	f.refused("requested review from Kevin")
+	f.refused("submitted after the review handoff")
+	if err := f.gate.RecordHandoff(1); err != nil {
+		t.Fatal(err)
+	}
+	f.refused("submitted after the review handoff")
+	if got := strings.Join(f.prov.requested, ","); got != "Kevin" {
+		t.Errorf("requested = %q, want Kevin once", got)
+	}
+	if !f.store.h.At.Equal(at) {
+		t.Errorf("record time moved from %s to %s, which would drop approvals", at, f.store.h.At)
+	}
+}
+
+func TestApprovalCoverage_FailedFirstRequestIsReportedAndNotRepeated(t *testing.T) {
+	f := newCoverageFixture(t)
+	if err := f.gate.RecordHandoff(1); err != nil {
+		t.Fatal(err)
+	}
+	f.prov.failFor = "Kevin"
+	f.refused("requesting Kevin FAILED", "by hand")
+	f.prov.failFor = ""
+	f.refused()
+	if len(f.prov.requested) != 0 {
+		t.Errorf("requested = %v, want no retry", f.prov.requested)
+	}
+}
+
+func TestApprovalCoverage_NewRecordRerequestsOnlyDroppedApprovals(t *testing.T) {
+	f := newCoverageFixture(t)
+	record := func() {
+		t.Helper()
+		if err := f.gate.RecordHandoff(1); err != nil {
+			t.Fatalf("RecordHandoff: %v", err)
+		}
+	}
+	record()
+	f.approve("kevin", f.prov.head())
+	f.write("fix.txt", "review fix\n")
+	f.commit("review fix")
+	f.push()
+	f.now = f.now.Add(time.Hour)
+	record()
+	if got := strings.Join(f.prov.requested, ","); got != "kevin" {
+		t.Errorf("requested = %q, want the dropped approver", got)
+	}
+}
