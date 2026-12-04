@@ -329,3 +329,46 @@ func (w testLogWriter) Write(p []byte) (int, error) {
 	w.t.Log(strings.TrimRight(string(p), "\n"))
 	return len(p), nil
 }
+
+// A writer that commits while the compactor waits for the database to go quiet
+// must stop the flatten with history intact. The old order soft-reset main
+// first and checked row counts afterwards, so it flattened over the writer.
+func TestRealDolt_WriterDuringFlattenLeavesHistory(t *testing.T) {
+	rd := startRealDolt(t, realDoltFixture{commits: 4})
+	esc := recordCompactorEscalations(t)
+	orig := compactorFlattenQuiet
+	t.Cleanup(func() { compactorFlattenQuiet = orig })
+	compactorFlattenQuiet = 3 * time.Second
+
+	history := func() string {
+		return rd.scalar(t, "SELECT GROUP_CONCAT(commit_hash ORDER BY commit_hash) FROM `gt/main`.dolt_log")
+	}
+	before := history()
+	beforeCount := rd.commitCount(t)
+
+	go func() {
+		time.Sleep(time.Second)
+		db := rd.open(t)
+		_, _ = db.Exec("INSERT INTO issues VALUES (100, 'concurrent')")
+		_, _ = db.Exec("CALL DOLT_COMMIT('-Am', 'concurrent writer')")
+	}()
+
+	if got := rd.daemon(t).compactorProcessDatabase("gt", realDoltThreshold, "flatten"); got != compactorSkipped {
+		t.Fatalf("outcome = %v, want skipped (writers active)", got)
+	}
+	after := history()
+	if rd.commitCount(t) != beforeCount+1 {
+		t.Errorf("history was rewritten: %d -> %d commits, want %d (only the writer's commit)", beforeCount, rd.commitCount(t), beforeCount+1)
+	}
+	for _, h := range strings.Split(before, ",") {
+		if !strings.Contains(after, h) {
+			t.Errorf("commit %s is gone from main's history", h)
+		}
+	}
+	if branches := rd.scalar(t, "SELECT GROUP_CONCAT(name) FROM dolt_branches WHERE name LIKE 'gt-flatten-%'"); branches != "" {
+		t.Errorf("temporary flatten branch left behind: %s", branches)
+	}
+	if n := len(esc.all()); n != 0 {
+		t.Errorf("a busy database must not escalate, got %d", n)
+	}
+}

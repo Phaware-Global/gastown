@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/doltserver"
 )
 
 // INVARIANT under test: a database with a configured Dolt remote is never
@@ -309,5 +311,52 @@ func TestCompactorProcessDatabase_RemoteWithNoMainBranchYetCompactsAndPushes(t *
 	}
 	if !flattened(conn) || len(conn.pushes()) != 1 {
 		t.Errorf("want compact + one push, got %v", conn.execs)
+	}
+}
+
+// The flattened history is built and checked on a temporary branch; main is
+// reset onto it only afterwards. The old order reset main to the root first.
+func TestCompactDatabase_BuildsOnTempBranchBeforeMainMoves(t *testing.T) {
+	conn := &fakeDoltConn{commits: 5000}
+	useFakeDoltForCompactor(t, conn)
+
+	if err := compactorTestDaemon().compactDatabase("gt"); err != nil {
+		t.Fatalf("compactDatabase: %v", err)
+	}
+	index := func(sub string, from int) int {
+		for i := from; i < len(conn.execs); i++ {
+			if strings.Contains(conn.execs[i], sub) {
+				return i
+			}
+		}
+		t.Fatalf("no %q after statement %d in %v", sub, from, conn.execs)
+		return -1
+	}
+	onBranch := index("USE `gt/gt-flatten-", 0)
+	toRoot := index("DOLT_RESET('--soft', ?) rootrootroot", onBranch)
+	onMain := index("USE `gt/main`", toRoot)
+	toFlat := index("DOLT_RESET('--soft', ?) flathash", onMain)
+	if before := conn.execs[:onBranch]; strings.Contains(strings.Join(before, "\n"), "DOLT_RESET") {
+		t.Errorf("main was reset before the temporary branch was in use: %v", before)
+	}
+	if toFlat <= toRoot {
+		t.Errorf("main reset before the flattened branch was verified: %v", conn.execs)
+	}
+}
+
+// A flattened branch that does not match main is never made live.
+func TestCompactDatabase_MismatchLeavesMainAlone(t *testing.T) {
+	conn := &fakeDoltConn{commits: 5000, flattenMismatch: true}
+	useFakeDoltForCompactor(t, conn)
+
+	err := compactorTestDaemon().compactDatabase("gt")
+	if !errors.Is(err, doltserver.ErrFlattenIntegrity) {
+		t.Fatalf("err = %v, want an integrity error", err)
+	}
+	if resets := conn.execsContaining("DOLT_RESET('--soft', ?) flathash"); len(resets) != 0 {
+		t.Errorf("main was reset onto an unverified history: %v", resets)
+	}
+	if left := conn.execsContaining("DOLT_BRANCH('-D', ?)"); len(left) != 1 {
+		t.Errorf("temporary branch not deleted: %v", conn.execs)
 	}
 }

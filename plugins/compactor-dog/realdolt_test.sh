@@ -68,6 +68,7 @@ log() { echo "[test] $*"; }
 LOGFILE="$WORK/stderr.log"; : > "$LOGFILE"
 DOLT_HOST=127.0.0.1 DOLT_USER=root DOLT_PORT=0
 for fn in dolt_query dolt_exec validate_name validate_hash query_first verify_remote_not_diverged \
+          db_contents db_state flatten_verified \
           load_visibility_guard resolve_push_target escalate_push_refused remote_gate push_compacted_history; do
   fn_src="$(sed -n "/^${fn}()/,/^}/p" "$SCRIPT_DIR/run.sh")"
   if [[ -z "$fn_src" ]]; then echo "FAIL: $fn is not defined in run.sh"; exit 1; fi
@@ -189,6 +190,49 @@ resolve_push_target gt
 if $PUSH_REFUSED && [[ "$PUSH_REFUSAL_REASON" == "remote-lookup-failed" ]]; then
   ok "unreachable server: remote-lookup-failed refusal, not no-remote"
 else bad "unreachable server: PUSH_REFUSED=$PUSH_REFUSED reason=$PUSH_REFUSAL_REASON"; fi
+
+# 6-8. flatten_verified builds on a temporary branch, verifies, and only then
+# moves main. The old order soft-reset main to the root first and compared row
+# counts afterwards.
+history()  { dolt_query gt "SELECT GROUP_CONCAT(commit_hash ORDER BY commit_hash) FROM dolt_log" | head -1 | tr -d '"'; }
+temp_branches() { dolt_query gt "SELECT COUNT(*) FROM dolt_branches WHERE name LIKE 'gt-flatten-%'" | head -1; }
+root_hash() { dolt_query gt "SELECT commit_hash FROM dolt_log ORDER BY date ASC LIMIT 1" | head -1; }
+
+new_db 0 0
+export FLATTEN_QUIET=0
+rc=0; flatten_verified gt "$(root_hash)" "compaction: flatten gt history" >/dev/null 2>&1 || rc=$?
+if [[ "$rc" -eq 0 && "$(dolt_query gt "SELECT COUNT(*) FROM dolt_log" | head -1)" == "2" \
+      && "$(dolt_query gt "SELECT COUNT(*) FROM issues" | head -1)" == "3" && "$(temp_branches)" == "0" ]]; then
+  ok "flatten_verified: history is root + one commit, rows intact, temp branch gone"
+else bad "flatten_verified happy path rc=$rc: $(tail -5 "$LOGFILE")"; fi
+
+# A flattened branch that differs from main is never made live.
+new_db 0 0
+before="$(history)"
+eval "$(declare -f db_contents | sed '1s/db_contents/db_contents_real/')"
+# Called inside $(...), so the call count must live in a file.
+: > "$WORK/contents_calls"
+db_contents() { echo x >> "$WORK/contents_calls"; if [[ $(wc -l < "$WORK/contents_calls") -ge 2 ]]; then echo "other|issues=0"; else db_contents_real "$@"; fi; }
+rc=0; flatten_verified gt "$(root_hash)" "compaction: flatten gt history" >/dev/null 2>&1 || rc=$?
+eval "$(declare -f db_contents_real | sed '1s/db_contents_real/db_contents/')"
+if [[ "$rc" -eq 12 && "$(history)" == "$before" && "$(temp_branches)" == "0" ]]; then
+  ok "integrity mismatch: refused (12), history unchanged, temp branch gone"
+else bad "mismatch rc=$rc history_unchanged=$([[ "$(history)" == "$before" ]] && echo yes || echo no)"; fi
+
+# A writer that commits while main is quiet-waiting stops the flatten.
+new_db 0 0
+before="$(history)"
+FLATTEN_QUIET=3
+( sleep 1; dolt_exec gt "INSERT INTO issues VALUES (100, 'concurrent'); CALL DOLT_COMMIT('-Am', 'concurrent writer')" ) &
+WRITER_PID=$!
+rc=0; flatten_verified gt "$(root_hash)" "compaction: flatten gt history" >/dev/null 2>&1 || rc=$?
+wait "$WRITER_PID" 2>/dev/null || true
+FLATTEN_QUIET=0
+kept=1
+for h in ${before//,/ }; do [[ "$(history)" == *"$h"* ]] || kept=0; done
+if [[ "$rc" -eq 11 && "$kept" -eq 1 && "$(dolt_query gt "SELECT COUNT(*) FROM dolt_log" | head -1)" == "6" ]]; then
+  ok "writer during the quiet wait: skipped (11), every earlier commit still in history"
+else bad "writer rc=$rc kept=$kept"; fi
 
 echo ""
 echo "realdolt_test.sh: $PASS passed, $FAIL failed"
