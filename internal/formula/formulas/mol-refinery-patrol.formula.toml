@@ -1485,13 +1485,21 @@ returns non-zero with a message naming the unmet gate.
 An approval must also cover what will merge. The head SHA,
 context-free own-diff patch-id, base branch and merge base are recorded on the MR
 bead (the approval handoff) by `pr create --mr` and by each `await-review` run,
-before it dispatches a review; `wait-approval` records them if neither did. A
-record is kept while it still covers the head, and writing one asks the approver
-for review. `pr merge` enforces the record: an approval
-counts only if it was submitted after the record, every later commit is a merge
-from the base branch, and the own diff is unchanged. Otherwise the commands
-record the new head, re-request the approver and any reviewer whose approval
-was dropped, and print why (naming the commits) — tell the Mayor, then wait.
+before it dispatches a review. A record is kept while it still covers the head.
+Writing it there does not request the approver, but an approval of that own diff
+counts from then on.
+
+The approver is requested only here, after the internal review approves:
+`wait-approval` asks them once per record, including a record that already exists
+and covers the head, unless their approval already covers it. One exception: when
+a new record drops an existing approval, that reviewer is re-requested at once,
+because they already engaged.
+
+`pr merge` enforces the record: an approval counts only if it was submitted after
+the record, every later commit is a merge from the base branch, and the own diff
+is unchanged. Otherwise `wait-approval` and `pr merge` record the new head,
+request the approver and any reviewer whose approval was dropped, and print why
+(naming the commits) — tell the Mayor, then wait.
 Under an approval gate the PR's base must be the MR's target (the rig default if
 the MR names none), and that target must be the default branch or listed in
 `merge_queue.allowed_targets`; otherwise the commands refuse and say so — tell

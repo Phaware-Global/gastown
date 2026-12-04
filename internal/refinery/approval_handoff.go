@@ -18,7 +18,7 @@ import (
 // An APPROVED review alone says little about which code was approved: GitHub
 // keeps it active across later pushes, and a clean update-branch moves its
 // commit_id to the new head. What an approval covers is therefore proven from
-// our own record of what the approver was handed: the head SHA, its own-diff
+// our own record of what was up for approval: the head SHA, its own-diff
 // fingerprint, the base branch, the merge base and the time, kept on the MR
 // bead. The base branch is the MR's target only when the rig allows it (its
 // default branch or one in merge_queue.allowed_targets), and never the PR's own
@@ -35,13 +35,15 @@ import (
 // a re-handoff for Y, from covering Y, including when Y is a force-push of X's
 // lines to other places.
 
-// ApprovalHandoff is what the approver was asked to review, and when.
+// ApprovalHandoff is what is up for approval, and since when.
 type ApprovalHandoff struct {
 	SHA     string
 	PatchID string
 	Base    string // base branch name
 	BaseSHA string // merge base of Base and SHA
 	At      time.Time
+	// Asked reports that the gate has asked the approver to review this record.
+	Asked bool
 }
 
 // HandoffStore persists the ApprovalHandoff of a PR. Load returns nil, nil when
@@ -113,10 +115,13 @@ type coverageState struct {
 // *PRBaseMismatchError, which waiting for approval cannot clear. Found before
 // the comparison, it leaves nothing recorded or requested.
 //
-// When there is no record, or the branch has moved past what it covers, Check
-// records the current head, re-requests the approver and every reviewer whose
-// approval that drops, and returns a *NeedsApprovalError: approvals submitted
-// before the new record no longer count.
+// This is the step that asks the approver for review, so callers run it only
+// once the PR is ready for them. When there is no record, or the branch has
+// moved past what it covers, Check records the current head, requests the
+// approver and every reviewer whose approval that drops, and returns a
+// *NeedsApprovalError: approvals submitted before the new record no longer
+// count. When the record still covers the head but lacks the approver's
+// approval and they have not been asked for it, Check asks them once.
 func (c *ApprovalCoverage) Check(prNumber int) (string, error) {
 	if c.Approver == "" && c.MinApprovals <= 0 {
 		return "", nil
@@ -169,6 +174,13 @@ func (c *ApprovalCoverage) Check(prNumber int) (string, error) {
 	}
 	since := record.At.UTC().Format(time.RFC3339)
 	if c.Approver != "" && !covering[strings.ToLower(c.Approver)] {
+		asked, err := c.askApprover(prNumber, *record)
+		if err != nil {
+			return "", err
+		}
+		if asked != "" {
+			note += "; " + asked
+		}
 		return "", &NeedsApprovalError{PRNumber: prNumber, Detail: fmt.Sprintf(
 			"PR #%d requires an approving review from %s of head %s, submitted after the review handoff at %s%s",
 			prNumber, c.Approver, shortSHA(state.head), since, note)}
@@ -305,10 +317,28 @@ func (c *ApprovalCoverage) approvalCoversHead(a git.PRApproval, s coverageState)
 	return true, ""
 }
 
-// RecordHandoff records the current head as what the approver is being asked to
-// review. A record that still covers the head is kept, so approvals already
-// given against it stay valid. Writing a new one drops earlier approvals, so
-// their reviewers are asked again.
+// askApprover requests the approver's review of a covering record unless that
+// was already done, and returns what happened. The record is marked before
+// asking so a failed request is not repeated on every poll.
+func (c *ApprovalCoverage) askApprover(prNumber int, record ApprovalHandoff) (string, error) {
+	if record.Asked {
+		return "", nil
+	}
+	record.Asked = true
+	if err := c.Store.Save(prNumber, record); err != nil {
+		return "", fmt.Errorf("marking the approval handoff for PR #%d as requested: %w", prNumber, err)
+	}
+	if err := c.Provider.RequestReview(prNumber, []string{c.Approver}); err != nil {
+		return fmt.Sprintf("requesting %s FAILED (%v); request the review by hand", c.Approver, err), nil
+	}
+	return "requested review from " + c.Approver, nil
+}
+
+// RecordHandoff records the current head as what is up for approval, without
+// asking the approver to review it; Check does that. A record that still covers
+// the head is kept, so approvals already given against it stay valid. Writing a
+// new one drops earlier approvals, so those reviewers, the approver included,
+// are asked again.
 func (c *ApprovalCoverage) RecordHandoff(prNumber int) error {
 	cp, ok := c.Provider.(approvalCoverageProvider)
 	if !ok {
@@ -366,19 +396,24 @@ func droppedApprovers(cp approvalCoverageProvider, prNumber int, now time.Time) 
 	return logins, nil
 }
 
-// rerequest asks the configured approver and the dropped reviewers to review,
-// one at a time so that one GitHub rejects does not lose the others. It returns
-// what happened, or "" when there is nobody to ask.
-func (c *ApprovalCoverage) rerequest(prNumber int, dropped []string) string {
-	var users []string
-	if c.Approver != "" {
-		users = []string{c.Approver}
+// withApprover returns the configured approver followed by the other logins.
+func (c *ApprovalCoverage) withApprover(logins []string) []string {
+	if c.Approver == "" {
+		return logins
 	}
-	for _, login := range dropped {
+	users := []string{c.Approver}
+	for _, login := range logins {
 		if !strings.EqualFold(login, c.Approver) {
 			users = append(users, login)
 		}
 	}
+	return users
+}
+
+// rerequest asks users to review, one at a time so that one GitHub rejects does
+// not lose the others. It returns what happened, or "" when there is nobody to
+// ask.
+func (c *ApprovalCoverage) rerequest(prNumber int, users []string) string {
 	var asked, failed []string
 	for _, user := range users {
 		if err := c.Provider.RequestReview(prNumber, []string{user}); err != nil {
@@ -494,7 +529,7 @@ func (c *ApprovalCoverage) staleReason(record *ApprovalHandoff, s coverageState)
 	return "", nil
 }
 
-// rehandoff records the current head and re-requests the reviews, returning the
+// rehandoff records the current head and requests the reviews, returning the
 // refusal. The record is saved before asking so a failed request is not repeated
 // on every poll; the refusal says when it must be requested by hand.
 func (c *ApprovalCoverage) rehandoff(cp approvalCoverageProvider, prNumber int, s coverageState, now time.Time, reason string) error {
@@ -503,10 +538,12 @@ func (c *ApprovalCoverage) rehandoff(cp approvalCoverageProvider, prNumber int, 
 	if err != nil {
 		return err
 	}
-	if err := c.Store.Save(prNumber, s.handoff(now)); err != nil {
+	record := s.handoff(now)
+	record.Asked = c.Approver != ""
+	if err := c.Store.Save(prNumber, record); err != nil {
 		return fmt.Errorf("PR #%d approval is not proven (%s), and recording a new handoff failed: %w", prNumber, reason, err)
 	}
-	action := c.rerequest(prNumber, dropped)
+	action := c.rerequest(prNumber, c.withApprover(dropped))
 	if action == "" {
 		action = "a new approval is required"
 	}
@@ -642,6 +679,7 @@ func handoffFromFields(fields *beads.MRFields) *ApprovalHandoff {
 	return &ApprovalHandoff{
 		SHA: fields.ApprovalHandoffSHA, PatchID: fields.ApprovalHandoffPatchID,
 		Base: fields.ApprovalHandoffBase, BaseSHA: fields.ApprovalHandoffBaseSHA, At: at,
+		Asked: fields.ApprovalHandoffAsked == "true",
 	}
 }
 
@@ -664,6 +702,10 @@ func (s *mrHandoffStore) Save(prNumber int, h ApprovalHandoff) error {
 	fields.ApprovalHandoffBase = h.Base
 	fields.ApprovalHandoffBaseSHA = h.BaseSHA
 	fields.ApprovalHandoffAt = h.At.UTC().Format(time.RFC3339)
+	fields.ApprovalHandoffAsked = ""
+	if h.Asked {
+		fields.ApprovalHandoffAsked = "true"
+	}
 	desc := beads.SetMRFields(issue, fields)
 	return s.beads.Update(id, beads.UpdateOptions{Description: &desc})
 }
