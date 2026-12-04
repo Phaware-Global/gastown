@@ -1490,9 +1490,9 @@ type MergeQueueConfig struct {
 	ReviewBypassBranches []string `json:"review_bypass_branches,omitempty"`
 
 	// AllowedTargets names the branches, besides the rig's default branch,
-	// that a PR under an approval gate may merge into. Exact branch names. The
-	// refinery reads it from the rig's own settings only. Only meaningful when
-	// merge_strategy="pr".
+	// that a PR under an approval gate may merge into. path.Match globs, as in
+	// ReviewBypassBranches. The refinery reads it from the rig's own settings
+	// only. Only meaningful when merge_strategy="pr".
 	AllowedTargets []string `json:"allowed_targets,omitempty"`
 
 	// PRApprover is the GitHub user whose approving review gates the merge.

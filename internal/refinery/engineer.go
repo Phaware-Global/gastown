@@ -206,8 +206,9 @@ type MergeQueueConfig struct {
 
 	// AllowedTargets names the branches, besides the rig's default branch,
 	// that a PR under an approval gate may merge into (e.g. "main" for release
-	// PRs on a rig whose default branch is "develop"). Exact names. Only
-	// meaningful when MergeStrategy="pr".
+	// PRs on a rig whose default branch is "develop"). path.Match globs, where
+	// "*" does not cross "/": "integration/*" allows the per-epic integration
+	// branches. Only meaningful when MergeStrategy="pr".
 	AllowedTargets []string `json:"allowed_targets,omitempty"`
 
 	// PRApprover is the GitHub user whose approving review gates the merge.

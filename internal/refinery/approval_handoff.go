@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -585,13 +586,18 @@ func mrTarget(findMR func(prNumber int) (*beads.Issue, error), show BeadShower, 
 
 // trustedTarget returns the branch a gated PR must be based on. The MR's target
 // is written by the worker whose PR is being gated, so it only chooses among
-// the branches the rig allows: its default branch and allowed. An MR naming no
-// target means the default branch; one naming any other branch is refused.
+// the branches the rig allows: its default branch and those matching an allowed
+// path.Match glob ("*" does not cross "/"). An MR naming no target means the
+// default branch; one naming any other branch is refused, as is a branch that
+// only a malformed glob would match.
 func trustedTarget(prNumber int, mrTargetField, defaultBranch string, allowed []string) (string, error) {
 	if mrTargetField == "" || mrTargetField == defaultBranch {
 		return defaultBranch, nil
 	}
-	if slices.Contains(allowed, mrTargetField) {
+	if slices.ContainsFunc(allowed, func(pattern string) bool {
+		ok, err := path.Match(pattern, mrTargetField)
+		return err == nil && ok
+	}) {
 		return mrTargetField, nil
 	}
 	return "", &PRBaseMismatchError{PRNumber: prNumber, Recorded: defaultBranch, MRTarget: mrTargetField}

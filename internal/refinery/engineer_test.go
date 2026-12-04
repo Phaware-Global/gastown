@@ -1407,9 +1407,15 @@ func TestIsClaimStale(t *testing.T) {
 }
 
 // The rig's allowed targets reach the gate from its settings file, so an MR for
-// a listed release branch is not held and any other target is.
+// a listed release branch or a globbed integration branch is not held and any
+// other target is.
 func TestDoMergePR_AllowedTargetsFromRigSettings(t *testing.T) {
-	for target, wantHeld := range map[string]bool{"release": false, "payload": true} {
+	for target, wantHeld := range map[string]bool{
+		"release":              false,
+		"integration/auth":     false,
+		"payload":              true,
+		"integration/auth/sub": true, // "*" does not cross "/"
+	} {
 		t.Run(target, func(t *testing.T) {
 			stubGtOnPath(t)
 			workDir, g, _ := testGitRepo(t)
@@ -1418,15 +1424,20 @@ func TestDoMergePR_AllowedTargetsFromRigSettings(t *testing.T) {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			cfg := `{"merge_queue":{"merge_strategy":"pr","pr_approver":"kevin","allowed_targets":["release"]}}`
+			cfg := `{"merge_queue":{"merge_strategy":"pr","pr_approver":"kevin","allowed_targets":["release","integration/*"]}}`
 			if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if err := e.LoadConfig(); err != nil {
 				t.Fatal(err)
 			}
-			// An unapproved PR based on "release".
-			e.prProvider = &releaseBaseProvider{}
+			// An unapproved PR based on the target, or on "release" when the
+			// target is to be refused.
+			base := target
+			if wantHeld {
+				base = "release"
+			}
+			e.prProvider = &fixedBaseProvider{base: base}
 			createFeatureBranch(t, workDir, "feat/x", "test.txt", "hello")
 			isolatedBeads(t, e)
 
@@ -1438,7 +1449,10 @@ func TestDoMergePR_AllowedTargetsFromRigSettings(t *testing.T) {
 	}
 }
 
-// releaseBaseProvider is an unapproved PR based on "release".
-type releaseBaseProvider struct{ unapprovedRetargetedProvider }
+// fixedBaseProvider is an unapproved PR based on base.
+type fixedBaseProvider struct {
+	unapprovedRetargetedProvider
+	base string
+}
 
-func (*releaseBaseProvider) BaseBranch(int) (string, error) { return "release", nil }
+func (p *fixedBaseProvider) BaseBranch(int) (string, error) { return p.base, nil }

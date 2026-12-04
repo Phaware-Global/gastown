@@ -150,9 +150,11 @@ New fields on `config.MergeQueueConfig` (`internal/config/types.go`):
   to empty (no automated review requested; loop skipped, flow jumps
   straight to the human-approval gate).
 - `AllowedTargets []string` (`allowed_targets`) — branches, besides the rig's
-  default branch, that a PR under an approval gate may merge into. Exact names,
-  empty by default. A rig that works on `develop` and releases to `main` sets
-  `"allowed_targets": ["main"]`. An MR naming any other target is held, as is a
+  default branch, that a PR under an approval gate may merge into. `path.Match`
+  globs (`*` does not cross `/`), empty by default. A rig that works on
+  `develop` and releases to `main` sets `"allowed_targets": ["main"]`; one that
+  merges work into per-epic integration branches adds `"integration/*"` (or the
+  glob matching its integration branch template). An MR naming any other target is held, as is a
   PR whose base is not its MR's target. Read from the rig's own settings, never
   from the MR bead or the repository.
 - `PRApprover string` — GitHub user whose approving review gates the
