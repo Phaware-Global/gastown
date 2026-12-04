@@ -140,6 +140,57 @@ func withGoEnv(environ, configured []string, dir string) []string {
 	return env
 }
 
+// nodePrograms are the commands that need the node toolchain.
+var nodePrograms = []string{"node", "npm", "npx", "pnpm", "yarn", "corepack"}
+
+// withNodeEnv returns environ with the directory of the node in use first on
+// PATH, where npm, npx and corepack's package managers sit: a version manager's
+// shims find them through HOME. COREPACK_HOME keeps the package managers that
+// corepack has already downloaded. node is asked as go is in withGoEnv, with
+// the scrubbed environment and outside the checkout, so a checkout's version
+// pin is not followed. Without a working node there is nothing to preserve.
+func withNodeEnv(environ, configured []string, dir string) []string {
+	var path, home, cache, corepack string
+	for _, entry := range environ {
+		name, value, _ := strings.Cut(entry, "=")
+		switch {
+		case name == "PATH" || runtime.GOOS == "windows" && strings.EqualFold(name, "PATH"):
+			path = value // the last entry wins
+		case name == "HOME":
+			home = value
+		case name == "XDG_CACHE_HOME":
+			cache = value
+		case name == "COREPACK_HOME":
+			corepack = value
+		}
+	}
+	env := slices.Clone(environ)
+	if cache == "" && home != "" {
+		cache = filepath.Join(home, ".cache")
+	}
+	if corepack == "" && cache != "" {
+		corepack = filepath.Join(cache, "node", "corepack")
+	}
+	if info, err := os.Stat(corepack); err == nil && info.IsDir() {
+		env = append(env, "COREPACK_HOME="+corepack)
+	}
+
+	probe := goProbeEnv(environ, configured)
+	node, err := programPath("node", probe, dir)
+	if err != nil {
+		return env
+	}
+	c := exec.Command(node, "-p", "process.execPath") //nolint:gosec // fixed arguments
+	c.Dir, c.Env = dir, probe
+	c.WaitDelay = 10 * time.Second
+	out, err := c.Output()
+	real := strings.TrimSpace(string(out))
+	if err != nil || !filepath.IsAbs(real) {
+		return env
+	}
+	return append(env, "PATH="+filepath.Dir(real)+string(os.PathListSeparator)+path)
+}
+
 // goProbeEnv is the environment that "go env" runs in.
 func goProbeEnv(environ, configured []string) []string {
 	var env []string
@@ -226,8 +277,18 @@ func RunPRCommandWithEnv(argv, configured, extra []string, stdin io.Reader, stdo
 		}
 	}
 
-	env := prCommandEnv(withGoEnv(append(os.Environ(), extra...), configured, privateDir), configured, privateDir, checkout)
-	env = append(env, extra...)
+	environ := withGoEnv(append(os.Environ(), extra...), configured, privateDir)
+	var corepack []string
+	if slices.Contains(nodePrograms, argv[0]) {
+		environ = withNodeEnv(environ, configured, privateDir)
+		for _, entry := range environ {
+			if strings.HasPrefix(entry, "COREPACK_HOME=") {
+				corepack = []string{entry} // not in prEnvNames, so carried over here
+			}
+		}
+	}
+	env := prCommandEnv(environ, configured, privateDir, checkout)
+	env = append(append(env, corepack...), extra...)
 	program, err := programPath(argv[0], env, checkout)
 	if err != nil {
 		return 0, err

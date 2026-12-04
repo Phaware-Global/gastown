@@ -739,9 +739,10 @@ func reviewerExecArgs(name string, args []string) ([]string, bool) {
 // reviewerExecFlags are the flags of "gt reviewer exec" itself, and whether each
 // takes a value as the next word.
 var reviewerExecFlags = map[string]bool{
-	"--sandbox": false,
-	"--timeout": true,
-	"--out":     true,
+	"--sandbox":  false,
+	"--selftest": false,
+	"--timeout":  true,
+	"--out":      true,
 }
 
 func isShell(name string) bool {

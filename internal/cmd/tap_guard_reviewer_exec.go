@@ -23,11 +23,13 @@ scripts started as ./name, scripts handed to a shell or sourced, and the common
 interpreters, not every way of running code.
 
 "gt reviewer exec" is allowed when what it wraps is a test or build named
-directly: go test, build or vet; cargo test or build; pytest; and the test and
-build scripts of npm, pnpm, yarn and bun. Installs, make, shells and scripts
-stay blocked, wrapped or not. It must be the first word of the command line: an
-assignment, wrapper or earlier statement before it, or a word that the shell may
-drop or expand before the subcommand, is refused.
+directly: go test, build or vet; cargo test or build; pytest; the test and
+build scripts of npm, pnpm, yarn and bun; or a command the session's rig lists
+in review.test_commands. "--sandbox --selftest", which takes no command, is
+allowed too. Installs, make, shells and scripts stay blocked, wrapped or not.
+The wrapper must be the first word of the command line: an assignment, wrapper
+or earlier statement before it, or a word that the shell may drop or expand
+before the subcommand, is refused.
 
 Reads the tool input from stdin in the Claude Code hook protocol.
 
@@ -49,6 +51,10 @@ Exit codes:
 			"Tests and builds run only through the wrapper, e.g.\n"+
 			"  gt reviewer exec -- go -C \"$PWD\" test ./...\n"+
 			"Installs, lifecycle scripts, make, shells and scripts stay forbidden.\n", what)
+		if commands := rigTestCommands(); len(commands) > 0 {
+			fmt.Fprintf(os.Stderr, "This rig also allows, after \"gt reviewer exec --\":\n  %s\n",
+				strings.Join(commands, "\n  "))
+		}
 		return NewSilentExit(2)
 	},
 }
@@ -84,6 +90,7 @@ var toolValueFlags = map[string]map[string]bool{
 	"pnpm":  {"-C": true, "--dir": true, "-F": true, "--filter": true},
 	"yarn":  {"--cwd": true},
 	"bun":   {"--cwd": true},
+	"npx":   {"--prefix": true},
 }
 
 // globalFlag classifies a flag word before the subcommand of tool: whether the
@@ -173,6 +180,59 @@ func mayWrap(argv []string) bool {
 		return testOrBuildScript.MatchString(positional[1])
 	}
 	return slices.Contains(wrappedSubcommands[name], positional[0])
+}
+
+// rigTestCommands returns the session rig's review.test_commands. The town and
+// rig come from the environment the session was started with, never from the
+// working directory, which may be a PR's. Settings that do not load add nothing.
+func rigTestCommands() []string {
+	rig, townRoot := os.Getenv("GT_RIG"), sessionTownRoot()
+	if rig == "" || townRoot == "" {
+		return nil
+	}
+	_, settings, err := loadRigReview(townRoot, rig)
+	if err != nil || settings == nil {
+		return nil
+	}
+	return settings.TestCommands
+}
+
+// isRigTestCommand reports whether argv starts with the words of one of
+// commands, once the flags that say where the project is are set aside.
+func isRigTestCommand(argv, commands []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	words := []string{argv[0]}
+	args := argv[1:]
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			words = append(words, args[i:]...)
+			break
+		}
+		known, valueFollows := globalFlag(argv[0], a)
+		switch {
+		case !known:
+			words = append(words, a)
+		case unreadableWord(a):
+			return false
+		case valueFollows:
+			if i++; i < len(args) && unreadableWord(args[i]) {
+				return false
+			}
+		}
+	}
+	return slices.ContainsFunc(commands, func(command string) bool {
+		want := strings.Fields(command)
+		return len(want) > 0 && len(words) >= len(want) && slices.Equal(words[:len(want)], want)
+	})
+}
+
+// isSandboxSelftest reports whether the wrapper's arguments ask for the sandbox
+// self-test, which runs no command of the caller's.
+func isSandboxSelftest(args, wrapped []string) bool {
+	return len(wrapped) == 0 && slices.Contains(args, "--selftest")
 }
 
 // envString returns the command line that "env -S" packs into one argument,
@@ -294,7 +354,8 @@ func prCodeInCommand(words []string, stdin *string, fed bool, depth int, first b
 		// what the shell loads make that gt a file from the PR. So gt must be the
 		// first word of the line, and no other prefix is allowed. ./gt is not it.
 		program := len(words) - len(args) - 1
-		if first && program == 0 && words[0] == name && mayWrap(wrapped) {
+		if first && program == 0 && words[0] == name &&
+			(mayWrap(wrapped) || isSandboxSelftest(args, wrapped) || isRigTestCommand(wrapped, rigTestCommands())) {
 			return "", false
 		}
 		return "gt reviewer exec that is not the first word of the command, or that wraps something other than a test or build", true

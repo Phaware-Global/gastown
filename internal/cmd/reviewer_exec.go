@@ -42,9 +42,11 @@ caches stay where they are. TMUX_TMPDIR is private, and the Dolt port of gt and
 bd is forced to one nothing listens on.
 
 A program named without a path is looked up on the command's PATH, and a
-relative path is one in the checkout. Of the tools run through a version
-manager's shim, only the Go toolchain is sure to work: the manager's settings and
-installs are found through HOME.
+relative path is one in the checkout. A version manager's shims find their
+settings and installs through HOME, so only the Go toolchain and, for node, npm,
+npx, pnpm and yarn, the node in use are sure to work. That is the node chosen
+outside the checkout, not one the checkout pins. Corepack's cache stays where it
+is.
 
 This guards against accidents and casual reads, not hostile code: the command
 runs as the same user, so it can still read credentials by absolute path or from
@@ -130,14 +132,22 @@ var (
 // environment, which PR code cannot set) before any a checkout's files could
 // claim by being found from the working directory.
 func reviewerTownRoot() (string, error) {
+	if root := sessionTownRoot(); root != "" {
+		return root, nil
+	}
+	return workspace.FindFromCwdOrError()
+}
+
+// sessionTownRoot is the town named by the session's environment, or empty.
+func sessionTownRoot() string {
 	for _, name := range []string{"GT_TOWN_ROOT", "GT_ROOT"} {
 		if root := os.Getenv(name); root != "" {
 			if ok, _ := workspace.IsWorkspace(root); ok {
-				return root, nil
+				return root
 			}
 		}
 	}
-	return workspace.FindFromCwdOrError()
+	return ""
 }
 
 // rigSandboxSettings returns the review.sandbox settings of a rig in the town's
@@ -155,15 +165,24 @@ func rigSandboxSettings(townRoot, rigName string) (rigPath string, cfg *config.R
 }
 
 func loadRigSandbox(townRoot, rigName string) (rigPath string, cfg *config.ReviewSandboxConfig, err error) {
+	rigPath, review, err := loadRigReview(townRoot, rigName)
+	if review != nil {
+		cfg = review.Sandbox
+	}
+	return rigPath, cfg, err
+}
+
+// loadRigReview returns a rig's review settings, or none when it has none.
+func loadRigReview(townRoot, rigName string) (rigPath string, review *config.ReviewConfig, err error) {
 	rigPath = filepath.Join(townRoot, rigName)
 	settings, err := config.LoadRigSettings(config.RigSettingsPath(rigPath))
 	if err != nil && !errors.Is(err, config.ErrNotFound) {
 		return rigPath, nil, fmt.Errorf("rig %q settings unreadable: %w", rigName, err)
 	}
-	if settings != nil && settings.Review != nil {
-		cfg = settings.Review.Sandbox
+	if settings != nil {
+		review = settings.Review
 	}
-	return rigPath, cfg, nil
+	return rigPath, review, nil
 }
 
 // sessionRig is the rig the reviewer session belongs to: GT_RIG, or the rig of
