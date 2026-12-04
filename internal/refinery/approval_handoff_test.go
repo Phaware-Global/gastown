@@ -162,6 +162,20 @@ func (f *coverageFixture) refused(wants ...string) {
 	}
 }
 
+// wrongBase asserts that Check refuses because the PR's base is current.
+func (f *coverageFixture) wrongBase(current string) {
+	f.t.Helper()
+	head, err := f.gate.Check(1)
+	var mismatch *PRBaseMismatchError
+	var needs *NeedsApprovalError
+	if !errors.As(err, &mismatch) || errors.As(err, &needs) {
+		f.t.Fatalf("Check = %q, %v; want *PRBaseMismatchError", head, err)
+	}
+	if mismatch.Current != current || mismatch.Recorded != "main" {
+		f.t.Errorf("mismatch = %+v, want current %s, recorded main", *mismatch, current)
+	}
+}
+
 func (f *coverageFixture) passes() {
 	f.t.Helper()
 	head, err := f.gate.Check(1)
@@ -515,7 +529,7 @@ func TestApprovalCoverage_RetargetAfterRecordRefused(t *testing.T) {
 	f.retargetPayload()
 	f.prov.baseBranch = "payload"
 
-	f.refused("targets \"payload\"", "main")
+	f.wrongBase("payload")
 	if *f.store.h != record || len(f.prov.requested) != 0 {
 		t.Errorf("a retargeted PR changed the record (%+v) or requested %v", *f.store.h, f.prov.requested)
 	}
@@ -533,7 +547,7 @@ func TestApprovalCoverage_RetargetWithUnchangedHeadRefused(t *testing.T) {
 	f.handoffThenApprove()
 	f.git(f.work, "push", "origin", "main:refs/heads/other")
 	f.prov.baseBranch = "other"
-	f.refused("targets \"other\"")
+	f.wrongBase("other")
 }
 
 // The expected target moving, say by an operator editing the MR, voids the
@@ -632,13 +646,13 @@ func TestApprovalCoverage_RetargetAwayAndBack(t *testing.T) {
 	f.git(f.work, "push", "origin", "main:refs/heads/other")
 
 	f.prov.baseBranch = "other"
-	f.refused("targets \"other\"")
+	f.wrongBase("other")
 	f.prov.baseBranch = "main"
 	f.passes()
 
 	// Retargeted while the gate is running: the last read refuses.
 	f.prov.retargetTo = "other"
-	f.refused("targets \"other\"")
+	f.wrongBase("other")
 }
 
 func TestApprovalCoverage_ForwardBaseMovePasses(t *testing.T) {

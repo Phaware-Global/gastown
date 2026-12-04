@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/git"
 )
 
 // holdFakeProvider is a PRProvider that finds PR 42 and records whether the
@@ -281,5 +282,47 @@ func TestHandleMRInfoFailure_HoldRefusalReportsOncePerStateChange(t *testing.T) 
 	}
 	if data, _ := os.ReadFile(gtLog); len(data) != 0 { //nolint:gosec // test-owned path
 		t.Errorf("gt was invoked (a nudge to the polecat or mayor):\n%s", data)
+	}
+}
+
+// retargetedFakeProvider is an approved PR whose base is not the MR's target.
+type retargetedFakeProvider struct{ holdFakeProvider }
+
+func (f *retargetedFakeProvider) CurrentHeadSHA(int) (string, error) {
+	return strings.Repeat("a", 40), nil
+}
+func (f *retargetedFakeProvider) BaseBranch(int) (string, error) { return "develop", nil }
+func (f *retargetedFakeProvider) Approvals(int) (map[string]git.PRApproval, error) {
+	return nil, nil
+}
+
+func TestDoMergePR_WrongBaseIsHeldAndReportedOnce(t *testing.T) {
+	stubGtOnPath(t)
+	workDir, g, _ := testGitRepo(t)
+	e := newTestEngineer(t, workDir, g)
+	e.output = &bytes.Buffer{}
+	e.config.PRApprover = "kevin"
+	escalations := recordEscalations(e)
+	prov := &retargetedFakeProvider{}
+	e.prProvider = prov
+	createFeatureBranch(t, workDir, "feat/x", "test.txt", "hello")
+	mr := &MRInfo{ID: "gt-mr-1", Branch: "feat/x", Target: "main"}
+	isolatedBeads(t, e)
+
+	for i := 0; i < 3; i++ {
+		res := e.doMergePR(context.Background(), mr.ID, mr.Branch, mr.Target)
+		if res.Success || !res.Held || res.NeedsApproval {
+			t.Fatalf("result = %+v, want Held and not NeedsApproval", res)
+		}
+		if !strings.Contains(res.Error, "develop") || !strings.Contains(res.Error, "main") {
+			t.Errorf("error %q does not name both bases", res.Error)
+		}
+		e.HandleMRInfoFailure(mr, res)
+	}
+	if prov.merged {
+		t.Error("the PR was merged")
+	}
+	if len(*escalations) != 1 {
+		t.Errorf("escalations = %v, want one", *escalations)
 	}
 }

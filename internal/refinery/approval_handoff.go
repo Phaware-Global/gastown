@@ -48,6 +48,19 @@ type HandoffStore interface {
 	Save(prNumber int, h ApprovalHandoff) error
 }
 
+// PRBaseMismatchError reports that a PR's base branch is not the one it is to
+// be merged into. No approval can fix it; the base has to be set back.
+type PRBaseMismatchError struct {
+	PRNumber int
+	Recorded string // the branch our records say the PR merges into
+	Current  string // the PR's base now
+}
+
+func (e *PRBaseMismatchError) Error() string {
+	return fmt.Sprintf("PR #%d targets %q, but it is to be merged into %s; set its base back to %s",
+		e.PRNumber, e.Current, e.Recorded, e.Recorded)
+}
+
 // approvalCoverageProvider is the optional PRProvider surface the coverage gate
 // needs. A provider without it cannot prove coverage, so the gate fails closed.
 type approvalCoverageProvider interface {
@@ -87,7 +100,8 @@ type coverageState struct {
 // returns "", nil.
 //
 // A PR whose base is not the expected target is refused with a
-// *NeedsApprovalError and nothing is recorded or requested.
+// *PRBaseMismatchError, which waiting for approval cannot clear. Found before
+// the comparison, it leaves nothing recorded or requested.
 //
 // When there is no record, or the branch has moved past what it covers, Check
 // records the current head, re-requests the approver and every reviewer whose
@@ -332,16 +346,15 @@ func (c *ApprovalCoverage) inspect(cp approvalCoverageProvider, prNumber int) (c
 	return s, nil
 }
 
-// checkPRBase refuses a PR whose base branch is not exactly want.
+// checkPRBase returns a *PRBaseMismatchError unless the PR's base branch is
+// exactly want.
 func checkPRBase(cp approvalCoverageProvider, prNumber int, want string) error {
 	prBase, err := cp.BaseBranch(prNumber)
 	if err != nil {
 		return fmt.Errorf("reading PR #%d base branch: %w", prNumber, err)
 	}
 	if prBase != want {
-		return &NeedsApprovalError{PRNumber: prNumber, Detail: fmt.Sprintf(
-			"PR #%d targets %q, but it is to be merged into %s; set its base back to %s",
-			prNumber, prBase, want, want)}
+		return &PRBaseMismatchError{PRNumber: prNumber, Recorded: want, Current: prBase}
 	}
 	return nil
 }
