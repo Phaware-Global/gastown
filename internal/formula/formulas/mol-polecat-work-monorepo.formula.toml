@@ -130,8 +130,12 @@ git status
 git branch --show-current
 ```
 
-If the current branch name embeds {{issue}}, it is the branch created for this
-assignment. Stay on it and go to step 3.
+Stay on the current branch and go to step 3 only if its name is exactly one of:
+- `polecat/<your-name>-{{issue}}`
+- `polecat/<your-name>/{{issue}}@<suffix>`
+
+A name that only contains {{issue}}, such as a subtask (`{{issue}}.1`) or a longer
+id (`{{issue}}d`), belongs to other work. Otherwise continue with step 2.
 
 **2. Otherwise, get a branch NAMED FOR THE HOOKED BEAD:**
 ```bash

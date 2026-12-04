@@ -271,6 +271,9 @@ func TestIsPRWorkflowCommand(t *testing.T) {
 		{"git switch --create=x", "git switch --create=x", true},
 		{"git switch -q --force-create x", "git switch -q --force-create x", true},
 		{"git switch --orphan x", "git switch --orphan x", true},
+		{"git switch --force- x", "git switch --force- x", true},
+		{"git --config-env k=VAR switch -c x", "git --config-env core.x=FOO switch -c x", true},
+		{"git --attr-source HEAD switch -c x", "git --attr-source HEAD switch -c x", true},
 
 		// Negatives — these must NOT trigger the guard.
 		{"git checkout -q main", "git checkout -q main", false},

@@ -55,7 +55,7 @@ var prWorkflowCommandPatterns = []*regexp.Regexp{
 	// forms allow a cluster of boolean flags in front (-qb) and an attached
 	// name (-bfoo). The long forms allow git's unambiguous abbreviations.
 	branchCreatePattern("checkout", `-[qfmdtlp23]*[bB]|--or[a-z]*`),
-	branchCreatePattern("switch", `-[qfmdt]*[cC]|--cr[a-z]*|--force-c[a-z]*|--or[a-z]*`),
+	branchCreatePattern("switch", `-[qfmdt]*[cC]|--cr[a-z]*|--force-[a-z]*|--or[a-z]*`),
 }
 
 // branchCreatePattern matches `git [global options] <subcommand>` followed,
@@ -70,7 +70,7 @@ func branchCreatePattern(subcommand, flags string) *regexp.Regexp {
 		piece  = `(?:` + quoted + "|[^\\s;&|()`'\"])"
 		// An argument cannot start with #, which begins a comment.
 		word   = `(?:` + quoted + "|[^\\s;&|()`'\"#])" + piece + `*`
-		global = `(?:(?:-C|-c|--git-dir|--work-tree|--namespace)` + space + word + `|-` + piece + `*)` + space
+		global = `(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source)` + space + word + `|-` + piece + `*)` + space
 	)
 	return regexp.MustCompile("(?m)(^\\s*|[|&;(`]\\s*)git" + space +
 		`(?:` + global + `)*` + subcommand + space +
