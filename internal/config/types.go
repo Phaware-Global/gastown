@@ -1703,12 +1703,49 @@ type ReviewConfig struct {
 	// parallelism later is non-breaking.
 	Parallel bool `json:"parallel,omitempty"`
 
+	// Sandbox configures "gt reviewer exec --sandbox", which runs PR code in a
+	// container without network access.
+	Sandbox *ReviewSandboxConfig `json:"sandbox,omitempty"`
+
 	// ExecEnv sets variables in the environment of "gt reviewer exec", which
 	// otherwise passes on a few fixed ones. It is for the compiler settings a
 	// host needs to build cgo code, so only CC, CXX and CGO_* names are
 	// accepted (see ValidateExecEnvName).
 	ExecEnv map[string]string `json:"exec_env,omitempty"`
 }
+
+// ReviewSandboxConfig holds the settings of the reviewer's container sandbox.
+// Everything the container starts with comes from here, never from the command
+// or the checkout.
+type ReviewSandboxConfig struct {
+	// Required: this rig's PR code may run only in the sandbox.
+	Required bool `json:"required,omitempty"`
+	// Profile is the language profile. Only "go" exists.
+	Profile string `json:"profile,omitempty"`
+	// Docker is the absolute path of the docker binary.
+	Docker string `json:"docker,omitempty"`
+	// Image is the local image name, and ImageDigest its ID ("sha256:..."); the
+	// container starts from the ID, so a moved tag cannot change what runs.
+	Image       string `json:"image,omitempty"`
+	ImageDigest string `json:"image_digest,omitempty"`
+	// ModCache (mounted read-only) and BuildCache (copied in per run) are host
+	// directories.
+	ModCache   string `json:"mod_cache,omitempty"`
+	BuildCache string `json:"build_cache,omitempty"`
+	// CPUs, Memory, PidsLimit and Timeout bound a run; empty takes the defaults.
+	CPUs      string `json:"cpus,omitempty"`
+	Memory    string `json:"memory,omitempty"`
+	PidsLimit int    `json:"pids_limit,omitempty"`
+	Timeout   string `json:"timeout,omitempty"`
+}
+
+// Defaults for the sandbox limits.
+const (
+	DefaultSandboxCPUs      = "2"
+	DefaultSandboxMemory    = "4g"
+	DefaultSandboxPidsLimit = 512
+	DefaultSandboxTimeout   = 30 * time.Minute
+)
 
 // execEnvName matches the names that review.exec_env may set. They choose the
 // compiler and its flags and nothing that loads code or finds a program.
