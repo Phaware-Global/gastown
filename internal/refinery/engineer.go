@@ -960,7 +960,7 @@ type ProcessResult struct {
 	NoMerge               bool // Source issue has no_merge flag — intentionally blocked, not a failure
 	NeedsApproval         bool // PR exists but lacks required approving review (merge_strategy=pr)
 	NeedsReviewResolution bool // PR has unresolved reviewer threads — review-fix loop must run before merge
-	Held                  bool // refused by the draft/hold gate (draft PR, held MR or source, unreadable source) — not a build failure
+	Held                  bool // refused until an operator acts (draft PR, held MR or source, unreadable source, wrong PR base) — not a build failure
 	ReviewPRMissing       bool // refused a direct push — the rig requires merge_strategy=pr, so the MR must land through the PR merge path
 }
 
@@ -1349,13 +1349,21 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 
 	// The approval must cover what is about to merge, not just exist.
 	coverage := e.ApprovalCoverage(mrID, e.config.PRApprover, e.config.GetPRRequiredApprovals())
+	coverage.Target = func(int) (string, error) {
+		if target == "" {
+			return e.rig.DefaultBranch(), nil
+		}
+		return target, nil
+	}
 	coverage.Out = e.output
 	head, err := coverage.Check(prNumber)
 	if err != nil {
 		var needsApproval *NeedsApprovalError
+		var wrongBase *PRBaseMismatchError
 		return ProcessResult{
 			Success:       false,
 			NeedsApproval: errors.As(err, &needsApproval),
+			Held:          errors.As(err, &wrongBase),
 			Error:         err.Error(),
 		}
 	}
@@ -1401,7 +1409,7 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 }
 
 // ApprovalCoverage builds the coverage gate over this rig's git and beads. An
-// empty mrID looks the MR up by PR number.
+// empty mrID looks the MR up by PR number. The caller sets Target.
 func (e *Engineer) ApprovalCoverage(mrID, approver string, minApprovals int) *ApprovalCoverage {
 	return &ApprovalCoverage{
 		Provider:     e.prProvider,
@@ -2110,8 +2118,9 @@ func (e *Engineer) HandleMRInfoFailure(mr *MRInfo, result ProcessResult) {
 		return
 	}
 
-	// Held: the draft/hold gate refused the PR (draft, held MR or source issue,
-	// or a source issue that reads as not found). Nothing for the polecat to fix
+	// Held: the PR is refused until an operator acts (draft, held MR or source
+	// issue, a source issue that reads as not found, or a PR base other than the
+	// MR's target). Nothing for the polecat to fix
 	// by resubmitting, so no MERGE_FAILED nudge. The refusal repeats every poll
 	// until an operator acts, so report it once per MR state change.
 	if result.Held {

@@ -17,7 +17,11 @@ import (
 // keeps it active across later pushes, and a clean update-branch moves its
 // commit_id to the new head. What an approval covers is therefore proven from
 // our own record of what the approver was handed: the head SHA, its own-diff
-// fingerprint and the time, kept on the MR bead. An approval counts only if
+// fingerprint, the base branch, the merge base and the time, kept on the MR
+// bead. The base branch is the MR's target, never the PR's own base, which its
+// author can change. An approval counts only if
+//   - the PR's base is exactly that branch, which still contains the merge base
+//     recorded at the handoff,
 //   - it was submitted after that record,
 //   - every later commit is an untouched merge from the base branch (its tree
 //     is what git merges its parents to, so no hand-resolved conflict), and
@@ -32,6 +36,8 @@ import (
 type ApprovalHandoff struct {
 	SHA     string
 	PatchID string
+	Base    string // base branch name
+	BaseSHA string // merge base of Base and SHA
 	At      time.Time
 }
 
@@ -40,6 +46,19 @@ type ApprovalHandoff struct {
 type HandoffStore interface {
 	Load(prNumber int) (*ApprovalHandoff, error)
 	Save(prNumber int, h ApprovalHandoff) error
+}
+
+// PRBaseMismatchError reports that a PR's base branch is not the one it is to
+// be merged into. No approval can fix it; the base has to be set back.
+type PRBaseMismatchError struct {
+	PRNumber int
+	Recorded string // the branch our records say the PR merges into
+	Current  string // the PR's base now
+}
+
+func (e *PRBaseMismatchError) Error() string {
+	return fmt.Sprintf("PR #%d targets %q, but it is to be merged into %s; set its base back to %s",
+		e.PRNumber, e.Current, e.Recorded, e.Recorded)
 }
 
 // approvalCoverageProvider is the optional PRProvider surface the coverage gate
@@ -60,24 +79,34 @@ type ApprovalCoverage struct {
 	// there is no approval to cover.
 	Approver     string
 	MinApprovals int
-	Out          io.Writer
-	Now          func() time.Time // nil means time.Now
+	// Target returns the branch the PR is meant to merge into, from our own
+	// records. Without one nothing can be proven.
+	Target func(prNumber int) (string, error)
+	Out    io.Writer
+	Now    func() time.Time // nil means time.Now
 }
 
 var fullSHAPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 type coverageState struct {
-	head, base, patchID string
+	head, patchID string
+	branch        string // the expected target branch
+	base          string // its remote-tracking ref
+	mergeBase     string
 }
 
 // Check returns the verified head SHA when the configured approvals cover it,
 // so the caller can pin the merge to that commit. With no gate configured it
 // returns "", nil.
 //
+// A PR whose base is not the expected target is refused with a
+// *PRBaseMismatchError, which waiting for approval cannot clear. Found before
+// the comparison, it leaves nothing recorded or requested.
+//
 // When there is no record, or the branch has moved past what it covers, Check
-// records the current head, re-requests the approver and returns a
-// *NeedsApprovalError: approvals submitted before the new record no longer
-// count.
+// records the current head, re-requests the approver and every reviewer whose
+// approval that drops, and returns a *NeedsApprovalError: approvals submitted
+// before the new record no longer count.
 func (c *ApprovalCoverage) Check(prNumber int) (string, error) {
 	if c.Approver == "" && c.MinApprovals <= 0 {
 		return "", nil
@@ -103,7 +132,7 @@ func (c *ApprovalCoverage) Check(prNumber int) (string, error) {
 		}
 	}
 	if stale != "" {
-		return "", c.rehandoff(prNumber, state, now, stale)
+		return "", c.rehandoff(cp, prNumber, state, now, stale)
 	}
 
 	approvals, err := cp.Approvals(prNumber)
@@ -138,6 +167,10 @@ func (c *ApprovalCoverage) Check(prNumber int) (string, error) {
 		return "", &NeedsApprovalError{PRNumber: prNumber, Detail: fmt.Sprintf(
 			"PR #%d has %d of %d required approvals of head %s submitted after the review handoff at %s%s",
 			prNumber, len(covering), c.MinApprovals, shortSHA(state.head), since, note)}
+	}
+	// The merge pins only the head, so look at the base again last.
+	if err := checkPRBase(cp, prNumber, state.branch); err != nil {
+		return "", err
 	}
 	return state.head, nil
 }
@@ -189,7 +222,8 @@ func (c *ApprovalCoverage) approvalCoversHead(a git.PRApproval, s coverageState)
 
 // RecordHandoff records the current head as what the approver is being asked to
 // review. A record that still covers the head is kept, so approvals already
-// given against it stay valid.
+// given against it stay valid. Writing a new one drops earlier approvals, so
+// their reviewers are asked again.
 func (c *ApprovalCoverage) RecordHandoff(prNumber int) error {
 	cp, ok := c.Provider.(approvalCoverageProvider)
 	if !ok {
@@ -213,7 +247,65 @@ func (c *ApprovalCoverage) RecordHandoff(prNumber int) error {
 			return nil
 		}
 	}
-	return c.Store.Save(prNumber, ApprovalHandoff{SHA: state.head, PatchID: state.patchID, At: now})
+	dropped, err := droppedApprovers(cp, prNumber, now)
+	if err != nil {
+		return err
+	}
+	if err := c.Store.Save(prNumber, state.handoff(now)); err != nil {
+		return err
+	}
+	if action := c.rerequest(prNumber, dropped); action != "" && c.Out != nil {
+		_, _ = fmt.Fprintf(c.Out, "[Engineer] PR #%d: new approval handoff; %s\n", prNumber, action)
+	}
+	return nil
+}
+
+func (s coverageState) handoff(at time.Time) ApprovalHandoff {
+	return ApprovalHandoff{SHA: s.head, PatchID: s.patchID, Base: s.branch, BaseSHA: s.mergeBase, At: at}
+}
+
+// droppedApprovers lists the reviewers whose approvals a record written at now
+// stops counting.
+func droppedApprovers(cp approvalCoverageProvider, prNumber int, now time.Time) ([]string, error) {
+	approvals, err := cp.Approvals(prNumber)
+	if err != nil {
+		return nil, fmt.Errorf("reading approvals on PR #%d: %w", prNumber, err)
+	}
+	var logins []string
+	for login, approval := range approvals {
+		if !approval.At.After(now) {
+			logins = append(logins, login)
+		}
+	}
+	sort.Strings(logins)
+	return logins, nil
+}
+
+// rerequest asks the configured approver and the dropped reviewers to review,
+// one at a time so that one GitHub rejects does not lose the others. It returns
+// what happened, or "" when there is nobody to ask.
+func (c *ApprovalCoverage) rerequest(prNumber int, dropped []string) string {
+	var users []string
+	if c.Approver != "" {
+		users = []string{c.Approver}
+	}
+	for _, login := range dropped {
+		if !strings.EqualFold(login, c.Approver) {
+			users = append(users, login)
+		}
+	}
+	var asked, failed []string
+	for _, user := range users {
+		if err := c.Provider.RequestReview(prNumber, []string{user}); err != nil {
+			failed = append(failed, fmt.Sprintf("re-requesting %s FAILED (%v); request the review by hand", user, err))
+		} else {
+			asked = append(asked, user)
+		}
+	}
+	if len(asked) > 0 {
+		failed = append([]string{"re-requested review from " + strings.Join(asked, ", ")}, failed...)
+	}
+	return strings.Join(failed, "; ")
 }
 
 func (c *ApprovalCoverage) now() time.Time {
@@ -226,30 +318,57 @@ func (c *ApprovalCoverage) now() time.Time {
 func (c *ApprovalCoverage) inspect(cp approvalCoverageProvider, prNumber int) (coverageState, error) {
 	var s coverageState
 	var err error
+	if c.Target == nil {
+		return s, fmt.Errorf("PR #%d has no expected target branch to check its base against", prNumber)
+	}
+	if s.branch, err = c.Target(prNumber); err != nil {
+		return s, fmt.Errorf("finding the target branch of PR #%d: %w", prNumber, err)
+	}
 	if s.head, err = c.Provider.CurrentHeadSHA(prNumber); err != nil {
 		return s, fmt.Errorf("reading PR #%d head: %w", prNumber, err)
 	}
-	branch, err := cp.BaseBranch(prNumber)
-	if err != nil {
-		return s, fmt.Errorf("reading PR #%d base branch: %w", prNumber, err)
+	if !fullSHAPattern.MatchString(s.head) || s.branch == "" {
+		return s, fmt.Errorf("PR #%d has no usable head (%q) or target (%q)", prNumber, s.head, s.branch)
 	}
-	if !fullSHAPattern.MatchString(s.head) || branch == "" {
-		return s, fmt.Errorf("PR #%d has no usable head (%q) or base (%q)", prNumber, s.head, branch)
+	if err := checkPRBase(cp, prNumber, s.branch); err != nil {
+		return s, err
 	}
-	if err := c.Git.FetchPRForCoverage("origin", branch, prNumber); err != nil {
+	if err := c.Git.FetchPRForCoverage("origin", s.branch, prNumber); err != nil {
 		return s, fmt.Errorf("fetching PR #%d and its base: %w", prNumber, err)
 	}
-	s.base = "refs/remotes/origin/" + branch
+	s.base = "refs/remotes/origin/" + s.branch
+	if s.mergeBase, err = c.Git.MergeBase(s.base, s.head); err != nil {
+		return s, fmt.Errorf("finding the merge base of PR #%d: %w", prNumber, err)
+	}
 	if s.patchID, err = c.Git.OwnDiffID(s.base, s.head); err != nil {
 		return s, fmt.Errorf("computing PR #%d own-diff patch-id: %w", prNumber, err)
 	}
 	return s, nil
 }
 
+// checkPRBase returns a *PRBaseMismatchError unless the PR's base branch is
+// exactly want.
+func checkPRBase(cp approvalCoverageProvider, prNumber int, want string) error {
+	prBase, err := cp.BaseBranch(prNumber)
+	if err != nil {
+		return fmt.Errorf("reading PR #%d base branch: %w", prNumber, err)
+	}
+	if prBase != want {
+		return &PRBaseMismatchError{PRNumber: prNumber, Recorded: want, Current: prBase}
+	}
+	return nil
+}
+
 // staleReason says why record no longer covers s, or "" when it does.
 func (c *ApprovalCoverage) staleReason(record *ApprovalHandoff, s coverageState) (string, error) {
 	if !fullSHAPattern.MatchString(record.SHA) {
 		return fmt.Sprintf("the recorded handoff SHA %q is not a commit ID", record.SHA), nil
+	}
+	if record.Base != s.branch {
+		return fmt.Sprintf("the handoff was recorded against base %s, not %s", record.Base, s.branch), nil
+	}
+	if !fullSHAPattern.MatchString(record.BaseSHA) {
+		return fmt.Sprintf("the recorded merge base %q is not a commit ID", record.BaseSHA), nil
 	}
 	if record.SHA != s.head {
 		descends, err := c.Git.IsFirstParentAncestor(record.SHA, s.head)
@@ -269,6 +388,15 @@ func (c *ApprovalCoverage) staleReason(record *ApprovalHandoff, s coverageState)
 				shortSHA(record.SHA), strings.Join(commits, ", ")), nil
 		}
 	}
+	// The base may only have moved forward since the handoff.
+	forward, err := c.Git.IsAncestor(record.BaseSHA, s.base)
+	if err != nil {
+		return "", err
+	}
+	if !forward {
+		return fmt.Sprintf("base %s no longer contains %s, the base recorded at the handoff",
+			s.branch, shortSHA(record.BaseSHA)), nil
+	}
 	if record.PatchID != s.patchID {
 		return fmt.Sprintf("the PR's own diff changed between the handoff at %s and head %s",
 			shortSHA(record.SHA), shortSHA(s.head)), nil
@@ -276,20 +404,21 @@ func (c *ApprovalCoverage) staleReason(record *ApprovalHandoff, s coverageState)
 	return "", nil
 }
 
-// rehandoff records the current head and re-requests the approver, returning
-// the refusal. The record is saved first so a failed request is not repeated on
-// every poll; the refusal says when it must be requested by hand.
-func (c *ApprovalCoverage) rehandoff(prNumber int, s coverageState, now time.Time, reason string) error {
-	if err := c.Store.Save(prNumber, ApprovalHandoff{SHA: s.head, PatchID: s.patchID, At: now}); err != nil {
+// rehandoff records the current head and re-requests the reviews, returning the
+// refusal. The record is saved before asking so a failed request is not repeated
+// on every poll; the refusal says when it must be requested by hand.
+func (c *ApprovalCoverage) rehandoff(cp approvalCoverageProvider, prNumber int, s coverageState, now time.Time, reason string) error {
+	// Read first: failing here leaves no record, so the next poll retries.
+	dropped, err := droppedApprovers(cp, prNumber, now)
+	if err != nil {
+		return err
+	}
+	if err := c.Store.Save(prNumber, s.handoff(now)); err != nil {
 		return fmt.Errorf("PR #%d approval is not proven (%s), and recording a new handoff failed: %w", prNumber, reason, err)
 	}
-	action := "a new approval is required"
-	if c.Approver != "" {
-		if err := c.Provider.RequestReview(prNumber, []string{c.Approver}); err != nil {
-			action = fmt.Sprintf("re-requesting %s FAILED (%v); request the review by hand", c.Approver, err)
-		} else {
-			action = "re-requested review from " + c.Approver
-		}
+	action := c.rerequest(prNumber, dropped)
+	if action == "" {
+		action = "a new approval is required"
 	}
 	detail := fmt.Sprintf("PR #%d approval does not cover head %s: %s; %s", prNumber, shortSHA(s.head), reason, action)
 	if c.Out != nil {
@@ -335,6 +464,40 @@ func (s *mrHandoffStore) resolve(prNumber int) (string, error) {
 	return mr.ID, nil
 }
 
+// MRTarget returns the target branch recorded on the MR bead mrID, or on the
+// live MR tracking the PR when mrID is empty. An MR that records none, or no
+// such MR, yields fallback.
+func MRTarget(bd *beads.Beads, mrID, fallback string) func(prNumber int) (string, error) {
+	return mrTarget(bd.FindMRForReviewPR, bd.Show, mrID, fallback)
+}
+
+// mrTarget is MRTarget with its bead access injected.
+func mrTarget(findMR func(prNumber int) (*beads.Issue, error), show BeadShower, mrID, fallback string) func(prNumber int) (string, error) {
+	return func(prNumber int) (string, error) {
+		var issue *beads.Issue
+		var err error
+		if mrID != "" {
+			issue, err = show(mrID)
+		} else {
+			issue, err = findMR(prNumber)
+		}
+		if err != nil {
+			return "", err
+		}
+		fields := beads.ParseMRFields(issue)
+		if fields == nil {
+			return fallback, nil
+		}
+		if fields.ReviewPR != 0 && fields.ReviewPR != prNumber {
+			return "", fmt.Errorf("MR %s tracks PR #%d, not #%d", issue.ID, fields.ReviewPR, prNumber)
+		}
+		if fields.Target == "" {
+			return fallback, nil
+		}
+		return fields.Target, nil
+	}
+}
+
 func (s *mrHandoffStore) show(id string, prNumber int) (*beads.Issue, *beads.MRFields, error) {
 	issue, err := s.beads.Show(id)
 	if err != nil {
@@ -360,10 +523,14 @@ func (s *mrHandoffStore) Load(prNumber int) (*ApprovalHandoff, error) {
 		return nil, err
 	}
 	at, err := time.Parse(time.RFC3339, fields.ApprovalHandoffAt)
-	if err != nil || fields.ApprovalHandoffSHA == "" || fields.ApprovalHandoffPatchID == "" {
+	if err != nil || fields.ApprovalHandoffSHA == "" || fields.ApprovalHandoffPatchID == "" ||
+		fields.ApprovalHandoffBase == "" || fields.ApprovalHandoffBaseSHA == "" {
 		return nil, nil // absent or partial: treated as never handed off
 	}
-	return &ApprovalHandoff{SHA: fields.ApprovalHandoffSHA, PatchID: fields.ApprovalHandoffPatchID, At: at}, nil
+	return &ApprovalHandoff{
+		SHA: fields.ApprovalHandoffSHA, PatchID: fields.ApprovalHandoffPatchID,
+		Base: fields.ApprovalHandoffBase, BaseSHA: fields.ApprovalHandoffBaseSHA, At: at,
+	}, nil
 }
 
 func (s *mrHandoffStore) Save(prNumber int, h ApprovalHandoff) error {
@@ -382,6 +549,8 @@ func (s *mrHandoffStore) Save(prNumber int, h ApprovalHandoff) error {
 	}
 	fields.ApprovalHandoffSHA = h.SHA
 	fields.ApprovalHandoffPatchID = h.PatchID
+	fields.ApprovalHandoffBase = h.Base
+	fields.ApprovalHandoffBaseSHA = h.BaseSHA
 	fields.ApprovalHandoffAt = h.At.UTC().Format(time.RFC3339)
 	desc := beads.SetMRFields(issue, fields)
 	return s.beads.Update(id, beads.UpdateOptions{Description: &desc})

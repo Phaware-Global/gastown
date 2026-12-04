@@ -652,10 +652,12 @@ type MRFields struct {
 	AwaitReviewStartedAt string
 
 	// What the approver was last asked to review (merge_strategy=pr): the head
-	// SHA, its own-diff fingerprint and the RFC3339 time. The merge gate counts
-	// only approvals that cover this record.
+	// SHA, its own-diff fingerprint, the base branch, the merge base and the
+	// RFC3339 time. The merge gate counts only approvals that cover this record.
 	ApprovalHandoffSHA     string
 	ApprovalHandoffPatchID string
+	ApprovalHandoffBase    string
+	ApprovalHandoffBaseSHA string
 	ApprovalHandoffAt      string
 }
 
@@ -775,6 +777,12 @@ func ParseMRFields(issue *Issue) *MRFields {
 		case "approval_handoff_patch_id":
 			fields.ApprovalHandoffPatchID = value
 			hasFields = true
+		case "approval_handoff_base":
+			fields.ApprovalHandoffBase = value
+			hasFields = true
+		case "approval_handoff_base_sha":
+			fields.ApprovalHandoffBaseSHA = value
+			hasFields = true
 		case "approval_handoff_at":
 			fields.ApprovalHandoffAt = value
 			hasFields = true
@@ -877,6 +885,12 @@ func FormatMRFields(fields *MRFields) string {
 	if fields.ApprovalHandoffPatchID != "" {
 		lines = append(lines, "approval_handoff_patch_id: "+fields.ApprovalHandoffPatchID)
 	}
+	if fields.ApprovalHandoffBase != "" {
+		lines = append(lines, "approval_handoff_base: "+fields.ApprovalHandoffBase)
+	}
+	if fields.ApprovalHandoffBaseSHA != "" {
+		lines = append(lines, "approval_handoff_base_sha: "+fields.ApprovalHandoffBaseSHA)
+	}
 	if fields.ApprovalHandoffAt != "" {
 		lines = append(lines, "approval_handoff_at: "+fields.ApprovalHandoffAt)
 	}
@@ -969,6 +983,8 @@ func SetMRFields(issue *Issue, fields *MRFields) string {
 
 		"approval_handoff_sha":      true,
 		"approval_handoff_patch_id": true,
+		"approval_handoff_base":     true,
+		"approval_handoff_base_sha": true,
 		"approval_handoff_at":       true,
 	}
 

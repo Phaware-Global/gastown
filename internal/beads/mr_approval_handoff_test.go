@@ -10,6 +10,8 @@ func TestMRFields_ApprovalHandoffRoundTrip(t *testing.T) {
 		Branch:                 "polecat/x",
 		ApprovalHandoffSHA:     "abc",
 		ApprovalHandoffPatchID: "def.123",
+		ApprovalHandoffBase:    "main",
+		ApprovalHandoffBaseSHA: "bbb",
 		ApprovalHandoffAt:      "2026-01-01T00:00:00Z",
 	}
 	issue := &Issue{Description: FormatMRFields(&want) + "\n\nprose"}
@@ -19,7 +21,7 @@ func TestMRFields_ApprovalHandoffRoundTrip(t *testing.T) {
 	}
 	got.ApprovalHandoffSHA = "fff"
 	desc := SetMRFields(issue, got)
-	if n := strings.Count(desc, "approval_handoff_"); n != 3 || !strings.Contains(desc, "approval_handoff_sha: fff") {
+	if n := strings.Count(desc, "approval_handoff_"); n != 5 || !strings.Contains(desc, "approval_handoff_sha: fff") {
 		t.Errorf("rewrite duplicated or kept stale handoff lines:\n%s", desc)
 	}
 }

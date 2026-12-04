@@ -270,7 +270,9 @@ func approvalCoverageForCLI(r *rig.Rig, mrID, approver string, minApprovals int)
 	if mrID != "" {
 		dir = resolveBeadDir(mrID)
 	}
-	coverage.Store = refinery.NewMRHandoffStore(beads.New(dir), mrID)
+	bd := beads.New(dir)
+	coverage.Store = refinery.NewMRHandoffStore(bd, mrID)
+	coverage.Target = refinery.MRTarget(bd, mrID, r.DefaultBranch())
 	return coverage, nil
 }
 
@@ -462,6 +464,7 @@ func runRefineryPrRequestReview(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
+		coverage.Out = os.Stdout
 		if err := coverage.RecordHandoff(prNumber); err != nil {
 			return fmt.Errorf("recording the approval handoff: %w", err)
 		}
@@ -543,6 +546,21 @@ func runRefineryPrWaitApproval(cmd *cobra.Command, args []string) error {
 	// formula can pass the flag and the command works.
 	_ = refPrWaitApprovalEsc
 
+	return pollForApproval(provider, prNumber, approver, minApprovals, func() error {
+		// A held PR gets neither a handoff record nor a review request.
+		if err := verifyNotHeldForCLI(provider, r, prNumber, ""); err != nil {
+			return err
+		}
+		_, err := coverage.Check(prNumber)
+		return err
+	})
+}
+
+// pollForApproval waits until the approval gates pass and cover reports that
+// the approvals cover what would merge. A refusal that waiting cannot clear,
+// such as a wrong PR base, is returned at once.
+func pollForApproval(provider refinery.PRProvider, prNumber int, approver string, minApprovals int, cover func() error) error {
+	var err error
 	// Two gates, both must pass to return success:
 	//   1. --approver set  → that specific user must have an active APPROVED
 	//   2. --min-approvals → distinct APPROVED reviewers count >= min
@@ -568,12 +586,8 @@ func runRefineryPrWaitApproval(cmd *cobra.Command, args []string) error {
 		}
 
 		// The coverage check runs on every poll, approved or not: the first one
-		// records the handoff that later approvals are measured against. A held
-		// PR gets neither a record nor a review request.
-		coverErr := verifyNotHeldForCLI(provider, r, prNumber, "")
-		if coverErr == nil {
-			_, coverErr = coverage.Check(prNumber)
-		}
+		// records the handoff that later approvals are measured against.
+		coverErr := cover()
 		var needsApproval *refinery.NeedsApprovalError
 		if coverErr != nil && !errors.As(coverErr, &needsApproval) && !refinery.IsHoldRefusal(coverErr) {
 			return coverErr
