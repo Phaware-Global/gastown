@@ -63,6 +63,8 @@ starts outside the checkout, so name it with `"$PWD"`:
     gt reviewer exec -- go -C "$PWD" test ./internal/foo/...
     gt reviewer exec -- npm --prefix "$PWD" test
 
+A rig may allow further test commands; a blocked command's message lists them.
+
 Everything else from the PR stays unrun: no package installs, lifecycle scripts,
 `make` targets, shells, scripts or `go run`/`go generate`. The wrapper has no
 secrets, HOME or Dolt server, so a test that needs one, or a dependency nobody

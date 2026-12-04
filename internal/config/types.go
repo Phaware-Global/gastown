@@ -1718,6 +1718,11 @@ type ReviewConfig struct {
 	// host needs to build cgo code, so only CC, CXX and CGO_* names are
 	// accepted (see ValidateExecEnvName).
 	ExecEnv map[string]string `json:"exec_env,omitempty"`
+
+	// TestCommands are further commands the reviewer's guard lets "gt reviewer
+	// exec" run, beyond the tests and builds it allows in every rig. Each is
+	// the leading words of a command line (see ValidateReviewTestCommand).
+	TestCommands []string `json:"test_commands,omitempty"`
 }
 
 // ReviewSandboxConfig holds the settings of the reviewer's container sandbox.
@@ -1761,6 +1766,35 @@ var execEnvName = regexp.MustCompile(`^(CC|CXX|CGO_[A-Z0-9_]+)$`)
 func ValidateExecEnvName(name string) error {
 	if !execEnvName.MatchString(name) {
 		return fmt.Errorf("review.exec_env[%q]: only CC, CXX and CGO_* names are allowed", name)
+	}
+	return nil
+}
+
+// testCommandWord matches a word that every shell reads as written.
+var testCommandWord = regexp.MustCompile(`^[\w@.,:=/+-]+$`)
+
+// ValidateReviewTestCommand reports why command may not be listed in
+// review.test_commands, or nil. Only a package.json script or an installed
+// JavaScript tool may be named, never anything that installs: npx must carry
+// --no-install, without which it fetches what is missing.
+func ValidateReviewTestCommand(command string) error {
+	words := strings.Fields(command)
+	ok := len(words) >= 3 && !strings.HasPrefix(words[2], "-")
+	if ok {
+		switch words[0] + " " + words[1] {
+		case "npm run", "pnpm run", "yarn run", "bun run":
+		case "npx --no-install", "pnpm exec":
+			ok = !strings.Contains(words[2], "/") // a path may be a file from the PR
+		default:
+			ok = false
+		}
+	}
+	for _, w := range words {
+		ok = ok && testCommandWord.MatchString(w)
+	}
+	if !ok {
+		return fmt.Errorf("review.test_commands: %q must start \"npm|pnpm|yarn|bun run <script>\", "+
+			"\"npx --no-install <tool>\" or \"pnpm exec <tool>\", in plain words", command)
 	}
 	return nil
 }
