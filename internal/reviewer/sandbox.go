@@ -69,10 +69,10 @@ var (
 
 // sandboxScript is the container's main process, so its exit code is its own and
 // the command cannot forge one. $1 is the seconds after which the command is
-// killed from inside, even if gt is gone. A failed setup exits 111. The command's
+// killed from inside, even if gt is gone, and $2 the directory of /work to run in. A failed setup exits 111. The command's
 // own 111 and 125-127 read as 1, so on the host those codes mean it never ran.
-const sandboxScript = `t=$1; shift
-{ cp -R /src/. /work/ && rm -rf /work/.git && cd /work; } || exit 111
+const sandboxScript = `t=$1; d=$2; shift 2
+{ cp -R /src/. /work/ && rm -rf /work/.git && cd "/work/$d"; } || exit 111
 [ ! -d /gocache-seed ] || cp -R /gocache-seed/. /gocache/ 2>/dev/null
 timeout -s KILL "$t" "$@"; rc=$?
 [ ! -d /out ] || chmod -R a+rwX /out 2>/dev/null
@@ -82,7 +82,8 @@ exit $rc`
 // SandboxOptions are the inputs of one sandboxed run.
 type SandboxOptions struct {
 	Config   *config.ReviewSandboxConfig
-	Checkout string        // the PR checkout root, mounted read-only
+	Checkout string        // the PR checkout root; its tracked files are copied in, read-only
+	Subdir   string        // where in the checkout to run, "" for its root
 	Timeout  time.Duration // 0 takes the setting, then the default
 	OutDir   string        // optional host directory for results
 }
@@ -225,6 +226,74 @@ func sandboxArgv(cfg *config.ReviewSandboxConfig, name, checkout, outDir string,
 	return append(args, command...) // the first element is the in-container timeout
 }
 
+// stageTracked copies the checkout's tracked files into a new directory of ours,
+// readable by the container's user, and returns it. Untracked and ignored files
+// (caches, indexes, settings, built binaries) never reach the container, and the
+// file modes are reset so a 0600 file cannot break the container's copy.
+func stageTracked(checkout string) (stage string, err error) {
+	git := exec.Command("git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", checkout, "ls-files", "-z") //nolint:gosec // fixed arguments
+	git.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+	list, err := git.Output()
+	if err != nil {
+		return "", fmt.Errorf("git ls-files: %w", err)
+	}
+	if stage, err = os.MkdirTemp("", "gt-sandbox-src-"); err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	if mountUnsafe.MatchString(stage) {
+		return "", fmt.Errorf("%q cannot be mounted", stage)
+	}
+	if err = os.Chmod(stage, 0o755); err != nil { //nolint:gosec // the container's user must read it
+		return "", err
+	}
+	for _, rel := range strings.Split(strings.TrimSuffix(string(list), "\x00"), "\x00") {
+		if rel == "" {
+			continue
+		}
+		if !filepath.IsLocal(rel) {
+			return "", fmt.Errorf("tracked path %q is outside the checkout", rel)
+		}
+		src, dst := filepath.Join(checkout, rel), filepath.Join(stage, rel)
+		info, lerr := os.Lstat(src)
+		if lerr != nil || !(info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
+			continue // deleted, or a submodule's directory
+		}
+		if !PathWithin(checkout, filepath.Dir(src)) {
+			return "", fmt.Errorf("tracked path %q is reached through a link out of the checkout", rel)
+		}
+		if err = os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { //nolint:gosec // the container's user must read it
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(src)
+			if rerr == nil {
+				rerr = os.Symlink(target, dst)
+			}
+			if rerr != nil {
+				return "", rerr
+			}
+			continue
+		}
+		data, rerr := os.ReadFile(src) //nolint:gosec // a tracked file of the checkout
+		mode := os.FileMode(0o644)
+		if info.Mode()&0o111 != 0 {
+			mode = 0o755
+		}
+		if rerr != nil {
+			return "", rerr
+		}
+		if err = os.WriteFile(dst, data, mode); err != nil { //nolint:gosec // see above
+			return "", err
+		}
+	}
+	return stage, nil
+}
+
 // killGrace is how long a stopped run may take to end after its container is
 // removed before the docker client is killed.
 var killGrace = 5 * time.Second
@@ -251,6 +320,12 @@ func RunSandbox(opts SandboxOptions, command []string, stdout, stderr io.Writer)
 		return 0, unavailable("no random name: %v", err)
 	}
 	name := "gt-pr-sandbox-" + hex.EncodeToString(suffix[:])
+	staged, err := stageTracked(checkout)
+	if err != nil {
+		return 0, unavailable("cannot stage the checkout's tracked files: %v", err)
+	}
+	defer os.RemoveAll(staged)
+	checkout = staged
 	runOut := ""
 	if opts.OutDir != "" {
 		// The container's user is not ours, so only this fresh directory is open.
@@ -262,7 +337,7 @@ func RunSandbox(opts SandboxOptions, command []string, stdout, stderr io.Writer)
 	}
 
 	// The container kills the command itself a little after our own timeout.
-	command = append([]string{strconv.Itoa(int(timeout.Seconds()) + 10)}, command...)
+	command = append([]string{strconv.Itoa(int(timeout.Seconds()) + 10), opts.Subdir}, command...)
 
 	remove := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
