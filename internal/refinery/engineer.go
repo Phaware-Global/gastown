@@ -1327,6 +1327,17 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 		}
 	}
 
+	// A PR aimed at the wrong branch is reported as that, before the approval
+	// gate can call it merely unapproved.
+	coverage := e.ApprovalCoverage(mrID, e.config.PRApprover, e.config.GetPRRequiredApprovals())
+	coverage.Target = func(pr int) (string, error) {
+		return trustedTarget(pr, target, e.rig.DefaultBranch())
+	}
+	coverage.Out = e.output
+	if err := coverage.CheckBase(prNumber); err != nil {
+		return coverageResult(err)
+	}
+
 	// Step PR.2b: Check approval policy.
 	//
 	// Policy is driven by MergeQueueConfig (PRApprover + GetPRRequiredApprovals).
@@ -1348,24 +1359,9 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 	}
 
 	// The approval must cover what is about to merge, not just exist.
-	coverage := e.ApprovalCoverage(mrID, e.config.PRApprover, e.config.GetPRRequiredApprovals())
-	coverage.Target = func(int) (string, error) {
-		if target == "" {
-			return e.rig.DefaultBranch(), nil
-		}
-		return target, nil
-	}
-	coverage.Out = e.output
 	head, err := coverage.Check(prNumber)
 	if err != nil {
-		var needsApproval *NeedsApprovalError
-		var wrongBase *PRBaseMismatchError
-		return ProcessResult{
-			Success:       false,
-			NeedsApproval: errors.As(err, &needsApproval),
-			Held:          errors.As(err, &wrongBase),
-			Error:         err.Error(),
-		}
+		return coverageResult(err)
 	}
 
 	// Step PR.3: Merge via VCS provider API using the configured method.
@@ -1374,12 +1370,11 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 		method = "squash"
 	}
 	_, _ = fmt.Fprintf(e.output, "[Engineer] Merging PR #%d via %s API (%s)...\n", prNumber, provider, method)
-	mergeCommit, err := MergeAtHead(e.prProvider, prNumber, method, head)
+	mergeCommit, err := coverage.Merge(prNumber, method, head)
 	if err != nil {
-		return ProcessResult{
-			Success: false,
-			Error:   fmt.Sprintf("PR merge failed for PR #%d: %v", prNumber, err),
-		}
+		res := coverageResult(err)
+		res.Error = fmt.Sprintf("PR merge failed for PR #%d: %v", prNumber, err)
+		return res
 	}
 
 	// Step PR.4: Sync local target branch after remote merge
@@ -1405,6 +1400,18 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 	return ProcessResult{
 		Success:     true,
 		MergeCommit: mergeCommit,
+	}
+}
+
+// coverageResult is the ProcessResult for a coverage gate refusal.
+func coverageResult(err error) ProcessResult {
+	var needsApproval *NeedsApprovalError
+	var wrongBase *PRBaseMismatchError
+	return ProcessResult{
+		Success:       false,
+		NeedsApproval: errors.As(err, &needsApproval),
+		Held:          errors.As(err, &wrongBase),
+		Error:         err.Error(),
 	}
 }
 
