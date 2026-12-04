@@ -270,7 +270,9 @@ func approvalCoverageForCLI(r *rig.Rig, mrID, approver string, minApprovals int)
 	if mrID != "" {
 		dir = resolveBeadDir(mrID)
 	}
-	coverage.Store = refinery.NewMRHandoffStore(beads.New(dir), mrID)
+	bd := beads.New(dir)
+	coverage.Store = refinery.NewMRHandoffStore(bd, mrID)
+	coverage.Target = refinery.MRTarget(bd, mrID, r.DefaultBranch())
 	return coverage, nil
 }
 
@@ -462,6 +464,7 @@ func runRefineryPrRequestReview(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
+		coverage.Out = os.Stdout
 		if err := coverage.RecordHandoff(prNumber); err != nil {
 			return fmt.Errorf("recording the approval handoff: %w", err)
 		}

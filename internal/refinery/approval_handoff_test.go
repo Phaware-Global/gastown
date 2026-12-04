@@ -5,10 +5,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/beads"
 	gitpkg "github.com/steveyegge/gastown/internal/git"
 )
 
@@ -28,14 +30,27 @@ type coverageProvider struct {
 	head       func() string
 	approvals  map[string]gitpkg.PRApproval
 	requested  []string
+	baseBranch string // the PR's base on "GitHub"; the author can change it
+	failFor    string // RequestReview fails for this login
+	// retargetTo, when set, is the base from the second BaseBranch read on.
+	retargetTo string
 }
 
 func (p *coverageProvider) CurrentHeadSHA(int) (string, error) { return p.head(), nil }
-func (p *coverageProvider) BaseBranch(int) (string, error)     { return "main", nil }
+func (p *coverageProvider) BaseBranch(int) (string, error) {
+	base := p.baseBranch
+	if p.retargetTo != "" {
+		p.baseBranch = p.retargetTo
+	}
+	return base, nil
+}
 func (p *coverageProvider) Approvals(int) (map[string]gitpkg.PRApproval, error) {
 	return p.approvals, nil
 }
 func (p *coverageProvider) RequestReview(_ int, users []string) error {
+	if slices.Contains(users, p.failFor) {
+		return errors.New("not a collaborator")
+	}
 	p.requested = append(p.requested, users...)
 	return nil
 }
@@ -67,8 +82,9 @@ func newCoverageFixture(t *testing.T) *coverageFixture {
 	f.push()
 
 	f.prov = &coverageProvider{
-		head:      func() string { return f.git(work, "rev-parse", "feature") },
-		approvals: map[string]gitpkg.PRApproval{},
+		baseBranch: "main",
+		head:       func() string { return f.git(work, "rev-parse", "feature") },
+		approvals:  map[string]gitpkg.PRApproval{},
 	}
 	f.store = &memHandoffStore{}
 	f.gate = &ApprovalCoverage{
@@ -76,6 +92,7 @@ func newCoverageFixture(t *testing.T) *coverageFixture {
 		Git:      gitpkg.NewGit(clone),
 		Store:    f.store,
 		Approver: "Kevin",
+		Target:   func(int) (string, error) { return "main", nil },
 		Now:      func() time.Time { return f.now },
 	}
 	return f
@@ -477,4 +494,159 @@ func TestApprovalCoverage_ApprovalOfAncestorBehindHandResolvedMergeRefused(t *te
 	f.refused("approval names commit "+x[:7], "after which commits other than clean merges", y[:7])
 	f.approve("kevin", y)
 	f.passes()
+}
+
+// retargetPayload pushes a branch made of main plus an unreviewed file, and
+// merges it cleanly into the PR branch.
+func (f *coverageFixture) retargetPayload() {
+	f.git(f.work, "checkout", "-b", "payload", "main")
+	f.write("payload.txt", "unreviewed\n")
+	f.commit("payload")
+	f.git(f.work, "push", "origin", "payload")
+	f.git(f.work, "checkout", "feature")
+	f.git(f.work, "merge", "--no-ff", "--no-edit", "payload")
+	f.push()
+}
+
+func TestApprovalCoverage_RetargetAfterRecordRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	record := *f.store.h
+	f.retargetPayload()
+	f.prov.baseBranch = "payload"
+
+	f.refused("targets \"payload\"", "main")
+	if *f.store.h != record || len(f.prov.requested) != 0 {
+		t.Errorf("a retargeted PR changed the record (%+v) or requested %v", *f.store.h, f.prov.requested)
+	}
+	if err := f.gate.RecordHandoff(1); err == nil {
+		t.Error("RecordHandoff accepted a retargeted PR")
+	}
+
+	// Switching the base back does not make the payload count as base content.
+	f.prov.baseBranch = "main"
+	f.refused("clean merges")
+}
+
+func TestApprovalCoverage_RetargetWithUnchangedHeadRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	f.git(f.work, "push", "origin", "main:refs/heads/other")
+	f.prov.baseBranch = "other"
+	f.refused("targets \"other\"")
+}
+
+// The expected target moving, say by an operator editing the MR, voids the
+// record even though the PR's base agrees with it.
+func TestApprovalCoverage_RecordedForAnotherBaseRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	f.git(f.work, "push", "origin", "main:refs/heads/release")
+	f.prov.baseBranch = "release"
+	f.gate.Target = func(int) (string, error) { return "release", nil }
+	f.refused("recorded against base main")
+}
+
+func TestApprovalCoverage_RewoundTargetRefused(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.advanceMain("other.txt", "unrelated\n")
+	f.git(f.work, "merge", "--no-edit", "main")
+	f.push()
+	f.handoffThenApprove()
+	f.git(f.work, "push", "--force", "origin", "main~1:refs/heads/main")
+	f.refused("no longer contains")
+}
+
+func TestApprovalCoverage_NoTargetFailsClosed(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.gate.Target = nil
+	if head, err := f.gate.Check(1); err == nil {
+		t.Fatalf("Check = %q with no expected target", head)
+	}
+}
+
+func TestApprovalCoverage_RehandoffRerequestsEveryDroppedApprover(t *testing.T) {
+	for name, record := range map[string]func(*coverageFixture){
+		"check": func(f *coverageFixture) { f.refused("no record") },
+		"record handoff": func(f *coverageFixture) {
+			if err := f.gate.RecordHandoff(1); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCoverageFixture(t)
+			f.gate.Approver, f.gate.MinApprovals = "", 2
+			for _, login := range []string{"b", "a"} {
+				f.prov.approvals[login] = gitpkg.PRApproval{At: f.now.Add(-time.Hour), CommitID: f.prov.head()}
+			}
+			record(f)
+			if got := strings.Join(f.prov.requested, ","); got != "a,b" {
+				t.Errorf("requested = %q, want a,b", got)
+			}
+		})
+	}
+}
+
+func TestApprovalCoverage_RehandoffRequestsApproverOnceAndReportsFailures(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.gate.MinApprovals = 2
+	for _, login := range []string{"kevin", "app", "other"} {
+		f.prov.approvals[login] = gitpkg.PRApproval{At: f.now.Add(-time.Hour), CommitID: f.prov.head()}
+	}
+	f.prov.failFor = "app"
+	f.refused("re-requested review from Kevin, other", "re-requesting app FAILED")
+	if got := strings.Join(f.prov.requested, ","); got != "Kevin,other" {
+		t.Errorf("requested = %q, want Kevin,other", got)
+	}
+}
+
+func TestMRTarget(t *testing.T) {
+	mr := func(desc string) *beads.Issue { return &beads.Issue{ID: "gt-mr-1", Description: desc} }
+	for name, tc := range map[string]struct {
+		issue   *beads.Issue
+		err     error
+		want    string
+		wantErr bool
+	}{
+		"recorded target": {issue: mr("target: release\nreview_pr: 1"), want: "release"},
+		"no target":       {issue: mr("branch: x\nreview_pr: 1"), want: "main"},
+		"no MR":           {want: "main"},
+		"another PR's MR": {issue: mr("target: release\nreview_pr: 2"), wantErr: true},
+		"lookup failure":  {err: errors.New("beads down"), wantErr: true},
+	} {
+		for _, mrID := range []string{"", "gt-mr-1"} {
+			find := func(int) (*beads.Issue, error) { return tc.issue, tc.err }
+			show := func(string) (*beads.Issue, error) { return tc.issue, tc.err }
+			got, err := mrTarget(find, show, mrID, "main")(1)
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("%s (mrID %q) = %q, %v; want %q, error %v", name, mrID, got, err, tc.want, tc.wantErr)
+			}
+		}
+	}
+}
+
+func TestApprovalCoverage_RetargetAwayAndBack(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	f.git(f.work, "push", "origin", "main:refs/heads/other")
+
+	f.prov.baseBranch = "other"
+	f.refused("targets \"other\"")
+	f.prov.baseBranch = "main"
+	f.passes()
+
+	// Retargeted while the gate is running: the last read refuses.
+	f.prov.retargetTo = "other"
+	f.refused("targets \"other\"")
+}
+
+func TestApprovalCoverage_ForwardBaseMovePasses(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	f.advanceMain("other.txt", "unrelated\n")
+	f.passes()
+	if len(f.prov.requested) != 0 {
+		t.Errorf("re-requested %v after the base moved forward", f.prov.requested)
+	}
 }

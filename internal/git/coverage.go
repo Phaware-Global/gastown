@@ -16,10 +16,16 @@ func (g *Git) FetchPRForCoverage(remote, base string, prNumber int) error {
 }
 
 // OwnDiffID fingerprints what head changes relative to its merge base with
-// base. It is the patch-id of that diff taken without context lines, so a base
-// change next to the PR's lines does not move it. It is whitespace-sensitive because
-// indentation is meaning in YAML, Python and Makefiles, plus a digest of each
-// path's status and mode, which patch-id ignores.
+// base: the patch-id of that diff taken without context lines, plus a digest of
+// each path's status and mode, which patch-id ignores.
+//
+// It detects a change to which lines are added or removed in which file,
+// including whitespace, because indentation is meaning in YAML, Python and
+// Makefiles. It does not detect where in a file a hunk sits: moving an added
+// line, or removing the same lines from a different function, gives the same
+// ID. So equal IDs do not show that two commits make the same change; a caller
+// that needs that must also constrain how one commit follows from the other. In
+// exchange, a base change next to the PR's lines does not move the ID.
 func (g *Git) OwnDiffID(base, head string) (string, error) {
 	mergeBase, err := g.MergeBase(base, head)
 	if err != nil {

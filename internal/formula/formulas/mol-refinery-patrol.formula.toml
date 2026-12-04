@@ -108,7 +108,7 @@ When `await-event` outputs `EFFORT: full`, run all steps thoroughly (normal mode
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-refinery-patrol"
-version = 19
+version = 20
 
 [vars]
 [vars.wisp_type]
@@ -1483,13 +1483,15 @@ the distinct-approver count meets `pr_required_approvals`. On timeout it
 returns non-zero with a message naming the unmet gate.
 
 An approval must also cover what will merge. `wait-approval` records the head
-SHA and context-free own-diff patch-id on the MR bead the first time it runs, and
-`pr merge` enforces the same record: an approval counts only if it was
-submitted after the record, every later commit is a merge from the base
-branch, and the own diff is unchanged. Otherwise the commands record the new
-head, re-request the approver and print why (naming the commits) — tell the
-Mayor, then wait. Do not judge this from the review's `commit_id`, which
-GitHub moves on update-branch.
+SHA, context-free own-diff patch-id, base branch and merge base on the MR bead
+the first time it runs, and `pr merge` enforces the same record: an approval
+counts only if it was submitted after the record, every later commit is a merge
+from the base branch, and the own diff is unchanged. Otherwise the commands
+record the new head, re-request the approver and any reviewer whose approval
+was dropped, and print why (naming the commits) — tell the Mayor, then wait.
+The PR's base must be the MR's target (the rig default if the MR names none);
+if it is not, the commands refuse and say so — tell the Mayor. Do not judge
+this from the review's `commit_id`, which GitHub moves on update-branch.
 
 **Step PR.7: Merge**
 

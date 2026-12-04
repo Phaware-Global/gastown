@@ -1349,6 +1349,12 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 
 	// The approval must cover what is about to merge, not just exist.
 	coverage := e.ApprovalCoverage(mrID, e.config.PRApprover, e.config.GetPRRequiredApprovals())
+	coverage.Target = func(int) (string, error) {
+		if target == "" {
+			return e.rig.DefaultBranch(), nil
+		}
+		return target, nil
+	}
 	coverage.Out = e.output
 	head, err := coverage.Check(prNumber)
 	if err != nil {
@@ -1401,7 +1407,7 @@ func (e *Engineer) doMergePR(ctx context.Context, mrID, branch, target string) P
 }
 
 // ApprovalCoverage builds the coverage gate over this rig's git and beads. An
-// empty mrID looks the MR up by PR number.
+// empty mrID looks the MR up by PR number. The caller sets Target.
 func (e *Engineer) ApprovalCoverage(mrID, approver string, minApprovals int) *ApprovalCoverage {
 	return &ApprovalCoverage{
 		Provider:     e.prProvider,

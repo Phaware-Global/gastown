@@ -12,7 +12,7 @@ func TestApprovalCoverageForCLI_IsFullyWired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if coverage.Provider == nil || coverage.Git == nil || coverage.Store == nil {
+	if coverage.Provider == nil || coverage.Git == nil || coverage.Store == nil || coverage.Target == nil {
 		t.Fatalf("coverage gate is missing a dependency: %+v", coverage)
 	}
 }
