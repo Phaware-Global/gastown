@@ -108,7 +108,7 @@ When `await-event` outputs `EFFORT: full`, run all steps thoroughly (normal mode
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-refinery-patrol"
-version = 20
+version = 21
 
 [vars]
 [vars.wisp_type]
@@ -1482,9 +1482,12 @@ The command polls until both the configured approver has APPROVED *and*
 the distinct-approver count meets `pr_required_approvals`. On timeout it
 returns non-zero with a message naming the unmet gate.
 
-An approval must also cover what will merge. `wait-approval` records the head
-SHA, context-free own-diff patch-id, base branch and merge base on the MR bead
-the first time it runs, and `pr merge` enforces the same record: an approval
+An approval must also cover what will merge. The head SHA,
+context-free own-diff patch-id, base branch and merge base are recorded on the MR
+bead (the approval handoff) by `pr create --mr` and by each `await-review` run,
+before it dispatches a review; `wait-approval` records them if neither did. A
+record is kept while it still covers the head, and writing one asks the approver
+for review. `pr merge` enforces the record: an approval
 counts only if it was submitted after the record, every later commit is a merge
 from the base branch, and the own diff is unchanged. Otherwise the commands
 record the new head, re-request the approver and any reviewer whose approval

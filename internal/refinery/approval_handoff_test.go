@@ -759,3 +759,31 @@ func TestHandoffFromFields(t *testing.T) {
 		t.Errorf("half a base = %+v, want no record", *h)
 	}
 }
+
+// An approval given between an early record and the gate's first run counts, and
+// stops counting once the PR's own diff changes.
+func TestApprovalCoverage_ApprovalBeforeFirstCheckCountsAfterEarlyRecord(t *testing.T) {
+	f := newCoverageFixture(t)
+	record := func() {
+		t.Helper()
+		if err := f.gate.RecordHandoff(1); err != nil {
+			t.Fatalf("RecordHandoff: %v", err)
+		}
+	}
+	record()
+	f.approve("kevin", f.prov.head())
+	f.passes()
+
+	f.write("fix.txt", "review fix\n")
+	f.commit("review fix")
+	f.push()
+	f.now = f.now.Add(time.Hour)
+	record()
+	f.approve("kevin", f.prov.head())
+	f.passes()
+
+	f.write("more.txt", "unreviewed\n")
+	f.commit("unreviewed change")
+	f.push()
+	f.refused("pushed after the handoff")
+}
