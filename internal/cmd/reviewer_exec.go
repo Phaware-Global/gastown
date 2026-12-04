@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/reviewer"
 	"github.com/steveyegge/gastown/internal/workspace"
 )
@@ -53,10 +55,52 @@ The rig's review.exec_env setting adds compiler variables (CC, CXX, CGO_*) to th
 environment, for hosts that need flags to build cgo code. It is read from the
 rig's settings, never from the checkout.
 
-The exit code is the command's.`,
-	Args: cobra.MinimumNArgs(1),
+The exit code is the command's.
+
+With --sandbox the command runs instead in a container with no network, as a
+different user, on a read-only copy of the checkout's tracked files (untracked
+and ignored files never enter it), in the matching subdirectory of the copy when
+run from one, with the Go module cache
+read-only and scratch space in memory. The container and its mounts are built
+from the rig's review.sandbox settings alone. If the sandbox cannot be used the
+command is not run, and the exit code is 111; it never runs unsandboxed.
+--selftest runs a canary in the sandbox and takes no command.
+
+With review.sandbox.required set for the session's rig (GT_RIG, or the rig of the
+reviewer directory it runs in), the command is refused (exit 111) without
+--sandbox, wherever it is run and whatever it targets. When the rig is unknown,
+any rig that requires the sandbox refuses it, and so does a registry or settings
+file that cannot be read. Run from inside the reviewer's checkout, the sandbox
+mounts that checkout only, and reads its settings from the town's rig registry,
+never from files in the checkout.`,
+	Args: func(cmd *cobra.Command, args []string) error {
+		if len(args) == 0 && !reviewerExecSelftest {
+			return errors.New("requires a command to run")
+		}
+		return nil
+	},
 	RunE: func(cmd *cobra.Command, args []string) error {
-		townRoot, _ := workspace.FindFromCwd() // outside a town there are no configured names
+		if reviewerExecSelftest && len(args) > 0 {
+			fmt.Fprintln(os.Stderr, "gt reviewer exec: --selftest takes no command; PR command not run")
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			return NewSilentExit(2)
+		}
+		if reviewerExecSandbox {
+			return runReviewerExecSandbox(cmd, args)
+		}
+		if reviewerExecSelftest || reviewerExecOut != "" || reviewerExecTimeout != 0 {
+			return errors.New("--selftest, --out and --timeout need --sandbox")
+		}
+		townRoot, _ := reviewerTownRoot() // outside a town there are no configured names
+		if required, err := sandboxRequired(townRoot); err != nil || required {
+			reason := "review.sandbox.required is set; use --sandbox"
+			if err != nil {
+				reason = err.Error()
+			}
+			fmt.Fprintf(os.Stderr, "gt reviewer exec: %s; PR command not run\n", reason)
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			return NewSilentExit(reviewer.SandboxUnavailableExit)
+		}
 		checkout, _ := os.Getwd()
 		extra, err := reviewerExecEnv(townRoot, checkout)
 		if err != nil {
@@ -75,7 +119,179 @@ The exit code is the command's.`,
 	},
 }
 
+var (
+	reviewerExecSandbox  bool
+	reviewerExecSelftest bool
+	reviewerExecTimeout  time.Duration
+	reviewerExecOut      string
+)
+
+// reviewerTownRoot finds the town: the one the session was started in (the
+// environment, which PR code cannot set) before any a checkout's files could
+// claim by being found from the working directory.
+func reviewerTownRoot() (string, error) {
+	for _, name := range []string{"GT_TOWN_ROOT", "GT_ROOT"} {
+		if root := os.Getenv(name); root != "" {
+			if ok, _ := workspace.IsWorkspace(root); ok {
+				return root, nil
+			}
+		}
+	}
+	return workspace.FindFromCwdOrError()
+}
+
+// rigSandboxSettings returns the review.sandbox settings of a rig in the town's
+// registry, or none when it has none. A registry or settings file that cannot be
+// read, or a rig that is not in it, is an error: what it requires is then unknown.
+func rigSandboxSettings(townRoot, rigName string) (rigPath string, cfg *config.ReviewSandboxConfig, err error) {
+	rigs, err := config.LoadRigsConfig(constants.MayorRigsPath(townRoot))
+	if err != nil {
+		return "", nil, fmt.Errorf("rig registry unreadable: %w", err)
+	}
+	if _, ok := rigs.Rigs[rigName]; !ok {
+		return "", nil, fmt.Errorf("rig %q is not in the registry", rigName)
+	}
+	return loadRigSandbox(townRoot, rigName)
+}
+
+func loadRigSandbox(townRoot, rigName string) (rigPath string, cfg *config.ReviewSandboxConfig, err error) {
+	rigPath = filepath.Join(townRoot, rigName)
+	settings, err := config.LoadRigSettings(config.RigSettingsPath(rigPath))
+	if err != nil && !errors.Is(err, config.ErrNotFound) {
+		return rigPath, nil, fmt.Errorf("rig %q settings unreadable: %w", rigName, err)
+	}
+	if settings != nil && settings.Review != nil {
+		cfg = settings.Review.Sandbox
+	}
+	return rigPath, cfg, nil
+}
+
+// sessionRig is the rig the reviewer session belongs to: GT_RIG, or the rig of
+// the reviewer directory it runs in. It is empty when neither says.
+func sessionRig(townRoot string) string {
+	if rig := os.Getenv("GT_RIG"); rig != "" {
+		return rig
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		if info := detectRole(cwd, townRoot); info.Role == RoleReviewer {
+			return info.Rig
+		}
+	}
+	return ""
+}
+
+// sandboxRequired reports whether PR code may run only in the sandbox. It is
+// keyed on the session's rig, not on where the command is run or what it
+// targets. With no known rig, any rig that requires it does. Whatever cannot be
+// read is an error, never "not required".
+func sandboxRequired(townRoot string) (bool, error) {
+	if townRoot == "" {
+		return false, errors.New("no town found, so the sandbox requirement is unknown")
+	}
+	if rig := sessionRig(townRoot); rig != "" {
+		_, cfg, err := rigSandboxSettings(townRoot, rig)
+		return cfg != nil && cfg.Required, err
+	}
+	rigs, err := config.LoadRigsConfig(constants.MayorRigsPath(townRoot))
+	if err != nil {
+		return false, fmt.Errorf("rig registry unreadable: %w", err)
+	}
+	required := false
+	for name := range rigs.Rigs {
+		_, cfg, err := loadRigSandbox(townRoot, name)
+		if err != nil {
+			return false, err
+		}
+		required = required || (cfg != nil && cfg.Required)
+	}
+	return required, nil
+}
+
+// sandboxRig finds what a sandboxed run is built from: the rig's settings and the
+// checkout to mount. The checkout is the git root of the working directory, and
+// must be one of the reviewer's own, under the rig's reviewer directory. A town,
+// rig or settings a PR plants inside its checkout therefore never match: the
+// checkout is not under the planted rig's reviewer directory.
+func sandboxRig() (*config.ReviewSandboxConfig, string, string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, "", "", err
+	}
+	townRoot, err := reviewerTownRoot()
+	if err != nil {
+		return nil, "", "", err
+	}
+	info := detectRole(cwd, townRoot)
+	if info.Role != RoleReviewer || info.Rig == "" {
+		return nil, "", "", errors.New("not inside the reviewer's checkout")
+	}
+	rigPath, cfg, err := rigSandboxSettings(townRoot, info.Rig)
+	if err != nil {
+		return nil, "", "", err
+	}
+	dir, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return nil, "", "", err
+	}
+	root := dir
+	for ; ; root = filepath.Dir(root) {
+		if _, err := os.Lstat(filepath.Join(root, ".git")); err == nil {
+			break
+		}
+		if root == filepath.Dir(root) {
+			return nil, "", "", errors.New("not inside a git checkout")
+		}
+	}
+	if !reviewer.PathWithin(filepath.Join(rigPath, "reviewer"), root) || root == filepath.Join(rigPath, "reviewer") {
+		return nil, "", "", fmt.Errorf("checkout %s is not under the rig's reviewer directory", root)
+	}
+	sub, err := filepath.Rel(root, dir)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if sub == "." {
+		sub = ""
+	}
+	return cfg, root, filepath.ToSlash(sub), nil
+}
+
+// runReviewerExecSandbox runs args in the rig's sandbox.
+func runReviewerExecSandbox(cmd *cobra.Command, args []string) error {
+	cmd.SilenceUsage, cmd.SilenceErrors = true, true
+	if reviewerExecSelftest {
+		args = reviewer.SandboxSelftest
+	}
+	sandbox, checkout, sub, err := sandboxRig()
+	var unavailable *reviewer.SandboxUnavailableError
+	var runErr *reviewer.SandboxRunError
+	if err == nil {
+		var code int
+		code, err = reviewer.RunSandbox(reviewer.SandboxOptions{
+			Config: sandbox, Checkout: checkout, Subdir: sub, Timeout: reviewerExecTimeout, OutDir: reviewerExecOut,
+		}, args, os.Stdout, os.Stderr)
+		if err == nil && code != 0 {
+			return NewSilentExit(code)
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	if errors.As(err, &unavailable) {
+		err = errors.New(unavailable.Reason)
+	} else if errors.As(err, &runErr) {
+		// The container may have run the command: not a refusal.
+		fmt.Fprintf(os.Stderr, "gt reviewer exec: sandbox run failed (%v); the command may have run\n", runErr)
+		return NewSilentExit(1)
+	}
+	fmt.Fprintf(os.Stderr, "gt reviewer exec: sandbox unavailable (%s); PR command not run\n", err)
+	return NewSilentExit(reviewer.SandboxUnavailableExit)
+}
+
 func init() {
+	reviewerExecCmd.Flags().BoolVar(&reviewerExecSandbox, "sandbox", false, "run the command in the rig's container sandbox")
+	reviewerExecCmd.Flags().BoolVar(&reviewerExecSelftest, "selftest", false, "with --sandbox, check the sandbox from inside instead of running a command")
+	reviewerExecCmd.Flags().DurationVar(&reviewerExecTimeout, "timeout", 0, "with --sandbox, how long the command may run (default: review.sandbox.timeout)")
+	reviewerExecCmd.Flags().StringVar(&reviewerExecOut, "out", "", "with --sandbox, a directory to receive the files the command writes to /out")
 	// The command's own flags are not ours, with or without "--".
 	reviewerExecCmd.Flags().SetInterspersed(false)
 	reviewerCmd.AddCommand(reviewerExecCmd)
