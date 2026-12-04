@@ -147,25 +147,31 @@ func TestUnsavedWorkHonoursDeadline(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// A file whose name differs only in case from its index entry is clean to a
-// repo that ignores case, as one cloned onto a case-insensitive disk does.
+// A file whose name differs only in case from its index entry is clean on a disk
+// that ignores case. On one that does not, it is a second file, whatever the
+// repo's config says.
 func TestUnsavedWorkHonoursIgnoreCase(t *testing.T) {
 	dir := savedRepo(t)
 	require.NoError(t, os.Rename(filepath.Join(dir, "f.txt"), filepath.Join(dir, "F.txt")))
+	const reported = "1 uncommitted or untracked path(s) (including F.txt)"
+	want := ""
 	// A case-sensitive disk needs both names for the index entry to be present.
 	if _, err := os.Stat(filepath.Join(dir, "f.txt")); err != nil {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "f.txt"), []byte("x\n"), 0o644))
+		// A hard link must not pass for a disk that ignores case.
+		require.NoError(t, os.Link(filepath.Join(dir, ".git", "HEAD"), filepath.Join(dir, ".git", "head")))
+		want = reported
 	}
 
 	unsavedGit(t, dir, "config", "core.ignorecase", "true")
 	got, err := UnsavedWork(context.Background(), dir)
 	require.NoError(t, err)
-	assert.Empty(t, got)
+	assert.Equal(t, want, got)
 
 	unsavedGit(t, dir, "config", "core.ignorecase", "false")
 	got, err = UnsavedWork(context.Background(), dir)
 	require.NoError(t, err)
-	assert.Equal(t, "1 uncommitted or untracked path(s) (including F.txt)", got)
+	assert.Equal(t, reported, got)
 }
 
 // Only the path-matching booleans are carried over, and an include is not

@@ -258,7 +258,9 @@ func isolatedGitDir(ctx context.Context, worktree string) (_ string, err error) 
 // differs only in case from its index entry reads as untracked.
 //
 // git parses the config from stdin, following no includes, and only a boolean
-// it printed is carried over.
+// it printed is carried over. ignorecase stays true only where the disk ignores
+// case: elsewhere it would hide an untracked file that differs only in case from
+// a tracked one.
 func pathSettings(ctx context.Context, worktree, home string) (string, error) {
 	root, err := os.OpenRoot(worktree)
 	if err != nil {
@@ -291,9 +293,37 @@ func pathSettings(ctx context.Context, worktree, home string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("core.%s of %s is not a boolean", name, worktree)
 		}
+		if name == "ignorecase" {
+			value = value && foldsCase(filepath.Join(worktree, ".git"))
+		}
 		fmt.Fprintf(&settings, "\t%s = %t\n", name, value)
 	}
 	return settings.String(), nil
+}
+
+// foldsCase reports whether the disk holding the git directory repo ignores
+// case: HEAD answers to "head" with no entry of that name. The entry check stops
+// a hard link the agent made from passing as case folding. Any error reads as
+// case-sensitive, which reports more.
+func foldsCase(repo string) bool {
+	upper, err := os.Lstat(filepath.Join(repo, "HEAD"))
+	if err != nil {
+		return false
+	}
+	lower, err := os.Lstat(filepath.Join(repo, "head"))
+	if err != nil || !os.SameFile(upper, lower) {
+		return false
+	}
+	entries, err := os.ReadDir(repo)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Name() == "head" {
+			return false
+		}
+	}
+	return true
 }
 
 // isolatedGitEnv drops the host's system and user config, which could define a
