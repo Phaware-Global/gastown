@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,11 +23,12 @@ import (
 // which a caller must not read as nothing.
 //
 // The agent controls the repo's config and attributes and this runs on the
-// worker host, so git never reads that config: see isolatedGitDir. Submodules
-// carry their own, so they are not entered.
+// worker host, so git never runs with that config: see isolatedGitDir.
+// Submodules carry their own, so they are not entered.
 //
-// The result and the error reach another agent's mail, so neither carries text
-// the agent chose.
+// The result and the error reach another agent's mail. The only text the agent
+// chose that either carries is the first few uncommitted paths, and only those
+// namedPaths allows.
 //
 // It returns when ctx ends even if a filesystem call on the agent's files is
 // still blocked; that call is abandoned.
@@ -53,7 +57,7 @@ func unsavedWork(ctx context.Context, worktree string) (string, error) {
 	if _, err := os.Stat(worktree); errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
-	gitDir, err := isolatedGitDir(worktree)
+	gitDir, err := isolatedGitDir(ctx, worktree)
 	if err != nil {
 		return "", fmt.Errorf("reading the git directory of %s: %w", worktree, err)
 	}
@@ -72,17 +76,23 @@ func unsavedWork(ctx context.Context, worktree string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("git %s in %s: %w", args[0], worktree, err)
 		}
-		return strings.TrimSpace(string(out)), nil
+		return string(out), nil
 	}
 
 	var found []string
+	// "dirty" keeps status from running a second git inside a submodule,
+	// which would read the submodule's config.
+	status, err := git("status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=dirty")
+	if err != nil {
+		return "", err
+	}
+	if paths := statusPaths(status); len(paths) > 0 {
+		found = append(found, fmt.Sprintf("%d uncommitted or untracked path(s)%s", len(paths), namedPaths(paths)))
+	}
 	for _, check := range []struct {
 		what string
 		args []string
 	}{
-		// "dirty" keeps status from running a second git inside a submodule,
-		// which would read the submodule's config.
-		{"uncommitted or untracked path(s)", []string{"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"}},
 		{"stash(es)", []string{"stash", "list"}},
 		{"unpushed commit(s)", []string{"log", "--format=%h", "HEAD", "--branches", "--not", "--remotes", "--"}},
 	} {
@@ -90,7 +100,7 @@ func unsavedWork(ctx context.Context, worktree string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if out != "" {
+		if out = strings.TrimSpace(out); out != "" {
 			found = append(found, fmt.Sprintf("%d %s", strings.Count(out, "\n")+1, check.what))
 		}
 	}
@@ -113,6 +123,50 @@ func unsavedWork(ctx context.Context, worktree string) (string, error) {
 		found = append(found, fmt.Sprintf("%d submodule path(s) holding content that is not inspected", submodules))
 	}
 	return strings.Join(found, ", "), nil
+}
+
+// statusPaths lists the paths in `git status --porcelain -z` output.
+func statusPaths(out string) []string {
+	var paths []string
+	fields := strings.Split(out, "\x00")
+	for i := 0; i < len(fields); i++ {
+		if len(fields[i]) < 4 {
+			continue
+		}
+		paths = append(paths, fields[i][3:])
+		// A rename or copy is followed by the path it came from.
+		if strings.ContainsAny(fields[i][:2], "RC") {
+			i++
+		}
+	}
+	return paths
+}
+
+const (
+	maxNamedPaths   = 3
+	maxNamedPathLen = 100
+)
+
+// plainPath matches a path with no space, quote or control character, so a
+// name the agent chose cannot pose as part of the message around it.
+var plainPath = regexp.MustCompile(`^[A-Za-z0-9._+@/-]+$`)
+
+// namedPaths renders the first few paths for an operator to check. A name that
+// is long or not plain is withheld.
+func namedPaths(paths []string) string {
+	var named []string
+	for _, p := range paths {
+		if len(named) == maxNamedPaths {
+			break
+		}
+		if len(p) <= maxNamedPathLen && plainPath.MatchString(p) {
+			named = append(named, p)
+		}
+	}
+	if len(named) == 0 {
+		return " (names withheld)"
+	}
+	return " (including " + strings.Join(named, ", ") + ")"
 }
 
 // absentOrEmptyDir reports whether rel, a path the agent chose, is missing from
@@ -139,9 +193,10 @@ func absentOrEmptyDir(root, rel string) bool {
 }
 
 // isolatedGitDir makes a scratch git directory holding the worktree repo's
-// data (HEAD, objects, refs, index, excludes) but none of its config or hooks,
-// so nothing the repo names as a program can be run. The caller removes it.
-func isolatedGitDir(worktree string) (_ string, err error) {
+// data (HEAD, objects, refs, index, excludes) but none of its hooks, and of its
+// config only the pathSettings booleans, so nothing the repo names as a program
+// can be run. The caller removes it.
+func isolatedGitDir(ctx context.Context, worktree string) (_ string, err error) {
 	repo := filepath.Join(worktree, ".git")
 	head := filepath.Join(repo, "HEAD")
 	info, err := os.Lstat(head)
@@ -172,7 +227,12 @@ func isolatedGitDir(worktree string) (_ string, err error) {
 	if err := os.WriteFile(filepath.Join(dir, "HEAD"), content, 0o600); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config"), []byte("[core]\n\trepositoryformatversion = 0\n\tbare = false\n"), 0o600); err != nil {
+	config := "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+	settings, err := pathSettings(ctx, worktree, dir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config"), []byte(config+settings), 0o600); err != nil {
 		return "", err
 	}
 	if err := os.Mkdir(filepath.Join(dir, "info"), 0o700); err != nil {
@@ -190,6 +250,50 @@ func isolatedGitDir(worktree string) (_ string, err error) {
 		}
 	}
 	return dir, nil
+}
+
+// pathSettings returns, as lines of a [core] section, the repo's settings that
+// decide which names on disk match the index. Without them status disagrees
+// with the agent's own: on a case-insensitive filesystem a file whose name
+// differs only in case from its index entry reads as untracked.
+//
+// git parses the config from stdin, following no includes, and only a boolean
+// it printed is carried over.
+func pathSettings(ctx context.Context, worktree, home string) (string, error) {
+	root, err := os.OpenRoot(worktree)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	config, err := readRefFile(root, "config")
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var settings strings.Builder
+	for _, name := range []string{"ignorecase", "precomposeunicode"} {
+		cmd := exec.CommandContext(ctx, "git", "config", "--file", "-", "--no-includes", "--type=bool", "--get", "core."+name)
+		cmd.Dir = home
+		cmd.Env = isolatedGitEnv(home)
+		cmd.Stdin = bytes.NewReader(config)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.Output()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			continue // unset
+		}
+		if err != nil {
+			return "", fmt.Errorf("git config core.%s of %s: %w", name, worktree, err)
+		}
+		value, err := strconv.ParseBool(strings.TrimSpace(string(out)))
+		if err != nil {
+			return "", fmt.Errorf("core.%s of %s is not a boolean", name, worktree)
+		}
+		fmt.Fprintf(&settings, "\t%s = %t\n", name, value)
+	}
+	return settings.String(), nil
 }
 
 // isolatedGitEnv drops the host's system and user config, which could define a
