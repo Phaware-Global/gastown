@@ -140,6 +140,10 @@ type Service struct {
 	mu       sync.Mutex
 	sessions map[string]*session // by session id
 	orphans  map[string]orphan
+	// removing holds the ids of ended sessions, no longer in sessions or
+	// orphans, whose resources are still being removed. session_open refuses
+	// them: it would clone into the same paths. Guarded by mu.
+	removing map[string]bool
 
 	// persistMu serializes sessions.json writes so concurrent persists can't
 	// rename out of order and strand a stale snapshot.
@@ -230,6 +234,7 @@ func New(cfg Config) (*Service, error) {
 		restartHook: cfg.RestartHook,
 		sessions:    map[string]*session{},
 		orphans:     map[string]orphan{},
+		removing:    map[string]bool{},
 	}
 	s.loadPersisted()
 	return s, nil
@@ -500,6 +505,11 @@ func (s *Service) handleSessionOpen(ctx context.Context, c *connState, m *sockpr
 		_ = c.send(&sockproto.Message{Type: sockproto.TypeSessionError, ID: m.ID, Session: m.Session, Code: "exists", Msg: "session already live"})
 		return
 	}
+	if s.removing[m.Session] {
+		s.mu.Unlock()
+		_ = c.send(&sockproto.Message{Type: sockproto.TypeSessionError, ID: m.ID, Session: m.Session, Code: "exists", Msg: "session is still being torn down; retry"})
+		return
+	}
 	if len(s.sessions) >= s.cfg.MaxSessions {
 		s.mu.Unlock()
 		_ = c.send(&sockproto.Message{Type: sockproto.TypeSessionError, ID: m.ID, Session: m.Session, Code: "max_sessions",
@@ -642,10 +652,7 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		we := sess.workEnv
 		delete(s.sessions, sess.summary.Session)
 		sess.gone = true
-		// A bringup that never took the worktree leaves the orphan's as it was.
-		if worktree == "" && sess.replaced != nil {
-			s.orphans[sess.summary.Session] = *sess.replaced
-		}
+		s.removing[sess.summary.Session] = true
 		s.mu.Unlock()
 		if we != nil {
 			// Deliberately detached from ctx: this teardown runs BECAUSE the
@@ -660,6 +667,13 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 			s.removeWorktree(worktree)
 		}
 		_ = os.RemoveAll(idDir)
+		s.mu.Lock()
+		delete(s.removing, sess.summary.Session)
+		// A bringup that never took the worktree leaves the orphan's as it was.
+		if worktree == "" && sess.replaced != nil {
+			s.orphans[sess.summary.Session] = *sess.replaced
+		}
+		s.mu.Unlock()
 		s.persist()
 		_ = c.send(&sockproto.Message{Type: sockproto.TypeSessionError, ID: id, Session: sess.summary.Session, Code: code, Msg: err.Error()})
 	}
@@ -981,6 +995,9 @@ func (s *Service) handleTeardown(c *connState, m *sockproto.Message) {
 	sess := s.sessions[m.Session]
 	orphan, wasOrphan := s.orphans[m.Session]
 	delete(s.orphans, m.Session)
+	if sess == nil && wasOrphan {
+		s.removing[m.Session] = true
+	}
 	s.mu.Unlock()
 
 	if sess == nil {
@@ -1009,6 +1026,8 @@ func (s *Service) handleTeardown(c *connState, m *sockproto.Message) {
 			}
 			_ = os.RemoveAll(filepath.Join(s.cfg.StateDir, "identity", m.Session))
 			s.persist()
+			// Before the reply: the caller may re-open as soon as it has it.
+			s.doneRemoving(m.Session)
 			_ = c.send(&sockproto.Message{Type: sockproto.TypeTeardownComplete, ID: m.ID, Session: m.Session})
 			return
 		}
@@ -1017,6 +1036,13 @@ func (s *Service) handleTeardown(c *connState, m *sockproto.Message) {
 	}
 	s.teardownSession(sess, clean)
 	_ = c.send(&sockproto.Message{Type: sockproto.TypeTeardownComplete, ID: m.ID, Session: m.Session})
+}
+
+// doneRemoving lets an id in s.removing be opened again.
+func (s *Service) doneRemoving(id string) {
+	s.mu.Lock()
+	delete(s.removing, id)
+	s.mu.Unlock()
 }
 
 // teardownSession is the §6 cleanup: supervisor down, container removed,
@@ -1057,8 +1083,12 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 		s.mu.Lock()
 		_, orphaned := s.orphans[sess.summary.Session]
 		delete(s.orphans, sess.summary.Session)
+		if orphaned {
+			s.removing[sess.summary.Session] = true
+		}
 		s.mu.Unlock()
 		if orphaned {
+			defer s.doneRemoving(sess.summary.Session)
 			if workEnv != nil {
 				ctx, c := context.WithTimeout(context.Background(), time.Minute)
 				_ = workEnv.Teardown(ctx)
