@@ -223,37 +223,51 @@ func sessionGone(ctx context.Context, backend execution.Backend, tags execution.
 	return err == nil && !slices.ContainsFunc(eps, func(ep execution.Endpoint) bool { return ep.ID == id })
 }
 
+// StopResult says what StopAndRelease ended.
+type StopResult struct {
+	HostStopped bool // a host session was running and was stopped
+	Released    int  // worker sessions ended
+}
+
 // StopAndRelease is Stop for a polecat that is not about to be restarted: it
 // also ends the polecat's remote worker session, after the worker's final
-// checkpoint, unless that would lose unsaved work. Restart must use Stop, so that Start reattaches to the session
-// and its worktree.
+// checkpoint, unless that would lose unsaved work. Restart must use Stop, so
+// that Start reattaches to the session and its worktree.
 //
 // With no host session, it succeeds if there was a worker session to end and
-// returns ErrSessionNotFound if there was not. An error releasing the worker
-// is returned even though the host session is already stopped.
-func (m *SessionManager) StopAndRelease(polecatName string, force bool) error {
-	if rigExecutionConfig(m.rig.Path).IsRemote() {
+// returns an error wrapping ErrSessionNotFound if there was not. An error
+// releasing the worker is returned even though the host session is already
+// stopped. The result is meaningful alongside an error.
+func (m *SessionManager) StopAndRelease(polecatName string, force bool) (StopResult, error) {
+	var res StopResult
+	remote := rigExecutionConfig(m.rig.Path).IsRemote()
+	if remote {
 		// Held across the pane stop too, so a Start in progress finishes
 		// creating its pane before this looks for one.
 		unlock, err := m.lockWorkerSession(polecatName)
 		if err != nil {
-			return err
+			return res, err
 		}
 		defer unlock()
 	}
 	stopErr := m.Stop(polecatName, force)
 	if stopErr != nil && !errors.Is(stopErr, ErrSessionNotFound) {
-		return stopErr // the pane may still be up: leave its worker session alone
+		return res, stopErr // the pane may still be up: leave its worker session alone
 	}
+	res.HostStopped = stopErr == nil
 	released, err := m.releaseWorker(polecatName)
+	res.Released = released
 	if err != nil {
-		if stopErr == nil {
-			return fmt.Errorf("host session stopped, but the worker slot was not released (the daemon retries once the session has stayed without a host pane): %w", err)
+		if res.HostStopped {
+			return res, fmt.Errorf("host session stopped, but the worker slot was not released (the daemon retries once the session has stayed without a host pane): %w", err)
 		}
-		return fmt.Errorf("no host session, and the worker slot was not released: %w", err)
+		return res, fmt.Errorf("no host session, and the worker slot was not released: %w", err)
 	}
-	if released > 0 {
-		return nil
+	if res.HostStopped || released > 0 {
+		return res, nil
 	}
-	return stopErr
+	if remote {
+		return res, fmt.Errorf("%w on this host, and the worker lists none to release", stopErr)
+	}
+	return res, stopErr
 }
