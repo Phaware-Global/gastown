@@ -18,7 +18,8 @@ import (
 type execRequest struct {
 	Argv []string `json:"argv"`
 	// Stdin is fed to the subprocess: the agent's tool input for hook handlers
-	// (gt tap guard …), or the content a command was told to read. It shares the 1 MiB request-body limit.
+	// (gt tap guard …), or the content a command was told to read. It shares the
+	// 1 MiB request-body limit.
 	Stdin string `json:"stdin,omitempty"`
 }
 

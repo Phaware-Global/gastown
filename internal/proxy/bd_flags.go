@@ -122,9 +122,9 @@ func (s bdFlagSet) with(kind bdFlagKind, names string) bdFlagSet {
 }
 
 // checkBDArgv reports why the proxy must not run argv ("bd" first), and
-// whether a permitted argv has bd read its stdin. It
-// reads flags the way bd's parser does: --name=value, --name value, and short
-// clusters such as -qo<path>.
+// whether a permitted argv has bd read its stdin. It reads flags the way bd's
+// parser does: --name=value, --name value, and short clusters such as
+// -qo<path>.
 func checkBDArgv(argv []string) (readsStdin bool, err error) {
 	subIdx, ok := beads.BDSubcommandIndex(argv)
 	if !ok {

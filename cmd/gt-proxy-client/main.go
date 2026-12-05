@@ -343,8 +343,8 @@ func clientFailureExit(tool string, args []string) int {
 // are handed the tool input on a pipe that the hook runner closes; any command
 // given --stdin (mail send, nudge, escalate, …); and a bd command given "-" for
 // a flag such as --design-file. In the last two the caller asked for stdin to be
-// read. Nothing else is read — an agent's shell can leave
-// stdin open, and reading it would hang. A terminal is never read either: a
+// read. Nothing else is read — an agent's
+// shell can leave stdin open, and reading it would hang. A terminal is never read either: a
 // hook handler run by hand would otherwise wait for end of input, which the
 // handlers themselves avoid.
 func stdinForRequest(tool string, args []string, in io.Reader, terminal bool) (string, error) {
