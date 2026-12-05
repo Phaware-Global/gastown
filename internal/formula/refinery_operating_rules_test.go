@@ -96,7 +96,7 @@ func TestRefineryPatrolDoesNotAskFreshAgentInOldSessionToHandOff(t *testing.T) {
 
 	for _, id := range []string{"context-check", "burn-or-loop"} {
 		desc := refineryStepDescription(t, id)
-		for _, stale := range []string{"session_created", "session < 8h", "session ≥ 8h"} {
+		for _, stale := range []string{"session_created", "session < 8h", "session ≥ 8h", "Session age"} {
 			if strings.Contains(desc, stale) {
 				t.Errorf("%s step still measures the tmux session: %q", id, stale)
 			}
