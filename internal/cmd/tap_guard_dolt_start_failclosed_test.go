@@ -314,6 +314,9 @@ func TestMatchesDoltServerStart_DynamicCommandWordScopedToDolt(t *testing.T) {
 		`"$(command -v dolt)" sql-server`,
 		`$(which bd) dolt start`,
 		`sudo "$X" sql-server`,
+		// command without -v or -V runs its arguments, so its output is unknown.
+		`dolt $(command echo sql-server)`,
+		`bd dolt $(command printf start)`,
 	}
 	for _, c := range blocked {
 		if matchesDoltServerStart(c) == "" {

@@ -717,7 +717,12 @@ func isLookupSubst(sub *syntax.CmdSubst) bool {
 	}
 	words := staticWords(call.Args)
 	switch words[0] {
-	case "which", "command", "type":
+	case "which", "type":
+	case "command":
+		// without -v or -V, command runs its arguments
+		if words[1] != "-v" && words[1] != "-V" {
+			return false
+		}
 	default:
 		return false
 	}
