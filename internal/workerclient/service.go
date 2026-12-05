@@ -111,6 +111,7 @@ type session struct {
 	replacing   bool              // a fresh attach is ending the previous exec: refuse other fresh attaches
 	certWanted  bool              // SignCSR is awaiting a cert
 	certTaken   bool              // a cert has been claimed for this session
+	certID      string            // request id of the claimed cert message
 	replaced    *orphan           // the orphan record this session's open replaced
 	releasing   bool              // release_idle is judging the worktree: refuse new attaches
 	tearingDown bool              // the session is ending (teardown or graceful shutdown): suppress a racing orphan insert and refuse new attaches
@@ -174,6 +175,9 @@ type Service struct {
 	// it takes any lock — a test seam for driving the watchdog-vs-teardown
 	// race deterministically. nil in production.
 	orphanHook func()
+	// orphanedHook, when set, is called as soon as orphanSession has released
+	// s.mu, the first point at which the session id can be re-opened. Tests only.
+	orphanedHook func()
 
 	// stopWorkHook, when set, is called with the session id once a stopping
 	// session's agent has been ended, before the supervisor takes the final
@@ -574,6 +578,7 @@ func (s *Service) handleCert(c *connState, m *sockproto.Message) {
 	ok := sess != nil && sess.certWanted && !sess.certTaken
 	if ok {
 		sess.certTaken = true // claim it now, under the lock
+		sess.certID = m.ID
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -593,9 +598,6 @@ type connSigner struct {
 	c      *connState
 	sess   *session
 	openID string
-	// certID receives the cert message's id so the final session_ready can
-	// echo it (the §4 request/response pairing).
-	certID string
 }
 
 func (cs *connSigner) SignCSR(ctx context.Context, csrPEM []byte) (certPEM, caPEM []byte, err error) {
@@ -615,7 +617,6 @@ func (cs *connSigner) SignCSR(ctx context.Context, csrPEM []byte) (certPEM, caPE
 	}
 	select {
 	case m := <-cs.sess.certCh:
-		cs.certID = m.ID
 		if m.CertPEM == "" || m.CAPEM == "" {
 			return nil, nil, fmt.Errorf("workerclient: cert message missing cert or ca")
 		}
@@ -656,6 +657,13 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		s.mu.Lock()
 		worktree := sess.worktree
 		we := sess.workEnv
+		// Once a cert has been claimed the orchestrator awaits the reply to
+		// that request, and drops one to any other.
+		if sess.certID != "" {
+			id = sess.certID
+		}
+		// Before the session id is free: a re-open enrolls into this directory.
+		_ = os.RemoveAll(idDir)
 		delete(s.sessions, sess.summary.Session)
 		sess.gone = true
 		s.removing[sess.summary.Session]++
@@ -700,10 +708,12 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 	// CSR exchange happened, or the session_open itself when EnsureIdentity
 	// reused an existing cert (no CSR). Getting this wrong hangs the backend,
 	// which drops any reply whose id doesn't match its in-flight request.
-	replyID := signer.certID
-	if replyID == "" {
-		replyID = open.ID
+	replyID := open.ID
+	s.mu.Lock()
+	if sess.certID != "" {
+		replyID = sess.certID
 	}
+	s.mu.Unlock()
 
 	relay, err := worker.NewRelay(s.cfg.ProxyURL, id)
 	if err != nil {
@@ -1209,6 +1219,9 @@ func (s *Service) orphanSession(sess *session) {
 		return
 	}
 	relay := sess.relay
+	// Shred the session cert so a re-provision re-enrolls with a fresh one.
+	// Before the session id is free: a re-open enrolls into this directory.
+	_ = os.RemoveAll(filepath.Join(s.cfg.StateDir, "identity", sess.summary.Session))
 	delete(s.sessions, sess.summary.Session)
 	sess.gone = true
 	o := orphan{SessionSummary: sess.summary}
@@ -1219,13 +1232,14 @@ func (s *Service) orphanSession(sess *session) {
 	}
 	s.orphans[o.Session] = o
 	s.mu.Unlock()
+	if s.orphanedHook != nil {
+		s.orphanedHook()
+	}
 
-	// An orphan is dead (re-adoption is a later phase): stop its relay and
-	// shred its session cert so a re-provision re-enrolls with a fresh one.
+	// An orphan is dead (re-adoption is a later phase): stop its relay.
 	if relay != nil {
 		_ = relay.Close()
 	}
-	_ = os.RemoveAll(filepath.Join(s.cfg.StateDir, "identity", sess.summary.Session))
 	s.persist()
 }
 
