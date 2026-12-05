@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,15 +96,19 @@ func TestStopAndRelease_DeadHostSessionFreesTheSlot(t *testing.T) {
 	requireTmux(t)
 	m := remoteSlotManager(t)
 
-	if err := m.StopAndRelease("slotcat", false); err != nil {
+	res, err := m.StopAndRelease("slotcat", false)
+	if err != nil {
 		t.Fatalf("StopAndRelease: %v", err)
+	}
+	if res != (StopResult{Released: 1}) {
+		t.Errorf("result = %+v, want one release and no host stop", res)
 	}
 	if slots.held["slotcat"] || !slots.held["other"] {
 		t.Errorf("held = %v, want only other", slots.held)
 	}
 	// Nothing left to stop or release.
-	if err := m.StopAndRelease("slotcat", false); !errors.Is(err, ErrSessionNotFound) {
-		t.Errorf("second StopAndRelease = %v, want ErrSessionNotFound", err)
+	if _, err := m.StopAndRelease("slotcat", false); !errors.Is(err, ErrSessionNotFound) || !strings.Contains(err.Error(), "worker lists none") {
+		t.Errorf("second StopAndRelease = %v, want ErrSessionNotFound saying the worker lists none", err)
 	}
 }
 
@@ -117,8 +122,8 @@ func TestStopAndRelease_RunningSessionFreesTheSlot(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tm.KillServer() })
 
-	if err := m.StopAndRelease("slotcat", true); err != nil {
-		t.Fatalf("StopAndRelease: %v", err)
+	if res, err := m.StopAndRelease("slotcat", true); err != nil || res != (StopResult{HostStopped: true, Released: 1}) {
+		t.Fatalf("StopAndRelease = %+v, %v, want the host stopped and one release", res, err)
 	}
 	if running, _ := tm.HasSession(name); running {
 		t.Error("host session still running")
@@ -133,7 +138,7 @@ func TestStopAndRelease_WorkerFailureIsReported(t *testing.T) {
 	m := remoteSlotManager(t)
 	slots.releaseErr = errors.New("worker unreachable")
 
-	err := m.StopAndRelease("slotcat", false)
+	_, err := m.StopAndRelease("slotcat", false)
 	if !errors.Is(err, slots.releaseErr) {
 		t.Fatalf("StopAndRelease = %v, want the release error", err)
 	}
@@ -144,7 +149,7 @@ func TestStopAndRelease_KeepsUnsavedWork(t *testing.T) {
 	m := remoteSlotManager(t)
 	slots.releaseErr = execution.ErrUnsavedWork
 
-	err := m.StopAndRelease("slotcat", false)
+	_, err := m.StopAndRelease("slotcat", false)
 	if !errors.Is(err, execution.ErrUnsavedWork) || !slots.held["slotcat"] {
 		t.Fatalf("StopAndRelease = %v, held = %v, want the session kept", err, slots.held)
 	}
@@ -156,7 +161,7 @@ func TestStopAndRelease_WaitsForTheAgentToExit(t *testing.T) {
 	m := remoteSlotManager(t)
 	slots.busy = 1
 
-	if err := m.StopAndRelease("slotcat", false); err != nil || slots.held["slotcat"] {
+	if _, err := m.StopAndRelease("slotcat", false); err != nil || slots.held["slotcat"] {
 		t.Fatalf("StopAndRelease = %v, held = %v, want released", err, slots.held)
 	}
 }
@@ -177,7 +182,7 @@ func TestStopAndRelease_SessionEndedBeforeTeardownCountsAsReleased(t *testing.T)
 	m := remoteSlotManager(t)
 	slots.endsItself = true
 
-	if err := m.StopAndRelease("slotcat", false); err != nil {
+	if _, err := m.StopAndRelease("slotcat", false); err != nil {
 		t.Fatalf("StopAndRelease = %v, want nil", err)
 	}
 }
@@ -195,7 +200,10 @@ func TestStopAndRelease_WaitsForAConcurrentStart(t *testing.T) {
 
 	stopped := make(chan error, 1)
 	slots.onProvision = func() {
-		go func() { stopped <- m.StopAndRelease("slotcat", true) }()
+		go func() {
+			_, err := m.StopAndRelease("slotcat", true)
+			stopped <- err
+		}()
 		select {
 		case err := <-stopped:
 			t.Errorf("StopAndRelease returned %v while Start was provisioning", err)

@@ -1,6 +1,12 @@
 package formula
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -34,6 +40,66 @@ func TestRefineryPatrolBoundsFullSuiteTestRuns(t *testing.T) {
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("run-tests step missing %q", want)
+		}
+	}
+}
+
+// A tmux session survives handoffs, so its age says nothing about how long the
+// agent now running in it has been working. The documented commands run here
+// against a session created long ago whose pane holds a just-started process.
+func TestRefineryPatrolDoesNotAskFreshAgentInOldSessionToHandOff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh and ps")
+	}
+	_, block, found := strings.Cut(refineryStepDescription(t, "context-check"), "**Agent age**")
+	if found {
+		_, block, found = strings.Cut(block, "```bash\n")
+	}
+	if found {
+		block, _, found = strings.Cut(block, "```")
+	}
+	lines := strings.Split(strings.TrimSpace(block), "\n")
+	if !found || len(lines) != 2 {
+		t.Fatalf("context-check needs a two-command agent age block, got %q", block)
+	}
+
+	agent := exec.Command("sleep", "60")
+	if err := agent.Start(); err != nil {
+		t.Fatalf("starting stand-in agent: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = agent.Process.Kill()
+		_ = agent.Wait()
+	})
+
+	bin := t.TempDir()
+	fakeTmux := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in\n*pane_pid*) echo %d ;;\n*session_created*) echo 0 ;;\n*) exit 1 ;;\nesac\n", agent.Process.Pid)
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatalf("writing fake tmux: %v", err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	run := func(script string) string {
+		out, err := exec.Command("sh", "-c", script).Output()
+		if err != nil {
+			t.Fatalf("running %q: %v", script, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	pid := run(lines[0])
+	age := run(strings.Replace(lines[1], "<that PID>", pid, 1))
+
+	// A fresh process reads as minutes:seconds, with no hours or days field.
+	if !regexp.MustCompile(`^00:[0-5]\d$`).MatchString(age) {
+		t.Errorf("agent age = %q, want under a minute", age)
+	}
+
+	for _, id := range []string{"context-check", "burn-or-loop"} {
+		desc := refineryStepDescription(t, id)
+		for _, stale := range []string{"session_created", "session < 8h", "session ≥ 8h"} {
+			if strings.Contains(desc, stale) {
+				t.Errorf("%s step still measures the tmux session: %q", id, stale)
+			}
 		}
 	}
 }
