@@ -108,7 +108,7 @@ When `await-event` outputs `EFFORT: full`, run all steps thoroughly (normal mode
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-refinery-patrol"
-version = 23
+version = 24
 
 [vars]
 [vars.wisp_type]
@@ -2032,7 +2032,7 @@ to your successor (branches merged, queue depth, RSS/age, or a context-high exit
 ```bash
 gt handoff -s "Patrol complete" -m "Merged X branches, Y tests passed.
 Queue: empty/N remaining
-RSS: X MB, Session age: Xh
+RSS: X MB, Agent age: Xh
 Next: [any notes for successor]"
 ```
 
