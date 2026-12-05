@@ -108,7 +108,7 @@ When `await-event` outputs `EFFORT: full`, run all steps thoroughly (normal mode
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-refinery-patrol"
-version = 22
+version = 23
 
 [vars]
 [vars.wisp_type]
@@ -1827,8 +1827,10 @@ Assess whether this session should continue or hand off to a fresh one.
 
 1. **Process memory** — check your own RSS:
 ```bash
-echo $$                    # look up the PID first: ps refuses $ values
-ps -o rss= -p <that PID>   # KB — divide by 1024 for MB
+tmux display-message -p '#{pane_pid}'   # the agent process ID
+ps -o rss= -p <that PID>                # KB — divide by 1024 for MB
+# Not the shell's own PID: that is the short-lived shell running one command.
+# Type the PID as a number: the env-dump guard refuses expansions in ps.
 ```
 
 2. **Agent age** — how long the agent process in your pane has been running:
@@ -1965,7 +1967,7 @@ The idle counter was auto-incremented. Continue to next patrol cycle
 starting a new patrol cycle. This is the designed yield point — do NOT skip it.
 
 ```
-1. Check RSS: ps -o rss= -p $$  (KB; divide by 1024 for MB)
+1. Check RSS of the agent process (see context-check step instructions above)
 2. Check agent age (see context-check step instructions above)
 3. Use your internal sense of context: are you forgetting earlier conversation?
 ```

@@ -287,7 +287,7 @@ git branch -d polecat/<worker>
 **check-integration-branches**: If `auto_land` is false, say "Auto-land disabled" and move on.
 **FORBIDDEN**: Landing integration branches via raw git. Only `{{ cmd }} mq integration land`.
 
-**context-check**: Assess session health — RSS (`echo $$`, then `ps -o rss= -p <that PID>`), agent age (not tmux session age; see the formula step), context usage.
+**context-check**: Assess session health — RSS (`tmux display-message -p '#{pane_pid}'`, then `ps -o rss= -p <that PID>`), agent age (not tmux session age; see the formula step), context usage.
 
 **patrol-cleanup**: Archive stale messages, check for orphaned MR beads.
 
@@ -306,8 +306,8 @@ Print summary banner, then report and decide:
 
 ```bash
 # Assess session health
-echo $$                    # look up the PID first: ps refuses $ values
-ps -o rss= -p <that PID>   # KB
+tmux display-message -p '#{pane_pid}'   # the agent process ID
+ps -o rss= -p <that PID>                # KB; type the PID as a number
 
 # Option A: Continue (healthy) → report closes current, starts next cycle
 {{ cmd }} patrol report --summary "Merged 3 branches, no issues"
