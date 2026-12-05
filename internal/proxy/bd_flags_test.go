@@ -52,7 +52,8 @@ func TestCheckBDArgvRefusesHostAccess(t *testing.T) {
 		{"history", "gt-1"},
 	} {
 		full := append([]string{"bd"}, argv...)
-		assert.Error(t, checkBDArgv(full), "%q", full)
+		_, err := checkBDArgv(full)
+		assert.Error(t, err, "%q", full)
 	}
 }
 
@@ -82,7 +83,36 @@ func TestCheckBDArgvAllowsOrdinaryUse(t *testing.T) {
 		{"export", "--help"},
 	} {
 		full := append([]string{"bd"}, argv...)
-		assert.NoError(t, checkBDArgv(full), "%q", full)
+		_, err := checkBDArgv(full)
+		assert.NoError(t, err, "%q", full)
+	}
+}
+
+func TestCheckBDArgvReportsStdinReads(t *testing.T) {
+	for _, tc := range []struct {
+		argv []string
+		want bool
+	}{
+		{[]string{"update", "gt-1", "--design-file", "-"}, true},
+		{[]string{"update", "gt-1", "--body-file=-"}, true},
+		{[]string{"close", "gt-1", "--reason-file", "-"}, true},
+		{[]string{"dep", "add", "--file", "-"}, true},
+		{[]string{"create", "x", "--stdin"}, true},
+		{[]string{"create", "x", "--stdin=true"}, true},
+		{[]string{"update", "gt-1", "-d", "-"}, true},
+		{[]string{"update", "gt-1", "-d-"}, true},
+		{[]string{"create", "x", "--message=-"}, true},
+		{[]string{"update", "gt-1", "--body", "-"}, true},
+		{[]string{"create", "x", "--stdin=false"}, false},
+		{[]string{"update", "gt-1", "--design", "-"}, false},
+		{[]string{"update", "gt-1", "--notes", "-"}, false},
+		{[]string{"close", "gt-1", "-m", "-"}, false},
+		{[]string{"show", "gt-1"}, false},
+	} {
+		full := append([]string{"bd"}, tc.argv...)
+		got, err := checkBDArgv(full)
+		require.NoError(t, err, "%q", full)
+		assert.Equal(t, tc.want, got, "%q", full)
 	}
 }
 

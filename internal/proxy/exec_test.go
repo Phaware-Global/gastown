@@ -824,6 +824,28 @@ func TestHandleExec_NoStdinIsEmpty(t *testing.T) {
 	assert.Empty(t, resp.Stdout)
 }
 
+// A client that did not forward stdin must not have bd read an empty stream in
+// its place: bd would write that emptiness over the field.
+func TestHandleExec_BDStdinReadNeedsStdin(t *testing.T) {
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "bd"), []byte("#!/bin/sh\ncat\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	srv := newExecTestServer(t, Config{AllowedCommands: []string{"bd"}})
+	addPolecatWorktree(t, srv, "gt-demo-furiosa")
+
+	rec := httptest.NewRecorder()
+	srv.handleExec(rec, makeFakeRequest("POST", "/v1/exec", `{"argv":["bd","update","gt-1","--design-file","-"]}`, "gt-demo-furiosa"))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "stdin")
+
+	rec = httptest.NewRecorder()
+	srv.handleExec(rec, makeFakeRequest("POST", "/v1/exec", `{"argv":["bd","update","gt-1","--design-file","-"],"stdin":"the design"}`, "gt-demo-furiosa"))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp execResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	assert.Equal(t, "the design", resp.Stdout)
+}
+
 // execPwd runs pwd through handleExec as cn and returns the HTTP status and,
 // when the command ran, the directory it ran in with symlinks resolved.
 func execPwd(t *testing.T, srv *Server, cn, body string) (int, string) {

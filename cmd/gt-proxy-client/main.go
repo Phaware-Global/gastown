@@ -338,11 +338,12 @@ func clientFailureExit(tool string, args []string) int {
 	return 1
 }
 
-// stdinForRequest returns the stdin to forward with a proxied call. Two kinds
+// stdinForRequest returns the stdin to forward with a proxied call. Three kinds
 // of call read stdin on the host: `gt tap …`, the agent's hook handlers, which
-// are handed the tool input on a pipe that the hook runner closes, and any
-// command given --stdin (mail send, nudge, escalate, …), where the caller asked
-// for stdin to be read. Nothing else is read — an agent's shell can leave
+// are handed the tool input on a pipe that the hook runner closes; any command
+// given --stdin (mail send, nudge, escalate, …); and a bd command given "-" for
+// a flag such as --design-file. In the last two the caller asked for stdin to be
+// read. Nothing else is read — an agent's shell can leave
 // stdin open, and reading it would hang. A terminal is never read either: a
 // hook handler run by hand would otherwise wait for end of input, which the
 // handlers themselves avoid.
@@ -350,7 +351,7 @@ func stdinForRequest(tool string, args []string, in io.Reader, terminal bool) (s
 	if terminal || len(args) == 0 {
 		return "", nil
 	}
-	if !(tool == "gt" && args[0] == "tap") && !hasFlag(args, "--stdin") {
+	if !(tool == "gt" && args[0] == "tap") && !hasFlag(args, "--stdin") && !(tool == "bd" && hasBDDashValue(args)) {
 		return "", nil
 	}
 	data, err := io.ReadAll(io.LimitReader(in, maxForwardedStdin+1))
@@ -361,6 +362,37 @@ func stdinForRequest(tool string, args []string, in io.Reader, terminal bool) (s
 		return "", fmt.Errorf("input on stdin exceeds %d bytes", maxForwardedStdin)
 	}
 	return string(data), nil
+}
+
+// bdStdinFlags are the bd flags that read stdin when their value is "-". The
+// server refuses such a command that arrives without stdin, so a flag missing
+// here fails loudly instead of writing an empty value.
+var bdStdinFlags = map[string]bool{
+	"--body-file": true, "--description-file": true, "--design-file": true,
+	"--reason-file": true, "--file": true,
+	"--description": true, "-d": true, "--body": true, "--message": true, "-m": true,
+}
+
+// hasBDDashValue reports whether one of bdStdinFlags is given "-" before any
+// "--" terminator: as the next argument, after "=", or attached to a short flag.
+func hasBDDashValue(args []string) bool {
+	for i, a := range args {
+		if a == "--" {
+			return false
+		}
+		name, value, attached := strings.Cut(a, "=")
+		switch {
+		case attached:
+		case a == "-d-" || a == "-m-":
+			name, value = a[:2], "-"
+		case i+1 < len(args):
+			value = args[i+1]
+		}
+		if value == "-" && bdStdinFlags[name] {
+			return true
+		}
+	}
+	return false
 }
 
 // hasFlag reports whether the boolean flag is set among args before any "--"

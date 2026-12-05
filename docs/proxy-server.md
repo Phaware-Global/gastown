@@ -142,8 +142,11 @@ The default subcommand allowlists are:
 
 `gt tap` is the agent's hook handlers (`gt tap guard …`). They read the tool
 input from stdin, so `gt-proxy-client` forwards stdin in the request's `stdin`
-field for `gt tap` calls and for any command given `--stdin`, and for nothing
-else. A `gt tap guard` call that cannot reach the proxy exits 2, which blocks
+field for `gt tap` calls, for any command given `--stdin`, and for a `bd`
+command given `-` as the value of a flag that reads it (`--design-file -`,
+`--body-file -`, `--description -`, …), and for nothing else. The server refuses
+a `bd` command that reads stdin when the request carries none, because `bd` would
+write the empty input over the field. A `gt tap guard` call that cannot reach the proxy exits 2, which blocks
 the tool call, as the guard itself does on unreadable input.
 
 A subcommand is allowed by its first word, so a parent grants every child.

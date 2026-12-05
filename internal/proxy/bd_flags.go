@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/steveyegge/gastown/internal/beads"
@@ -120,18 +121,19 @@ func (s bdFlagSet) with(kind bdFlagKind, names string) bdFlagSet {
 	return s
 }
 
-// checkBDArgv reports why the proxy must not run argv ("bd" first), or nil. It
+// checkBDArgv reports why the proxy must not run argv ("bd" first), and
+// whether a permitted argv has bd read its stdin. It
 // reads flags the way bd's parser does: --name=value, --name value, and short
 // clusters such as -qo<path>.
-func checkBDArgv(argv []string) error {
+func checkBDArgv(argv []string) (readsStdin bool, err error) {
 	subIdx, ok := beads.BDSubcommandIndex(argv)
 	if !ok {
-		return fmt.Errorf("bd subcommand required")
+		return false, fmt.Errorf("bd subcommand required")
 	}
 	sub := argv[subIdx]
 	allowed, ok := bdAllowedFlags[sub]
 	if !ok {
-		return fmt.Errorf("bd %s has no list of permitted flags", sub)
+		return false, fmt.Errorf("bd %s has no list of permitted flags", sub)
 	}
 	for i := 1; i < len(argv); i++ {
 		arg := argv[i]
@@ -140,14 +142,14 @@ func checkBDArgv(argv []string) error {
 			continue
 		case arg == "--":
 			if sub == "doctor" && i+1 < len(argv) {
-				return fmt.Errorf("bd doctor takes no path through the proxy")
+				return false, fmt.Errorf("bd doctor takes no path through the proxy")
 			}
-			return nil
+			return readsStdin, nil
 		case len(arg) < 2 || arg[0] != '-':
 			// bd doctor's positional argument is the directory to work on. A
 			// value taken by a flag never reaches here.
 			if sub == "doctor" {
-				return fmt.Errorf("bd doctor takes no path through the proxy")
+				return false, fmt.Errorf("bd doctor takes no path through the proxy")
 			}
 			continue
 		}
@@ -169,7 +171,7 @@ func checkBDArgv(argv []string) error {
 		if strings.HasPrefix(arg, "--") {
 			n, v, has := strings.Cut(arg, "=")
 			if err := lookup(n); err != nil {
-				return err
+				return false, err
 			}
 			value, attached = v, has
 		} else {
@@ -177,7 +179,7 @@ func checkBDArgv(argv []string) error {
 			// owns the rest of the argument.
 			for rest := arg[1:]; rest != ""; {
 				if err := lookup("-" + rest[:1]); err != nil {
-					return err
+					return false, err
 				}
 				rest = rest[1:]
 				if kind != bdSwitch || strings.HasPrefix(rest, "=") {
@@ -188,26 +190,46 @@ func checkBDArgv(argv []string) error {
 		}
 
 		if kind == bdSwitch {
+			if name == "--stdin" {
+				set, err := strconv.ParseBool(value)
+				readsStdin = readsStdin || !attached || (err == nil && set)
+			}
 			continue
 		}
 		if !attached {
 			if i+1 >= len(argv) {
-				return nil // bd rejects a flag with no value
+				return readsStdin, nil // bd rejects a flag with no value
 			}
 			i++
 			value = argv[i]
 			// Should the table be wrong about a flag taking a value, bd would
 			// read this argument as a flag of its own.
 			if len(value) > 1 && value[0] == '-' && !strings.HasPrefix(value, "- ") {
-				return fmt.Errorf("bd %s: attach a value starting with \"-\" as %s=<value>", sub, name)
+				return false, fmt.Errorf("bd %s: attach a value starting with \"-\" as %s=<value>", sub, name)
 			}
 		}
 		switch {
 		case kind == bdStdinOnly && value != "-":
-			return fmt.Errorf("bd %s flag %q reads a host file; only \"-\" is permitted through the proxy", sub, name)
+			return false, fmt.Errorf("bd %s flag %q reads a host file; only \"-\" is permitted through the proxy", sub, name)
 		case kind == bdNoAtFile && strings.HasPrefix(strings.TrimSpace(value), "@"):
-			return fmt.Errorf("bd %s flag %q: \"@file\" values are not permitted through the proxy", sub, name)
+			return false, fmt.Errorf("bd %s flag %q: \"@file\" values are not permitted through the proxy", sub, name)
+		}
+		if value == "-" && (kind == bdStdinOnly || bdReadsDashAsStdin(sub, name)) {
+			readsStdin = true
 		}
 	}
-	return nil
+	return readsStdin, nil
+}
+
+// bdReadsDashAsStdin reports whether bd reads stdin when this text flag's value
+// is "-". Only the description flags of create and update do.
+func bdReadsDashAsStdin(sub, name string) bool {
+	if sub != "create" && sub != "update" {
+		return false
+	}
+	switch name {
+	case "--description", "-d", "--body", "--message", "-m":
+		return true
+	}
+	return false
 }

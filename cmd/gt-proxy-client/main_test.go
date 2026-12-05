@@ -474,6 +474,42 @@ func TestStdinForRequest(t *testing.T) {
 	}
 }
 
+func TestStdinForRequest_BDDashValueForwardsStdin(t *testing.T) {
+	for _, args := range [][]string{
+		{"update", "gt-1", "--design-file", "-"},
+		{"update", "gt-1", "--design-file=-"},
+		{"create", "x", "--body-file", "-"},
+		{"create", "x", "--description-file=-"},
+		{"close", "gt-1", "--reason-file", "-"},
+		{"dep", "add", "--file", "-"},
+		{"update", "gt-1", "--description", "-"},
+		{"update", "gt-1", "--body=-"},
+		{"create", "x", "--message", "-"},
+		{"update", "gt-1", "-d", "-"},
+		{"update", "gt-1", "-d-"},
+		{"create", "x", "-m=-"},
+		{"create", "x", "--stdin"},
+	} {
+		got, err := stdinForRequest("bd", args, strings.NewReader("payload"), false)
+		require.NoError(t, err)
+		assert.Equal(t, "payload", got, "bd %v must forward stdin", args)
+	}
+
+	for _, tc := range []struct {
+		tool string
+		args []string
+	}{
+		{"bd", []string{"update", "gt-1", "--design", "text"}},
+		{"bd", []string{"update", "gt-1", "--notes", "-"}},
+		{"bd", []string{"create", "--", "--body-file", "-"}},
+		{"gt", []string{"mail", "send", "--body-file", "-"}},
+	} {
+		got, err := stdinForRequest(tc.tool, tc.args, strings.NewReader("unread"), false)
+		require.NoError(t, err)
+		assert.Empty(t, got, "%s %v must not read stdin", tc.tool, tc.args)
+	}
+}
+
 // A hook handler run by hand has a terminal on stdin. Reading it would wait
 // for end of input; the handlers themselves skip the read on a terminal.
 func TestStdinForRequest_TerminalIsNotRead(t *testing.T) {
