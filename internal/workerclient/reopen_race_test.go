@@ -6,6 +6,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,4 +120,63 @@ func TestReopenDuringTeardownOfAJustOrphanedSessionKeepsTheNewWorktree(t *testin
 	waitHeld()
 
 	reopenDuringCleanup(t, svc, addr, ca, release, done)
+}
+
+// A bringup refused before it took the worktree hands the orphan record back.
+// A teardown arriving during its cleanup must find that record, and the id must
+// stay refused until the bringup's cleanup has finished as well.
+func TestTeardownDuringFailedReopenCleanupRemovesTheOrphan(t *testing.T) {
+	dockerDir := fakeDockerOnPath(t)
+	proxyURL, ca, _ := startProxy(t)
+	addr, svc := startService(t, proxyURL, containerMode)
+	b := newContainerBackend(t, addr, ca)
+	ep, err := b.Provision(context.Background(), polecatSpec())
+	require.NoError(t, err)
+	orphanIt(t, svc, ep.ID)
+	wt := filepath.Join(svc.cfg.StateDir, "worktrees", "demo", "furiosa")
+	writeFile(t, filepath.Join(wt, "new.txt"), "new\n") // refuses the re-open
+
+	held, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+	var first atomic.Bool
+	svc.removeIdentity = func(dir string) error {
+		if first.CompareAndSwap(false, true) {
+			close(held)
+			<-release
+		}
+		return os.RemoveAll(dir)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := newContainerBackend(t, addr, ca).Provision(context.Background(), polecatSpec())
+		done <- err
+	}()
+	select {
+	case <-held:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the refused bringup never reached its cleanup")
+	}
+
+	require.NoError(t, newContainerBackend(t, addr, ca).Teardown(context.Background(), ep))
+	assert.GreaterOrEqual(t, indexOf(fakeDockerLog(t, dockerDir), "rm -f cid1"), 0, "the orphan's container was left behind")
+	assert.NoDirExists(t, wt, "the orphan's worktree was left behind")
+
+	_, err = newContainerBackend(t, addr, ca).Provision(context.Background(), polecatSpec())
+	assert.ErrorContains(t, err, "still being torn down")
+
+	releaseOnce()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("cleanup did not finish")
+	}
+	svc.mu.Lock()
+	_, orphaned := svc.orphans[ep.ID]
+	svc.mu.Unlock()
+	assert.False(t, orphaned, "the torn-down orphan was recorded again")
+	_, err = newContainerBackend(t, addr, ca).Provision(context.Background(), polecatSpec())
+	require.NoError(t, err, "open after cleanup")
 }

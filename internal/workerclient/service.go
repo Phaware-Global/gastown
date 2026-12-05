@@ -140,10 +140,14 @@ type Service struct {
 	mu       sync.Mutex
 	sessions map[string]*session // by session id
 	orphans  map[string]orphan
-	// removing holds the ids of ended sessions, no longer in sessions or
-	// orphans, whose resources are still being removed. session_open refuses
-	// them: it would clone into the same paths. Guarded by mu.
-	removing map[string]bool
+	// removing counts, by session id, the cleanups still removing an ended
+	// session's resources. session_open refuses such an id: it would clone into
+	// the same paths. A count, because a teardown of a restored orphan can
+	// overlap the failed bringup that restored it. Guarded by mu.
+	removing map[string]int
+	// removeIdentity removes a failed bringup's identity directory. A field so
+	// that tests can hold that cleanup open.
+	removeIdentity func(dir string) error
 
 	// persistMu serializes sessions.json writes so concurrent persists can't
 	// rename out of order and strand a stale snapshot.
@@ -234,7 +238,9 @@ func New(cfg Config) (*Service, error) {
 		restartHook: cfg.RestartHook,
 		sessions:    map[string]*session{},
 		orphans:     map[string]orphan{},
-		removing:    map[string]bool{},
+		removing:    map[string]int{},
+
+		removeIdentity: os.RemoveAll,
 	}
 	s.loadPersisted()
 	return s, nil
@@ -505,7 +511,7 @@ func (s *Service) handleSessionOpen(ctx context.Context, c *connState, m *sockpr
 		_ = c.send(&sockproto.Message{Type: sockproto.TypeSessionError, ID: m.ID, Session: m.Session, Code: "exists", Msg: "session already live"})
 		return
 	}
-	if s.removing[m.Session] {
+	if s.removing[m.Session] > 0 {
 		s.mu.Unlock()
 		_ = c.send(&sockproto.Message{Type: sockproto.TypeSessionError, ID: m.ID, Session: m.Session, Code: "exists", Msg: "session is still being torn down; retry"})
 		return
@@ -652,7 +658,13 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		we := sess.workEnv
 		delete(s.sessions, sess.summary.Session)
 		sess.gone = true
-		s.removing[sess.summary.Session] = true
+		s.removing[sess.summary.Session]++
+		// A bringup that never took the worktree leaves the orphan's as it was.
+		// Restored in the same lock that drops the session, so that a teardown
+		// arriving during this cleanup finds one of the two.
+		if worktree == "" && sess.replaced != nil {
+			s.orphans[sess.summary.Session] = *sess.replaced
+		}
 		s.mu.Unlock()
 		if we != nil {
 			// Deliberately detached from ctx: this teardown runs BECAUSE the
@@ -666,14 +678,8 @@ func (s *Service) bringUp(ctx context.Context, c *connState, open *sockproto.Mes
 		if worktree != "" {
 			s.removeWorktree(worktree)
 		}
-		_ = os.RemoveAll(idDir)
-		s.mu.Lock()
-		delete(s.removing, sess.summary.Session)
-		// A bringup that never took the worktree leaves the orphan's as it was.
-		if worktree == "" && sess.replaced != nil {
-			s.orphans[sess.summary.Session] = *sess.replaced
-		}
-		s.mu.Unlock()
+		_ = s.removeIdentity(idDir)
+		s.doneRemoving(sess.summary.Session)
 		s.persist()
 		_ = c.send(&sockproto.Message{Type: sockproto.TypeSessionError, ID: id, Session: sess.summary.Session, Code: code, Msg: err.Error()})
 	}
@@ -996,7 +1002,7 @@ func (s *Service) handleTeardown(c *connState, m *sockproto.Message) {
 	orphan, wasOrphan := s.orphans[m.Session]
 	delete(s.orphans, m.Session)
 	if sess == nil && wasOrphan {
-		s.removing[m.Session] = true
+		s.removing[m.Session]++
 	}
 	s.mu.Unlock()
 
@@ -1038,10 +1044,13 @@ func (s *Service) handleTeardown(c *connState, m *sockproto.Message) {
 	_ = c.send(&sockproto.Message{Type: sockproto.TypeTeardownComplete, ID: m.ID, Session: m.Session})
 }
 
-// doneRemoving lets an id in s.removing be opened again.
+// doneRemoving ends one cleanup counted in s.removing. The id can be opened
+// again once none is left.
 func (s *Service) doneRemoving(id string) {
 	s.mu.Lock()
-	delete(s.removing, id)
+	if s.removing[id]--; s.removing[id] <= 0 {
+		delete(s.removing, id)
+	}
 	s.mu.Unlock()
 }
 
@@ -1084,7 +1093,7 @@ func (s *Service) teardownSession(sess *session, cleanWorktree bool) {
 		_, orphaned := s.orphans[sess.summary.Session]
 		delete(s.orphans, sess.summary.Session)
 		if orphaned {
-			s.removing[sess.summary.Session] = true
+			s.removing[sess.summary.Session]++
 		}
 		s.mu.Unlock()
 		if orphaned {
