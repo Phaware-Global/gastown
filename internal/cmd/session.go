@@ -320,15 +320,17 @@ func runSessionStop(cmd *cobra.Command, args []string) error {
 	} else {
 		fmt.Printf("Stopping session for %s/%s...\n", rigName, polecatName)
 	}
-	stop := polecatMgr.StopAndRelease
+	res := polecat.StopResult{HostStopped: true}
 	if sessionKeepWorker {
-		stop = polecatMgr.Stop
+		err = polecatMgr.Stop(polecatName, sessionForce)
+	} else {
+		res, err = polecatMgr.StopAndRelease(polecatName, sessionForce)
 	}
-	if err := stop(polecatName, sessionForce); err != nil {
+	if err != nil {
 		return fmt.Errorf("stopping session: %w", err)
 	}
 
-	fmt.Printf("%s Session stopped.\n", style.Bold.Render("✓"))
+	fmt.Printf("%s %s\n", style.Bold.Render("✓"), stopSummary(res))
 
 	// Log kill event
 	if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
@@ -342,6 +344,18 @@ func runSessionStop(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// stopSummary says what a successful session stop ended.
+func stopSummary(res polecat.StopResult) string {
+	switch {
+	case res.Released == 0:
+		return "Session stopped."
+	case res.HostStopped:
+		return fmt.Sprintf("Session stopped. Worker sessions released: %d.", res.Released)
+	default:
+		return fmt.Sprintf("No host session. Worker sessions released: %d.", res.Released)
+	}
 }
 
 func runSessionAttach(cmd *cobra.Command, args []string) error {

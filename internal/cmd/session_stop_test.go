@@ -76,3 +76,15 @@ func TestSessionStop_KeepWorkerDoesNotReleaseTheWorkerSession(t *testing.T) {
 		t.Errorf("releases = %d, want 1", backend.releases)
 	}
 }
+
+func TestStopSummary(t *testing.T) {
+	for res, want := range map[polecat.StopResult]string{
+		{HostStopped: true}:              "Session stopped.",
+		{HostStopped: true, Released: 1}: "Session stopped. Worker sessions released: 1.",
+		{Released: 2}:                    "No host session. Worker sessions released: 2.",
+	} {
+		if got := stopSummary(res); got != want {
+			t.Errorf("stopSummary(%+v) = %q, want %q", res, got, want)
+		}
+	}
+}

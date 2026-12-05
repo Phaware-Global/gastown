@@ -18,26 +18,35 @@ import (
 	"github.com/steveyegge/gastown/internal/tmux"
 )
 
-// writeFakeTmuxWithCreatedTime creates a fake tmux where has-session succeeds
-// and list-sessions reports the given session_created Unix timestamp (used by
-// GetSessionCreatedTime). display-message reports an active agent so the
-// idle-based reap paths would never fire.
-func writeFakeTmuxWithCreatedTime(t *testing.T, dir string, created time.Time) {
+// writeFakePane writes a fake tmux whose session was created at created and
+// whose pane holds a process, and a fake ps reporting that process's etime.
+// An empty etime makes ps fail, as it does for a process that has exited.
+// display-message otherwise reports an active agent so the idle-based reap
+// paths would never fire.
+func writeFakePane(t *testing.T, dir string, created time.Time, etime string) {
 	t.Helper()
-	script := fmt.Sprintf("#!/bin/sh\n"+
+	tmuxScript := fmt.Sprintf("#!/bin/sh\n"+
 		"case \"$*\" in\n"+
 		"  *has-session*) exit 0;;\n"+
 		"  *list-sessions*) echo '%d';;\n"+
+		"  *pane_pid*) echo 4242;;\n"+
 		"  *display-message*) echo 'claude';;\n"+
 		"  *kill-session*) exit 0;;\n"+
 		"  *) exit 1;;\n"+
 		"esac\n", created.Unix())
-	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0755); err != nil {
-		t.Fatalf("writing fake tmux: %v", err)
+	psScript := fmt.Sprintf("#!/bin/sh\n"+
+		"case \"$*\" in\n"+
+		"  '-o etime= -p 4242') [ -n '%[1]s' ] && echo '%[1]s' || exit 1;;\n"+
+		"  *) exit 1;;\n"+
+		"esac\n", etime)
+	for name, script := range map[string]string{"tmux": tmuxScript, "ps": psScript} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0755); err != nil {
+			t.Fatalf("writing fake %s: %v", name, err)
+		}
 	}
 }
 
-func maxRuntimeTestDaemon(t *testing.T, created time.Time) (*Daemon, *strings.Builder) {
+func maxRuntimeTestDaemon(t *testing.T, created time.Time, etime string) (*Daemon, *strings.Builder) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("test uses Unix shell script mocks for tmux")
@@ -49,7 +58,7 @@ func maxRuntimeTestDaemon(t *testing.T, created time.Time) (*Daemon, *strings.Bu
 	t.Cleanup(func() { session.SetDefaultRegistry(old) })
 
 	binDir := t.TempDir()
-	writeFakeTmuxWithCreatedTime(t, binDir, created)
+	writeFakePane(t, binDir, created, etime)
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
 	townRoot := t.TempDir()
@@ -79,7 +88,7 @@ func maxRuntimeTestDaemon(t *testing.T, created time.Time) (*Daemon, *strings.Bu
 // a busy polecat (fresh heartbeat, live agent) past max_runtime is reaped
 // regardless of heartbeat state (remote-polecat-execution §9.5).
 func TestReapIdlePolecat_MaxRuntimeExceeded(t *testing.T) {
-	d, logBuf := maxRuntimeTestDaemon(t, time.Now().Add(-5*time.Hour))
+	d, logBuf := maxRuntimeTestDaemon(t, time.Now().Add(-5*time.Hour), "05:00:00")
 
 	d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 4*time.Hour)
 
@@ -91,7 +100,7 @@ func TestReapIdlePolecat_MaxRuntimeExceeded(t *testing.T) {
 // TestReapIdlePolecat_MaxRuntimeNotExceeded verifies a busy polecat under the
 // cap is left alone.
 func TestReapIdlePolecat_MaxRuntimeNotExceeded(t *testing.T) {
-	d, logBuf := maxRuntimeTestDaemon(t, time.Now().Add(-1*time.Hour))
+	d, logBuf := maxRuntimeTestDaemon(t, time.Now().Add(-1*time.Hour), "01:00:00")
 
 	d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 4*time.Hour)
 
@@ -100,10 +109,37 @@ func TestReapIdlePolecat_MaxRuntimeNotExceeded(t *testing.T) {
 	}
 }
 
+// A handoff respawns the pane inside the same tmux session, so an old session
+// holding a young process is under the cap.
+func TestReapIdlePolecat_MaxRuntimeRestartsWithPaneProcess(t *testing.T) {
+	d, logBuf := maxRuntimeTestDaemon(t, time.Now().Add(-100*time.Hour), "05:00")
+
+	d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 4*time.Hour)
+
+	if strings.Contains(logBuf.String(), "Reaping idle polecat") {
+		t.Errorf("freshly respawned pane must not be reaped, got: %q", logBuf.String())
+	}
+}
+
+// An unreadable process age skips the cap and says so, rather than falling
+// back to the session's age.
+func TestReapIdlePolecat_MaxRuntimeUnreadableProcessAge(t *testing.T) {
+	d, logBuf := maxRuntimeTestDaemon(t, time.Now().Add(-100*time.Hour), "")
+
+	d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 4*time.Hour)
+
+	if strings.Contains(logBuf.String(), "Reaping idle polecat") {
+		t.Errorf("unreadable age must not reap, got: %q", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "max_runtime cap skipped this pass") {
+		t.Errorf("expected a skipped-cap warning, got: %q", logBuf.String())
+	}
+}
+
 // TestReapIdlePolecat_NoCapNoReap verifies maxRuntime=0 (no execution block)
 // preserves existing behavior: an old but busy polecat is not reaped.
 func TestReapIdlePolecat_NoCapNoReap(t *testing.T) {
-	d, logBuf := maxRuntimeTestDaemon(t, time.Now().Add(-100*time.Hour))
+	d, logBuf := maxRuntimeTestDaemon(t, time.Now().Add(-100*time.Hour), "4-04:00:00")
 
 	d.reapIdlePolecat("myr", "mycat", 15*time.Minute, 0)
 
