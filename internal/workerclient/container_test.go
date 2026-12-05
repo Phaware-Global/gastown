@@ -37,6 +37,8 @@ import (
 //   - badnonce: the in-container kill prints the wrong nonce.
 //   - ignoreterm: the agent outlives kill -TERM -1 (it is still shutting down).
 //   - sentinel: a path; each `rm` appends to rm.seen whether it existed.
+//   - hold: a pattern; the first invocation after a `run` whose argv contains
+//     it renames the file to held and blocks until a file named release exists.
 //
 // `run` prints a fresh container ID (cid1, cid2, ...). The agent's `docker
 // exec -i` client prints AGENT_UP ten times a second; the in-container
@@ -49,6 +51,13 @@ func fakeDockerOnPath(t *testing.T) string {
 d="` + dir + `"
 all="$*"
 printf '%s\n' "$all" >> "$d/docker.log"
+if [ -f "$d/hold" ] && grep -q '^run ' "$d/docker.log"; then
+  case "$all" in *"$(cat "$d/hold")"*)
+    if mv "$d/hold" "$d/held" 2>/dev/null; then
+      while [ -d "$d" ] && [ ! -f "$d/release" ]; do sleep 0.05; done
+    fi ;;
+  esac
+fi
 if [ -f "$d/fail" ]; then
   while IFS= read -r pat; do
     case "$all" in *"$pat"*) echo "forced failure" >&2; exit 1 ;; esac
