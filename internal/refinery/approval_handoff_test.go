@@ -623,7 +623,9 @@ func TestMRTarget(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		"recorded target": {issue: mr("target: release\nreview_pr: 1"), want: "release"},
+		"default target":  {issue: mr("target: main\nreview_pr: 1"), want: "main"},
+		"allowed target":  {issue: mr("target: release\nreview_pr: 1"), want: "release"},
+		"another target":  {issue: mr("target: payload\nreview_pr: 1"), wantErr: true},
 		"no target":       {issue: mr("branch: x\nreview_pr: 1"), want: "main"},
 		"no MR":           {want: "main"},
 		"another PR's MR": {issue: mr("target: release\nreview_pr: 2"), wantErr: true},
@@ -632,7 +634,7 @@ func TestMRTarget(t *testing.T) {
 		for _, mrID := range []string{"", "gt-mr-1"} {
 			find := func(int) (*beads.Issue, error) { return tc.issue, tc.err }
 			show := func(string) (*beads.Issue, error) { return tc.issue, tc.err }
-			got, err := mrTarget(find, show, mrID, "main")(1)
+			got, err := mrTarget(find, show, mrID, "main", []string{"release"})(1)
 			if got != tc.want || (err != nil) != tc.wantErr {
 				t.Errorf("%s (mrID %q) = %q, %v; want %q, error %v", name, mrID, got, err, tc.want, tc.wantErr)
 			}
@@ -662,5 +664,186 @@ func TestApprovalCoverage_ForwardBaseMovePasses(t *testing.T) {
 	f.passes()
 	if len(f.prov.requested) != 0 {
 		t.Errorf("re-requested %v after the base moved forward", f.prov.requested)
+	}
+}
+
+// legacy turns the stored record into one written without the base fields.
+func (f *coverageFixture) legacy() {
+	f.store.h.Base, f.store.h.BaseSHA = "", ""
+}
+
+func TestApprovalCoverage_RecordWithoutBaseIsFilledAndKeepsApprovals(t *testing.T) {
+	for name, run := range map[string]func(*coverageFixture){
+		"check": func(f *coverageFixture) { f.passes() },
+		"record handoff": func(f *coverageFixture) {
+			if err := f.gate.RecordHandoff(1); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCoverageFixture(t)
+			f.handoffThenApprove()
+			want := *f.store.h
+			f.legacy()
+			f.advanceMain("other.txt", "unrelated\n")
+			f.git(f.work, "merge", "--no-edit", "main")
+			f.push()
+
+			run(f)
+			if *f.store.h != want || len(f.prov.requested) != 0 {
+				t.Errorf("record = %+v, requested %v; want %+v and no request", *f.store.h, f.prov.requested, want)
+			}
+		})
+	}
+}
+
+func TestApprovalCoverage_RecordWithoutBaseDoesNotCoverNewCommits(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	f.legacy()
+	f.write("app.txt", "changed\n")
+	f.commit("more")
+	f.push()
+	f.refused("clean merges")
+}
+
+func TestApprovalCoverage_UnavailableRecordedCommitNeedsNewHandoff(t *testing.T) {
+	gone := strings.Repeat("a", 40)
+	for name, tc := range map[string]struct {
+		edit func(*coverageFixture)
+		want string
+	}{
+		"base":                          {func(f *coverageFixture) { f.store.h.BaseSHA = gone }, "base recorded at the handoff"},
+		"head of a record without base": {func(f *coverageFixture) { f.legacy(); f.store.h.SHA = gone }, "handed-off commit"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCoverageFixture(t)
+			f.handoffThenApprove()
+			tc.edit(f)
+			f.refused(tc.want, "no longer available")
+			f.approve("kevin", f.prov.head())
+			f.passes()
+		})
+	}
+}
+
+func TestApprovalCoverage_MergeRereadsTheBase(t *testing.T) {
+	f := newCoverageFixture(t)
+	f.handoffThenApprove()
+	head, err := f.gate.Check(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.prov.baseBranch = "other"
+	// The fake has no merge method, so reaching the merge call would panic.
+	var mismatch *PRBaseMismatchError
+	if _, err := f.gate.Merge(1, "squash", head); !errors.As(err, &mismatch) {
+		t.Fatalf("Merge = %v, want *PRBaseMismatchError", err)
+	}
+}
+
+func TestHandoffFromFields(t *testing.T) {
+	full := beads.MRFields{
+		ApprovalHandoffSHA: "s", ApprovalHandoffPatchID: "p", ApprovalHandoffBase: "main",
+		ApprovalHandoffBaseSHA: "b", ApprovalHandoffAt: "2026-01-01T00:00:00Z",
+	}
+	without := full
+	without.ApprovalHandoffBase, without.ApprovalHandoffBaseSHA = "", ""
+	half := full
+	half.ApprovalHandoffBaseSHA = ""
+	if handoffFromFields(&full) == nil || handoffFromFields(&without) == nil {
+		t.Error("a complete record, with or without both base fields, was dropped")
+	}
+	if h := handoffFromFields(&half); h != nil {
+		t.Errorf("half a base = %+v, want no record", *h)
+	}
+}
+
+// An approval given between an early record and the gate's first run counts, and
+// stops counting once the PR's own diff changes.
+func TestApprovalCoverage_ApprovalBeforeFirstCheckCountsAfterEarlyRecord(t *testing.T) {
+	f := newCoverageFixture(t)
+	record := func() {
+		t.Helper()
+		if err := f.gate.RecordHandoff(1); err != nil {
+			t.Fatalf("RecordHandoff: %v", err)
+		}
+	}
+	record()
+	f.approve("kevin", f.prov.head())
+	f.passes()
+
+	f.write("fix.txt", "review fix\n")
+	f.commit("review fix")
+	f.push()
+	f.now = f.now.Add(time.Hour)
+	record()
+	f.approve("kevin", f.prov.head())
+	f.passes()
+
+	f.write("more.txt", "unreviewed\n")
+	f.commit("unreviewed change")
+	f.push()
+	f.refused("pushed after the handoff")
+}
+
+// Recording alone asks nobody; the gate then asks the approver once, though the
+// record it finds already covers the head.
+func TestApprovalCoverage_ApproverRequestedByGateNotByRecord(t *testing.T) {
+	f := newCoverageFixture(t)
+	if err := f.gate.RecordHandoff(1); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.prov.requested) != 0 {
+		t.Fatalf("RecordHandoff requested %v, want nobody", f.prov.requested)
+	}
+	at := f.store.h.At
+	f.now = f.now.Add(time.Hour)
+	f.refused("requested review from Kevin")
+	f.refused("submitted after the review handoff")
+	if err := f.gate.RecordHandoff(1); err != nil {
+		t.Fatal(err)
+	}
+	f.refused("submitted after the review handoff")
+	if got := strings.Join(f.prov.requested, ","); got != "Kevin" {
+		t.Errorf("requested = %q, want Kevin once", got)
+	}
+	if !f.store.h.At.Equal(at) {
+		t.Errorf("record time moved from %s to %s, which would drop approvals", at, f.store.h.At)
+	}
+}
+
+func TestApprovalCoverage_FailedFirstRequestIsReportedAndNotRepeated(t *testing.T) {
+	f := newCoverageFixture(t)
+	if err := f.gate.RecordHandoff(1); err != nil {
+		t.Fatal(err)
+	}
+	f.prov.failFor = "Kevin"
+	f.refused("requesting Kevin FAILED", "by hand")
+	f.prov.failFor = ""
+	f.refused()
+	if len(f.prov.requested) != 0 {
+		t.Errorf("requested = %v, want no retry", f.prov.requested)
+	}
+}
+
+func TestApprovalCoverage_NewRecordRerequestsOnlyDroppedApprovals(t *testing.T) {
+	f := newCoverageFixture(t)
+	record := func() {
+		t.Helper()
+		if err := f.gate.RecordHandoff(1); err != nil {
+			t.Fatalf("RecordHandoff: %v", err)
+		}
+	}
+	record()
+	f.approve("kevin", f.prov.head())
+	f.write("fix.txt", "review fix\n")
+	f.commit("review fix")
+	f.push()
+	f.now = f.now.Add(time.Hour)
+	record()
+	if got := strings.Join(f.prov.requested, ","); got != "kevin" {
+		t.Errorf("requested = %q, want the dropped approver", got)
 	}
 }

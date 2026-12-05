@@ -296,6 +296,32 @@ func (f *retargetedFakeProvider) Approvals(int) (map[string]git.PRApproval, erro
 	return nil, nil
 }
 
+// unapprovedRetargetedProvider is a retargeted PR that nobody has approved.
+type unapprovedRetargetedProvider struct{ retargetedFakeProvider }
+
+func (*unapprovedRetargetedProvider) IsPRApprovedBy(int, string) (bool, error) { return false, nil }
+func (*unapprovedRetargetedProvider) CountApprovals(int) (int, error)          { return 0, nil }
+
+func TestDoMergePR_WrongBaseOrTargetIsReportedBeforeApproval(t *testing.T) {
+	for name, target := range map[string]string{"PR base": "main", "MR target": "develop"} {
+		t.Run(name, func(t *testing.T) {
+			stubGtOnPath(t)
+			workDir, g, _ := testGitRepo(t)
+			e := newTestEngineer(t, workDir, g)
+			e.output = &bytes.Buffer{}
+			e.config.PRApprover = "kevin"
+			e.prProvider = &unapprovedRetargetedProvider{}
+			createFeatureBranch(t, workDir, "feat/x", "test.txt", "hello")
+			isolatedBeads(t, e)
+
+			res := e.doMergePR(context.Background(), "gt-mr-1", "feat/x", target)
+			if res.Success || !res.Held || res.NeedsApproval {
+				t.Fatalf("result = %+v, want Held and not NeedsApproval", res)
+			}
+		})
+	}
+}
+
 func TestDoMergePR_WrongBaseIsHeldAndReportedOnce(t *testing.T) {
 	stubGtOnPath(t)
 	workDir, g, _ := testGitRepo(t)

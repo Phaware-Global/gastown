@@ -274,6 +274,11 @@ func validateReviewConfig(c *ReviewConfig) error {
 			}
 		}
 	}
+	for _, command := range c.TestCommands {
+		if err := ValidateReviewTestCommand(command); err != nil {
+			return err
+		}
+	}
 	for name, value := range c.ExecEnv {
 		if err := ValidateExecEnvName(name); err != nil {
 			return err

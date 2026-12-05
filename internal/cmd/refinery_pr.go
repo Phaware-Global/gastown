@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -272,8 +273,44 @@ func approvalCoverageForCLI(r *rig.Rig, mrID, approver string, minApprovals int)
 	}
 	bd := beads.New(dir)
 	coverage.Store = refinery.NewMRHandoffStore(bd, mrID)
-	coverage.Target = refinery.MRTarget(bd, mrID, r.DefaultBranch())
+	coverage.Target = refinery.MRTarget(bd, mrID, r.DefaultBranch(), eng.Config().AllowedTargets)
 	return coverage, nil
+}
+
+// recordHandoffWhenReviewable records the approval handoff once the PR can be
+// reviewed, so that an approval given before the approval gate first runs counts
+// against it. A held PR gets neither a record nor a review request. It never
+// fails its caller: the gate records a missing or stale handoff itself, and
+// refuses until the PR is approved against it.
+func recordHandoffWhenReviewable(prNumber int, notHeld, record func() error, warn io.Writer) {
+	err := notHeld()
+	if err == nil {
+		err = record()
+	}
+	if err == nil || refinery.IsHoldRefusal(err) || errors.Is(err, refinery.ErrUnsupported) {
+		return
+	}
+	_, _ = fmt.Fprintf(warn, "Warning: PR #%d: approval handoff not recorded, so approvals given before it is will not count: %v\n", prNumber, err)
+}
+
+// recordHandoffForCLI is recordHandoffWhenReviewable for a rig with an approval
+// gate. Messages go to stderr, keeping stdout for the command's own output.
+func recordHandoffForCLI(provider refinery.PRProvider, cfg *refinery.MergeQueueConfig, r *rig.Rig, prNumber int, mrID string) {
+	approver, minApprovals := cfg.PRApprover, cfg.GetPRRequiredApprovals()
+	if approver == "" && minApprovals <= 0 {
+		return
+	}
+	recordHandoffWhenReviewable(prNumber,
+		func() error { return verifyNotHeldForCLI(provider, r, prNumber, mrID) },
+		func() error {
+			coverage, err := approvalCoverageForCLI(r, mrID, approver, minApprovals)
+			if err != nil {
+				return err
+			}
+			coverage.Out = os.Stderr
+			return coverage.RecordHandoff(prNumber)
+		},
+		os.Stderr)
 }
 
 // verifyNotHeldForCLI is the draft/hold gate for the refinery CLI commands. When
@@ -333,7 +370,7 @@ func runRefineryPrCreate(cmd *cobra.Command, args []string) error {
 		body = string(data)
 	}
 
-	provider, _, _, err := getRefineryPRContext()
+	provider, cfg, r, err := getRefineryPRContext()
 	if err != nil {
 		return err
 	}
@@ -360,6 +397,7 @@ func runRefineryPrCreate(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("PR #%d created but persisting review_pr to MR %s failed: %w",
 				number, refPrCreateMR, err)
 		}
+		recordHandoffForCLI(provider, cfg, r, number, refPrCreateMR)
 	}
 
 	if refPrCreateJSON {
@@ -660,6 +698,16 @@ func runRefineryPrMerge(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// A PR aimed at the wrong branch is reported as that, before the approval
+	// gate can call it merely unapproved.
+	coverage, err := approvalCoverageForCLI(r, refPrMergeMR, cfg.PRApprover, cfg.GetPRRequiredApprovals())
+	if err != nil {
+		return err
+	}
+	if err := coverage.CheckBase(prNumber); err != nil {
+		return err
+	}
+
 	// G21 fix: enforce the same approval gate the patrol formula asserts at
 	// PR.6 (wait-approval). Before this check, the CLI subcommand called
 	// provider.MergePR() directly — making `gt refinery pr merge <n>` a
@@ -688,16 +736,12 @@ func runRefineryPrMerge(cmd *cobra.Command, args []string) error {
 	}
 
 	// The approval must cover what is about to merge, not just exist.
-	coverage, err := approvalCoverageForCLI(r, refPrMergeMR, cfg.PRApprover, cfg.GetPRRequiredApprovals())
-	if err != nil {
-		return err
-	}
 	head, err := coverage.Check(prNumber)
 	if err != nil {
 		return err
 	}
 
-	sha, err := refinery.MergeAtHead(provider, prNumber, refPrMergeMethod, head)
+	sha, err := coverage.Merge(prNumber, refPrMergeMethod, head)
 	if err != nil {
 		return err
 	}
@@ -810,6 +854,10 @@ func awaitReviewInner(args []string) error {
 		}
 		return err
 	}
+
+	// Record before any review is dispatched below, so an approval that follows
+	// that review counts. A head that moved since the last record gets a new one.
+	recordHandoffForCLI(provider, cfg, r, prNumber, refPrAwaitMR)
 
 	// Release-branch bypass: when the PR's head branch matches a configured
 	// review-bypass glob, skip the automated review loop entirely so

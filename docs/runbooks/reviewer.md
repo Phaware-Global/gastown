@@ -142,6 +142,38 @@ PR planting a town root), `gt reviewer exec` refuses to run rather than trust it
 The values reach both the command and the `go env` probe, and replace the
 caller's own `CGO_*` values.
 
+### Further test commands — `review.test_commands`
+
+The guard lets `gt reviewer exec` run `go test`/`build`/`vet`, `cargo
+test`/`build`, `pytest`, and the `test` and `build` scripts of npm, pnpm, yarn
+and bun in every rig. A rig whose tests are run another way lists the leading
+words of each command:
+
+```jsonc
+"review": {
+  "test_commands": [
+    "npx --no-install vitest run",
+    "npm run type-check",
+    "pnpm exec tsc"
+  ]
+}
+```
+
+The reviewer may add arguments after those words, and the flags that name the
+project (`--prefix`, `--dir`, `-C`, `--cwd`) before them:
+
+    gt reviewer exec -- npx --no-install --prefix "$PWD" vitest run --root "$PWD" src/a.test.ts
+
+An entry must start `npm|pnpm|yarn|bun run <script>`, `npx --no-install <tool>`
+or `pnpm exec <tool>`; anything else fails the settings load. The list applies
+only to the reviewer sessions of that rig (`GT_RIG`), and is read from
+`<rig>/settings/config.json`, never from the checkout. A listed command runs PR
+code, like any test.
+
+Under the private `HOME`, node commands use the node in use outside the checkout
+(not the checkout's version pin) and the package managers corepack has already
+downloaded.
+
 **Number of review iterations is per-rig.** It resolves in this order:
 
 | Source | When |

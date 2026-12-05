@@ -130,6 +130,15 @@ func (g *Git) mergeTreeIs(a, b, tree string) (bool, error) {
 	return strings.TrimSpace(out) == tree, nil
 }
 
+// HasCommit reports whether sha names a commit present locally.
+func (g *Git) HasCommit(sha string) (bool, error) {
+	out, err := g.runRaw(strings.NewReader(sha+"\n"), "cat-file", "--batch-check=%(objecttype)")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) == "commit", nil
+}
+
 // EnsureCommit makes sure sha is present locally, fetching it from remote when
 // it is not. A fetch failure is returned for the caller to treat as "cannot
 // inspect".
