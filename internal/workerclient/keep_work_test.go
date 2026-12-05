@@ -79,3 +79,47 @@ func TestSessionOpen_KeepsAnUnrecordedWorktreesUnsavedWork(t *testing.T) {
 	assert.ErrorIs(t, err, execution.ErrUnsavedWork)
 	assert.FileExists(t, filepath.Join(wt, "new.txt"))
 }
+
+type emptyCertSigner struct{}
+
+func (emptyCertSigner) SignSessionCSR(context.Context, []byte, string, string) ([]byte, []byte, time.Time, error) {
+	return nil, nil, time.Time{}, nil
+}
+
+// A bringup that fails once the cert has arrived must answer the cert request:
+// the orchestrator drops a reply to any other and waits out its deadline.
+func TestSessionOpen_AnswersAnIdentityFailureAfterTheCert(t *testing.T) {
+	proxyURL, ca, _ := startProxy(t)
+	addr, _ := startService(t, proxyURL)
+	b := newBackend(t, addr, ca)
+	b.Signer = emptyCertSigner{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := b.Provision(ctx, polecatSpec())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cert message missing cert or ca")
+}
+
+// An orphaned session can be re-opened at once, so its identity must be gone by
+// then: removing it later would take the new session's with it.
+func TestOrphan_ShredsIdentityBeforeTheSessionCanBeReopened(t *testing.T) {
+	svc, _, ep, _ := releaseFixture(t)
+	svc.mu.Lock()
+	sess := svc.sessions[ep.ID]
+	svc.mu.Unlock()
+	svc.stopSession(sess, worker.StopMaxRuntime)
+
+	idDir := filepath.Join(svc.cfg.StateDir, "identity", ep.ID)
+	var statErr error
+	require.Eventually(t, func() bool {
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
+		_, orphaned := svc.orphans[ep.ID]
+		if orphaned {
+			_, statErr = os.Stat(idDir)
+		}
+		return orphaned
+	}, 15*time.Second, time.Millisecond)
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
+}
