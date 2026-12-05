@@ -3775,24 +3775,24 @@ func (d *Daemon) reapIdlePolecat(rigName, polecatName string, timeout, maxRuntim
 		return
 	}
 
-	// Absolute zombie cap (remote-polecat-execution §9.5): wall-clock since
-	// session creation, independent of heartbeat freshness and state — the
+	// Absolute zombie cap (remote-polecat-execution §9.5): wall-clock age of
+	// the pane's process, independent of heartbeat freshness and state — the
 	// idle-based checks below never catch a busy-but-looping polecat. 0 = no cap.
 	//
-	// Anchored to tmux session_created, which resets when Start recreates a
-	// stale session, so crash-recovery restarts the clock. That is acceptable
-	// for the local hard cap (a genuinely stuck loop is caught on its current
-	// run; the cap is opt-in and coarse). A durable per-work runtime anchor
-	// arrives with the remote resume/checkpoint accounting (§9.4).
+	// A handoff replaces the pane process inside the same tmux session, so the
+	// clock restarts with each agent run, as it does when Start recreates a
+	// stale session. The cap therefore bounds one run, not the work across
+	// runs. A durable per-work runtime anchor arrives with the remote
+	// resume/checkpoint accounting (§9.4).
 	if maxRuntime > 0 {
-		if created, err := d.tmux.GetSessionCreatedTime(sessionName); err == nil {
-			if age := time.Since(created); age > maxRuntime {
+		if age, err := d.polecatRunAge(sessionName); err == nil {
+			if age > maxRuntime {
 				d.killIdlePolecat(rigName, polecatName, sessionName, age, maxRuntime, "max-runtime-exceeded")
 				return
 			}
 		} else {
 			// Fail-open would silently disable the cap — surface it.
-			d.logger.Printf("Warning: could not read session creation time for %s (max_runtime cap skipped this pass): %v", sessionName, err)
+			d.logger.Printf("Warning: could not read agent process age for %s (max_runtime cap skipped this pass): %v", sessionName, err)
 		}
 	}
 
@@ -3867,6 +3867,29 @@ func (d *Daemon) reapIdlePolecat(rigName, polecatName string, timeout, maxRuntim
 		}
 		d.killIdlePolecat(rigName, polecatName, sessionName, staleDuration, timeout, "working-no-hook")
 	}
+}
+
+// polecatRunAge returns how long the process in the session's agent pane has
+// been running. Where process ages are unavailable (Windows) it returns the
+// session's age.
+func (d *Daemon) polecatRunAge(sessionName string) (time.Duration, error) {
+	pidStr, err := d.tmux.GetPanePID(sessionName)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil {
+		return 0, fmt.Errorf("parsing pane PID %q: %w", pidStr, err)
+	}
+	age, err := util.ProcessAge(pid)
+	if !errors.Is(err, errors.ErrUnsupported) {
+		return age, err
+	}
+	created, err := d.tmux.GetSessionCreatedTime(sessionName)
+	if err != nil {
+		return 0, err
+	}
+	return time.Since(created), nil
 }
 
 // promptIdleRecord is one polecat session's unbroken run at the idle prompt.

@@ -950,8 +950,9 @@ resume-from-checkpoint if not.
 - After `gt done` (or idle), the reaper waits `cooldown`, then calls
   `Teardown()` (provider-defined release: destroy the sandbox, or end the
   session and clean up on a persistent machine).
-- `max_runtime` is an absolute wall-clock cap checked in `reapIdlePolecat`,
-  independent of heartbeat freshness, to kill busy zombies. **On expiry the
+- `max_runtime` is an absolute wall-clock cap on one agent run (the age of the
+  pane's process, so a handoff restarts it), checked in `reapIdlePolecat`
+  independently of heartbeat freshness, to kill busy zombies. **On expiry the
   reaper does a graceful flush first, not an immediate kill:** it sends a
   flush/stop signal over the provider channel (the same path as an interruption)
   so `gt-worker-agent` stops the agent and pushes a final checkpoint (and
