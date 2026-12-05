@@ -105,21 +105,22 @@ func TestSessionOpen_AnswersAnIdentityFailureAfterTheCert(t *testing.T) {
 // then: removing it later would take the new session's with it.
 func TestOrphan_ShredsIdentityBeforeTheSessionCanBeReopened(t *testing.T) {
 	svc, _, ep, _ := releaseFixture(t)
+	idDir := filepath.Join(svc.cfg.StateDir, "identity", ep.ID)
+	require.DirExists(t, idDir)
+	statErr := make(chan error, 1)
+	svc.orphanedHook = func() {
+		_, err := os.Stat(idDir)
+		statErr <- err
+	}
 	svc.mu.Lock()
 	sess := svc.sessions[ep.ID]
 	svc.mu.Unlock()
 	svc.stopSession(sess, worker.StopMaxRuntime)
 
-	idDir := filepath.Join(svc.cfg.StateDir, "identity", ep.ID)
-	var statErr error
-	require.Eventually(t, func() bool {
-		svc.mu.Lock()
-		defer svc.mu.Unlock()
-		_, orphaned := svc.orphans[ep.ID]
-		if orphaned {
-			_, statErr = os.Stat(idDir)
-		}
-		return orphaned
-	}, 15*time.Second, time.Millisecond)
-	assert.ErrorIs(t, statErr, os.ErrNotExist)
+	select {
+	case err := <-statErr:
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	case <-time.After(15 * time.Second):
+		t.Fatal("session was never orphaned")
+	}
 }

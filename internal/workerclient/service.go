@@ -167,6 +167,9 @@ type Service struct {
 	// it takes any lock — a test seam for driving the watchdog-vs-teardown
 	// race deterministically. nil in production.
 	orphanHook func()
+	// orphanedHook, when set, is called as soon as orphanSession has released
+	// s.mu, the first point at which the session id can be re-opened. Tests only.
+	orphanedHook func()
 
 	// stopWorkHook, when set, is called with the session id once a stopping
 	// session's agent has been ended, before the supervisor takes the final
@@ -1189,6 +1192,9 @@ func (s *Service) orphanSession(sess *session) {
 	}
 	s.orphans[o.Session] = o
 	s.mu.Unlock()
+	if s.orphanedHook != nil {
+		s.orphanedHook()
+	}
 
 	// An orphan is dead (re-adoption is a later phase): stop its relay.
 	if relay != nil {
