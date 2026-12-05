@@ -17,8 +17,9 @@ import (
 // execRequest is the body for POST /v1/exec.
 type execRequest struct {
 	Argv []string `json:"argv"`
-	// Stdin is fed to the subprocess. Hook handlers (gt tap guard …) read the
-	// agent's tool input from it. It shares the 1 MiB request-body limit.
+	// Stdin is fed to the subprocess: the agent's tool input for hook handlers
+	// (gt tap guard …), or the content a command was told to read. It shares the
+	// 1 MiB request-body limit.
 	Stdin string `json:"stdin,omitempty"`
 }
 
@@ -83,8 +84,14 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	// Checked after the rewrite, which consumes a --repo that names a rig: any
 	// --repo still present is a host path.
 	if cmd0 == "bd" {
-		if err := checkBDArgv(argv); err != nil {
+		readsStdin, err := checkBDArgv(argv)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		// bd writes what it reads, so an empty stream would erase the field.
+		if readsStdin && req.Stdin == "" {
+			http.Error(w, "bd reads stdin for this command but the request carries none: refusing to write an empty value (pipe or redirect non-empty input; an older gt-proxy-client does not forward it)", http.StatusBadRequest)
 			return
 		}
 	}
