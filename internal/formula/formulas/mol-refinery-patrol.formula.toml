@@ -108,7 +108,7 @@ When `await-event` outputs `EFFORT: full`, run all steps thoroughly (normal mode
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-refinery-patrol"
-version = 21
+version = 22
 
 [vars]
 [vars.wisp_type]
@@ -1831,11 +1831,13 @@ echo $$                    # look up the PID first: ps refuses $ values
 ps -o rss= -p <that PID>   # KB — divide by 1024 for MB
 ```
 
-2. **Session age** — how long has this tmux session been running:
+2. **Agent age** — how long the agent process in your pane has been running:
 ```bash
-CREATED=$(tmux display-message -t $(tmux display-message -p '#S') -p '#{session_created}')
-echo "Session age: $(( ($(date +%s) - CREATED) / 3600 ))h"
+tmux display-message -p -t "$TMUX_PANE" '#{pane_pid}'   # look up the PID first: ps refuses $ values
+ps -o etime= -p <that PID>                              # elapsed time, [[days-]hours:]minutes:seconds
 ```
+A handoff starts a new process, so this age restarts at zero. Do NOT measure the
+tmux session: it survives handoffs, so its age keeps growing.
 
 3. **Context usage** — your internal sense of how much context you've consumed.
 Are you losing track of earlier conversation? Getting verbose? Repeating yourself?
@@ -1847,7 +1849,7 @@ affects the entire system — other agents, Dolt, and the OS all share the same 
 An idle session at 1.5 GB is worse than cycling and restarting at 200 MB.
 
 **Make a judgment call.** If multiple signals suggest you're getting heavy
-(high RSS, long session, substantial context consumed), hand off. If you're
+(high RSS, old agent process, substantial context consumed), hand off. If you're
 light and there's active work in the queue, continue."""
 
 [[steps]]
@@ -1964,15 +1966,15 @@ starting a new patrol cycle. This is the designed yield point — do NOT skip it
 
 ```
 1. Check RSS: ps -o rss= -p $$  (KB; divide by 1024 for MB)
-2. Check session age (see context-check step instructions above)
+2. Check agent age (see context-check step instructions above)
 3. Use your internal sense of context: are you forgetting earlier conversation?
 ```
 
-If context is ACCEPTABLE (< 70% consumed, RSS < 1 GB, session < 8h):
+If context is ACCEPTABLE (< 70% consumed, RSS < 1 GB, agent age < 8h):
 - Call await-event again with the same parameters to continue waiting
 - Do NOT start a full patrol cycle (avoids unnecessary token burn on idle rig)
 
-If context is HIGH (≥ 70% consumed, or RSS ≥ 1 GB, or session ≥ 8h):
+If context is HIGH (≥ 70% consumed, or RSS ≥ 1 GB, or agent age ≥ 8h):
 - Hand off immediately:
   ```bash
   gt patrol report --summary "context-yield handoff: <RSS>MB, <age>h"
